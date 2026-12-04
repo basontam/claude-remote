@@ -1,0 +1,231 @@
+import {memo,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {compareFiles,resolveReference,type ConversationEvent as Event} from '../../shared/conversation'
+import {CopyText} from './ChatMarkdown'
+import ConversationCommandDivider from './ConversationCommandDivider'
+import ConversationMarkdown from './ConversationMarkdown'
+import ConversationThinking from './ConversationThinking'
+import ConversationToolGroup,{isExplorationTool} from './ConversationToolGroup'
+import ToolRow from './ConversationToolRow'
+import ConversationWorkSummary from './ConversationWorkSummary'
+import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
+import {deliveryReference,referenceKey,type deliveryMessage,type DeliveryReference} from './fileReference'
+import {blocksContainEvent,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock} from '../utils/conversationWork'
+import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
+
+export interface WorkExpandSignal { seq: number; open: boolean }
+
+interface Props {
+  turn:Event[];next?:Event;a?:Event;b?:Event;live?:Event;results:Map<string,Event>
+  root:string;connected:boolean;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
+  open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
+  completed?:boolean;endTime?:string;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
+  onBeforeAutoCollapse?:()=>void;onAfterAutoCollapse?:()=>void
+}
+
+function checkpointFiles(snapshot:Event,cwd:string,root:string){
+  const files=new Map<string,string|null>()
+  for(const [raw,digest] of Object.entries(snapshot.files||{})){
+    if(!raw.startsWith('/')&&resolveReference('./',cwd,root)?.path!=='')continue
+    const ref=resolveReference(raw+'/.',cwd,root)
+    if(ref?.path)files.set(ref.path,digest)
+  }
+  return files
+}
+
+function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
+  const blocks:TurnBlock[]=[]
+  let pendingGroup:Event[]=[]
+  const flush=()=>{
+    if(pendingGroup.length>=2){
+      blocks.push({type:'tool-group',key:'group:'+pendingGroup[0].id,items:pendingGroup})
+    }else if(pendingGroup.length===1){
+      blocks.push({type:'event',event:pendingGroup[0]})
+    }
+    pendingGroup=[]
+  }
+  for(let i=0;i<turn.length;i++){
+    const e=turn[i]
+    const parsed=parseLocalCommandEvent(e)
+    if(parsed?.kind==='caveat')continue
+    if(parsed?.kind==='command'){
+      flush()
+      const next=turn[i+1]?parseLocalCommandEvent(turn[i+1]):null
+      const output=next&&(next.kind==='stdout'||next.kind==='stderr')?next:undefined
+      const afterOutIdx=i+(output?2:1)
+      const afterOut=turn[afterOutIdx]?parseLocalCommandEvent(turn[afterOutIdx]):null
+      const compact=afterOut?.kind==='compact'?afterOut:undefined
+      const baseDivider=formatLocalCommandDivider(parsed,output)
+      const divider=compact
+        ?{...(baseDivider??formatCompactSummaryDivider(compact,true)),...(compact.summary?{detail:compact.summary}:{})}
+        :baseDivider
+      const events=[e,...(output?[turn[i+1]]:[]),...(compact?[turn[afterOutIdx]]:[])]
+      if(output)i++
+      if(compact)i++
+      if(divider)blocks.push({type:'command-divider',key:'cmd:'+e.id,events,divider})
+      continue
+    }
+    if(parsed?.kind==='compact'){
+      flush()
+      blocks.push({type:'command-divider',key:'cmd:'+e.id,events:[e],divider:formatCompactSummaryDivider(parsed)})
+      continue
+    }
+    if(parsed&&(parsed.kind==='stdout'||parsed.kind==='stderr')){
+      flush()
+      const divider=formatLocalCommandDivider(undefined,parsed)
+      if(divider)blocks.push({type:'command-divider',key:'cmd:'+e.id,events:[e],divider})
+      continue
+    }
+    // 搜索命中具体某条工具行时不折叠，确保定位跳转可见
+    if(isExplorationTool(e)&&e.id!==activeMatch){
+      pendingGroup.push(e)
+    }else{
+      flush()
+      blocks.push({type:'event',event:e})
+    }
+  }
+  flush()
+  return blocks
+}
+
+export default memo(function ConversationTurn({
+  turn,next,a,b,live,results,root,connected,activeMatch,messageFor,open,openTerminal,nodes,
+  completed=false,endTime,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
+}:Props){
+  const assets=new Map<string,{ref:DeliveryReference;source:string;read:boolean}>()
+  const changes=turn.filter(e=>e.kind==='start'&&e.path&&['Write','Edit','MultiEdit','NotebookEdit'].includes(e.name||'')&&results.has(e.tool||'')&&!results.get(e.tool!)?.failed)
+  for(const e of turn){
+    const read=e.kind==='start'&&e.name==='Read'&&results.get(e.tool||'')?.failed===false
+    const readRef=read&&e.path?deliveryReference(e.path,e.cwd,root):null
+    for(const ref of readRef?[readRef]:e.kind==='assistant'?messageFor(e).refs:[]){
+      const key=referenceKey(ref)
+      if(!read||!assets.has(key))assets.set(key,{ref,source:e.id,read})
+    }
+  }
+  const prompt=turn[0]
+  const adjacent=next?.kind==='user'&&next.parent&&turn.at(-1)?.id.split(':')[0]===next.parent
+  let native
+  if(a&&b&&adjacent&&prompt.kind==='user'&&root){
+    const before=checkpointFiles(a,prompt.cwd,root),after=checkpointFiles(b,next.cwd,root)
+    if([...before.keys()].some(p=>after.has(p)))native=compareFiles(before,after,false)
+  }
+  const observed=live?.cwd===root?live.changes:undefined
+  const verified=observed??native
+  const finalReply=turn.filter(e=>e.kind==='assistant').at(-1)
+  const first=turn.find(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
+  const reply=turn.filter(e=>e.kind==='assistant').map(e=>e.text).join('\n\n')
+  const blocks=useMemo(()=>groupTurnBlocks(turn,activeMatch),[turn,activeMatch])
+  const partition=useMemo(()=>partitionTurnBlocks(blocks,results),[blocks,results])
+  const workSummary=useMemo(
+    ()=>partition.collapsible?summarizeWorkProcess(partition.process,results,endTime):undefined,
+    [partition.collapsible,partition.process,results,endTime],
+  )
+  const matchInProcess=useMemo(
+    ()=>partition.collapsible&&blocksContainEvent(partition.process,activeMatch),
+    [partition.collapsible,partition.process,activeMatch],
+  )
+
+  // 历史已完成轮次挂起时即保持收起；正在运行的轮次结束后延迟 650ms 平滑收起并锚定滚动位置。
+  const [settledCompleted,setSettledCompleted]=useState(()=>completed)
+  const [override,setOverride]=useState<'auto'|'open'|'closed'>('auto')
+  const lastSignalSeq=useRef(globalExpandSignal?.seq??0)
+  const pendingScrollRestore=useRef(false)
+
+  useEffect(()=>{
+    if(!globalExpandSignal || globalExpandSignal.seq===lastSignalSeq.current)return
+    lastSignalSeq.current=globalExpandSignal.seq
+    setOverride(globalExpandSignal.open?'open':'closed')
+  },[globalExpandSignal])
+
+  useEffect(()=>{
+    if(!completed){
+      setSettledCompleted(false)
+      return
+    }
+    if(settledCompleted)return
+    const timer=setTimeout(()=>{
+      if(autoCollapse && override==='auto'){
+        onBeforeAutoCollapse?.()
+        pendingScrollRestore.current=true
+      }
+      setSettledCompleted(true)
+    },650)
+    return ()=>clearTimeout(timer)
+  },[completed,settledCompleted,autoCollapse,override,onBeforeAutoCollapse])
+
+  useLayoutEffect(()=>{
+    if(!pendingScrollRestore.current)return
+    pendingScrollRestore.current=false
+    onAfterAutoCollapse?.()
+  },[settledCompleted,onAfterAutoCollapse])
+
+  if(!blocks.length)return null
+  const commandOnlyTurn=blocks.every(b=>b.type==='command-divider')
+  const missingSnapshotHint=!observed&&turn.some(e=>e.kind==='start')?'缺少完整的项目轮初或轮末快照，脚本产物和其他文件变化无法完整归因。':undefined
+
+  const workOpen=matchInProcess
+    ?true
+    :override==='open'
+      ?true
+      :override==='closed'
+        ?false
+        :!autoCollapse
+          ?true
+          :!settledCompleted
+
+  const renderBlock=(block:TurnBlock,suppressAuthor=false)=>{
+    if(block.type==='command-divider'){
+      const matched=block.events.some(ev=>ev.id===activeMatch)
+      return <article key={block.key} data-chat-event={block.events[0].id} ref={el=>{for(const ev of block.events){if(el)nodes.set(ev.id,el);else nodes.delete(ev.id)}}} className="chat-message command-divider" data-match={matched?'true':undefined}>
+        <ConversationCommandDivider divider={block.divider}/>
+      </article>
+    }
+    if(block.type==='tool-group'){
+      const showAuthor=!suppressAuthor&&block.items[0]===first
+      return <article key={block.key} ref={el=>{for(const item of block.items){if(el)nodes.set(item.id,el);else nodes.delete(item.id)}}} className="chat-message start">
+        {showAuthor&&<div className="chat-author"><ClaudeMark/>Claude{block.items[0].time&&<time>{new Date(block.items[0].time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
+        <ConversationToolGroup items={block.items} results={results} root={root} connected={connected} open={(r,src)=>void open(r,src)} terminal={openTerminal}/>
+      </article>
+    }
+    const e=block.event
+    return <article key={e.id} data-chat-event={e.id} ref={el=>{if(el)nodes.set(e.id,el);else nodes.delete(e.id)}} className={'chat-message '+e.kind} data-match={activeMatch===e.id?'true':undefined}>
+      {!suppressAuthor&&e===first&&<div className="chat-author"><ClaudeMark/>Claude{e.time&&<time>{new Date(e.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
+      {e.kind==='thinking'?<ConversationThinking text={e.text} redacted={e.redacted}/>:
+       e.kind==='start'?<ToolRow event={e} result={results.get(e.tool||'')} root={root} connected={connected} open={r=>void open(r,e.id)} terminal={openTerminal}/>:
+       e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open}/>:e.text}</article>
+  }
+
+  return <section className="chat-turn" data-command-turn={commandOnlyTurn?'true':undefined}>
+    {partition.collapsible && workSummary ? <>
+      {partition.leading.map(block=>renderBlock(block,false))}
+      {first&&<div className="chat-author"><ClaudeMark/>Claude{first.time&&<time>{new Date(first.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
+      <ConversationWorkSummary
+        summary={workSummary}
+        open={workOpen}
+        completed={completed}
+        onToggle={()=>setOverride(workOpen?'closed':'open')}
+      >
+        {partition.process.map(block=>renderBlock(block,true))}
+      </ConversationWorkSummary>
+      {partition.final.map(block=>renderBlock(block,true))}
+    </> : blocks.map(block=>renderBlock(block,false))}
+    {reply&&<CopyText value={reply} label="复制回复"/>}
+    {assets.size>0&&<details className="chat-deliveries"><summary>本轮引用的文件与目录 · {assets.size}</summary>{Array.from(assets.entries(),([key,{ref,source,read}])=>{const label=ref.spelling||(ref.root?[ref.root.split('/').pop(),ref.path].filter(Boolean).join('/'):ref.path)||'项目目录';return <button key={key} className="chat-path" onClick={()=>void open(ref,source)}><FileTypeIcon name={ref.path.split('/').pop()||ref.root?.split('/').pop()||''}/>{label}{read&&<span>工具读取</span>}</button>})}</details>}
+    {verified&&<details className="chat-changes"><summary>{observed?'项目文件净变化':'相邻轮初备份的净变化'} · {verified.length}</summary>
+      <p>{observed?'已按 SHA-256 核对项目内常规文件，跳过 .git、链接和跨设备目录。':'仅比较两次 Claude 轮初备份均有记录的项目路径。'} 同期可能有其他写入，无法逐项确定写入者。</p>
+      {verified.map(c=><div key={c.path} className="chat-change-file"><span>{c.state}　</span>{c.state==='删除'?<code>{c.path}</code>:<button className="chat-path" onClick={()=>void open({path:c.path},assets.get(c.path)?.source||prompt.id)}>{c.path}</button>}{finalReply&&assets.get(c.path)?.source===finalReply.id&&<span>　· 最后回复已引用</span>}</div>)}</details>}
+    {changes.length>0&&<details className="chat-changes"><summary title={missingSnapshotHint}>本轮工具记录的修改 · {changes.length}{missingSnapshotHint&&<span className="chat-info-dot" aria-label={missingSnapshotHint}>ⓘ</span>}</summary>{changes.map(e=>{
+      const r=results.get(e.tool!)!,diff=r.patch || (e.before||e.after?[...(e.before||'').split('\n').map(s=>'-'+s),...(e.after||'').split('\n').map(s=>'+'+s)].join('\n'):'')
+      const ref=deliveryReference(e.path!,e.cwd,root)
+      return <details key={e.id} className="chat-change-file"><summary>{e.path}</summary>{ref&&<button className="chat-path" onClick={()=>void open(ref,e.id)}>预览源码</button>}{diff?<pre>{diff.split('\n').map((s,i)=><div key={i} data-change={s[0]}>{s}</div>)}</pre>:<p>工具已完成，记录未提供修改前后的内容。</p>}</details>})}</details>}
+  </section>
+},(before,after)=>{
+  // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
+  return before.root===after.root&&before.connected===after.connected&&before.activeMatch===after.activeMatch&&
+    before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
+    before.completed===after.completed&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
+    before.globalExpandSignal===after.globalExpandSignal&&
+    before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&
+    before.messageFor===after.messageFor&&before.open===after.open&&before.openTerminal===after.openTerminal&&
+    before.nodes===after.nodes&&before.turn.length===after.turn.length&&
+    before.turn.every((event,i)=>event===after.turn[i]&&(!event.tool||before.results.get(event.tool)===after.results.get(event.tool)))
+})

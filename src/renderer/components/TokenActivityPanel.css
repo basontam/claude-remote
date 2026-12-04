@@ -1,0 +1,18 @@
+.settings-content .token-activity{margin:25px 0 20px}
+.settings-content .token-activity header{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.settings-content .token-activity header h3{margin:0;color:var(--ink);font-size:14px;font-weight:600}
+.activity-modes{display:flex;gap:8px}.activity-modes button,.activity-summary button{font:inherit;color:var(--muted);font-size:12px}.activity-modes [aria-pressed=true]{color:var(--ink);font-weight:600}
+.activity-plot{margin:13px 0 3px;--empty:#f0f1f2;--one:#cce6ff;--two:#86c4ff;--three:#378de6;--four:#075cab}
+[data-dark=true] .activity-plot{--empty:#303134;--one:#1c4160;--two:#265f94;--three:#388ed8;--four:#80beff}
+.activity-calendar,.activity-bars,.activity-months{display:grid;grid-template-columns:repeat(var(--weeks),minmax(0,1fr));gap:2px}
+.activity-calendar{grid-auto-flow:column;grid-template-rows:repeat(7,1fr)}
+.activity-calendar i{display:block;aspect-ratio:1;border-radius:24%;background:var(--empty)}.activity-calendar [data-empty=true]{visibility:hidden}
+.activity-calendar [data-level="1"]{background:var(--one)}.activity-calendar [data-level="2"]{background:var(--two)}.activity-calendar [data-level="3"]{background:var(--three)}.activity-calendar [data-level="4"]{background:var(--four)}
+.activity-bars{height:78px;align-items:end}.activity-bars>div{height:100%;display:flex;align-items:end;background:var(--empty);border-radius:3px;overflow:hidden}.activity-bars i{display:block;width:100%;background:var(--three)}
+.activity-plot [data-unknown=true]{background:transparent;box-shadow:inset 0 0 0 1px var(--edge)}
+.activity-bars [data-partial=true] i{border-top:1px dashed var(--four)}
+.activity-months{margin-top:6px;color:var(--muted);font-size:10px;white-space:nowrap;overflow:hidden}
+.activity-summary{display:flex;align-items:center;justify-content:space-between;color:var(--muted);font-size:11px;margin:6px 0 18px}
+.token-activity header strong{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}.token-breakdown{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:10px 0 6px;padding:10px 0;border-top:1px solid var(--edge);border-bottom:1px solid var(--edge);gap:8px}
+.token-breakdown dt,.settings-content .token-activity p{font-size:11px;color:var(--muted)}.token-breakdown dd{font-size:13px;font-variant-numeric:tabular-nums;margin:3px 0 0}.settings-content .token-activity p{margin:7px 0}
+@media(max-width:680px){.activity-calendar,.activity-bars,.activity-months{gap:1px}.token-breakdown{grid-template-columns:repeat(2,minmax(0,1fr))}}

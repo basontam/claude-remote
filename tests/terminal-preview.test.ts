@@ -1,0 +1,192 @@
+import {describe,expect,it} from 'vitest'
+import {Terminal} from '@xterm/xterm'
+import {readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
+import type {ConversationEvent} from '../src/shared/conversation'
+
+const esc='\x1b['
+const row=(n:number,text:string)=>esc+n+';1H'+esc+'2K'+text
+const status=(text:string)=>esc+'38;5;209m✻'+esc+'0m '+text
+const content=(rows:string[],footer='? for shortcuts',draft='')=>esc+'2J'+
+  [...rows,'──────────','❯ '+draft,'──────────',footer].map((text,i)=>row(i+1,text)).join('')
+const event=(id:string,kind:ConversationEvent['kind'],text='',name?:string):ConversationEvent=>({id,kind,text,name,time:'',cwd:'/'})
+
+function fixture(){
+  const term=new Terminal({allowProposedApi:true,rows:18,cols:100,scrollback:80})
+  const tracker=new TerminalPreviewTracker()
+  const write=(data:string)=>new Promise<void>(resolve=>term.write(data,resolve))
+  async function draw(data:string){
+    await write(data)
+    return tracker.draw(readTerminalPreviewScreen(term))
+  }
+  return {term,tracker,write,draw}
+}
+
+describe('终端对话预览',()=>{
+  it('编号与自定义具名窗格上边框允许渲染终端活动状态，并拒绝宽度不匹配边框',async()=>{
+    const {term,write}=fixture()
+    try{
+      term.resize(134,18)
+      const top='─'.repeat(125)+' 会话 3 ─'
+      const screen=[status('Thinking…'),top,'❯\xa0','─'.repeat(134),'  fable-5-2 · $0.00 · 5h 1%',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)']
+      await write(screen.map((line,i)=>row(i+1,line)).join(''))
+      expect(readTerminalPreviewScreen(term)?.status).toBe('✻ Thinking…')
+      await write(row(2,'─'.repeat(127)+' test ─'))
+      expect(readTerminalPreviewScreen(term)?.status).toBe('✻ Thinking…')
+      await write(row(2,top.replace('会话 3','超长文档 3')))
+      expect(readTerminalPreviewScreen(term)).toBeUndefined()
+    }finally{term.dispose()}
+  })
+  it('只显示连接建立后的正文、工具阶段和带样式的原生状态原文',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      const old=['❯ 前一轮','● 旧回复']
+      await draw(content([...old,'✻ 假状态… (99s…)'],'? for shortcuts','还没提交'))
+      expect(await draw(content([...old,'✻ 假状态… (100s…)']))).toBeUndefined()
+      tracker.arm()
+      await draw(content(old))
+      const first=await draw(content([...old,'❯ 本轮','● 新答案片段',status('抛光中… (12s…)')],'esc to interrupt','草稿'))
+      expect(first).toMatchObject({prompt:'本轮',status:'✻ 抛光中… (12s…)',parts:[{kind:'assistant',text:'新答案片段'}]})
+      const next=await draw(content([...old,'❯ 本轮','● 新答案片段已增长','● Bash(命令参数)','  ⎿   工具原始输出',
+        '∴ 隐藏思考','  思考续行','● 第二段',status('Working… (17s… · 412 tokens)')],'esc to interrupt','草稿'))
+      expect(next?.parts).toEqual([{kind:'assistant',text:'新答案片段已增长'},{kind:'tool',name:'Bash'},{kind:'assistant',text:'第二段'}])
+      expect(next?.thinking).toBe('隐藏思考\n思考续行')
+      expect(next?.status).toBe('✻ Working… (17s… · 412 tokens)')
+      const ended=tracker.stop()
+      expect(ended?.status).toBeUndefined()
+      expect((await draw(row(10,status('Working… (18s…)'))))?.status).toBeUndefined()
+    }finally{term.dispose()}
+  })
+
+  it('普通屏和备用屏各自有锚点，失去锚点或回滚时剔除正文',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 普通屏旧回复']))
+      expect(await draw(esc+'?1049h'+content(['● 备用屏初始旧回复',status('Thinking… (10s…)')]))).toBeUndefined()
+      await draw(content(['● 备用屏初始旧回复']))
+      expect((await draw(content(['● 备用屏初始旧回复','❯ 新问题','● 新回应',status('Thinking… (1s…)')])) )?.parts)
+        .toEqual([{kind:'assistant',text:'新回应'}])
+      expect((await draw(content(['● 没有边界的替换画面',status('Thinking… (2s…)')])) )?.parts).toEqual([])
+      await draw(esc+'?1049l'+Array.from({length:36},(_,i)=>'原生终端滚动 '+i+'\r\n').join(''))
+      term.scrollLines(-10)
+      expect(readTerminalPreviewScreen(term)).toBeUndefined()
+    }finally{term.dispose()}
+  })
+
+  it('权限界面不泄漏状态与正文，并按同轮正式事件逐项替换',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      const preview=await draw(content(['● 历史','❯ 本轮','● 正式正文片段继续增长','● Read(隐藏参数)','● 下个片段',
+        status('Thinking… (12s…)')]))
+      const user=event('user','user','本轮'),assistant=event('assistant','assistant','正式正文片段继续增长')
+      expect(reconcileTerminalPreview(preview!,[user,event('partial','assistant','正式正文片段')]))
+        .toEqual([{kind:'assistant',text:'继续增长'},{kind:'tool',name:'Read'},{kind:'assistant',text:'下个片段'}])
+      expect(reconcileTerminalPreview(preview!,[user,assistant])).toEqual([{kind:'tool',name:'Read'},{kind:'assistant',text:'下个片段'}])
+      expect(reconcileTerminalPreview(preview!,[user,assistant,event('tool','start','','Read')]))
+        .toEqual([{kind:'assistant',text:'下个片段'}])
+      expect(reconcileTerminalPreview(preview!,[user,assistant,event('end','end')])).toBeUndefined()
+      expect((await draw(content(['● 历史','❯ 本轮','Do you want to proceed?',status('Thinking… (13s…)')],
+        'Esc to deny')))).toMatchObject({parts:[],status:undefined})
+    }finally{term.dispose()}
+  })
+
+  it('同一活动在列宽变化后仍显示原生状态，正文重新等待锚点',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      tracker.arm(true)
+      const first=await draw(content(['● 历史','● 正在生成的正文',status('Custom… (4s…)')]))
+      expect(first?.status).toBe('✻ Custom… (4s…)')
+      term.resize(105,18)
+      const resized=await draw(content(['● 历史','● 重排后的正文',status('Custom… (5s…)')]))
+      expect(resized).toMatchObject({status:'✻ Custom… (5s…)',parts:[]})
+      expect((await draw(row(3,status('Custom… (6s…)'))))?.status).toBe('✻ Custom… (6s…)')
+    }finally{term.dispose()}
+  })
+
+  it('浅色主题黑字正文、底部 Auto-update 常驻提示与 spinner 附注均不阻塞实时预览',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      term.resize(134,24)
+      const borderLine=esc+'37m'+'─'.repeat(134)+esc+'0m'
+      const updateNotice=esc+'54C'+esc+'31;22m✘ Auto-update failed · Try '+esc+'1mclaude doctor'+esc+'22m or '+esc+'1mnpm i -g @anthropic-ai/claude-code'+esc+'0m  '
+      const renderReal=(bodyRows:string[],footerRight='(shift+tab to cycle)')=>esc+'?1049h'+esc+'2J'+
+        bodyRows.map((line,i)=>row(i+1,line)).join('')+
+        row(18,updateNotice)+
+        row(19,borderLine)+
+        row(20,'❯\xa0')+
+        row(21,borderLine)+
+        row(22,'  '+esc+'30;2mopus-5-5 · ctx 57% · $26.78 · 5h 5%'+esc+'0m')+
+        row(23,'  '+esc+'31m⏵⏵ bypass permissions on'+esc+'30;2m '+footerRight+esc+'0m')
+      const prior=[
+        '  - 01_sample_report.docx',
+        esc+'30;2m✻'+esc+'0m '+esc+'30;2mBaked for 41m 54s · done 12:59 PM'+esc+'0m',
+      ]
+      expect(await draw(renderReal(prior))).toBeUndefined()
+      const armed=tracker.arm(false,'好的，先这样，我先仔细看看')
+      const busy=await draw(renderReal([
+        ...prior,
+        esc+'47;23;22m❯ 好的，先这样，我先仔细看看'+' '.repeat(40)+esc+'0m',
+        esc+'30m●'+esc+'1C'+esc+'0m好的，你先看，有意见直接说改哪份、哪一节就行。',
+        '  看的时候可以优先核这几处：',
+        esc+'38;5;209m∗'+esc+'0m '+esc+'38;5;209mPondering… (4s · thinking)'+esc+'0m',
+        '  ⎿  Tip: Run /compact when context is high',
+      ],'· esc to interrupt'))
+      expect(busy?.round).toBe(armed.round)
+      expect(busy?.active).toBe(true)
+      expect(busy?.prompt).toBe('好的，先这样，我先仔细看看')
+      expect(busy?.status).toBe('∗ Pondering… (4s · thinking)')
+      expect(busy?.parts).toEqual([{kind:'assistant',text:'好的，你先看，有意见直接说改哪份、哪一节就行。\n看的时候可以优先核这几处：'}])
+    }finally{term.dispose()}
+  })
+
+  it('前缀锚点失效但存在新已提交提示行时可自动重建锚点，无 spinner 时仍保持 active 忙碌态',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      await draw(content(['● 上一轮旧回复','transient notice that vanishes']))
+      tracker.arm(false,'帮我核对表格')
+      const busyOnly=await draw(content(['❯ 帮我核对表格'],'esc to interrupt'))
+      expect(busyOnly?.active).toBe(true)
+      expect(busyOnly?.status).toBeUndefined()
+      expect(busyOnly?.prompt).toBe('帮我核对表格')
+      expect(busyOnly?.parts).toEqual([])
+      const streaming=await draw(content([
+        '❯ 帮我核对表格',
+        '∴ 正在比对原表与新口径',
+        esc+'30m●'+esc+'0m 已经开始核对。',
+        status('Working… (3s…)'),
+      ],'esc to interrupt'))
+      expect(streaming?.thinking).toBe('正在比对原表与新口径')
+      expect(streaming?.status).toBe('✻ Working… (3s…)')
+      expect(streaming?.parts).toEqual([{kind:'assistant',text:'已经开始核对。'}])
+    }finally{term.dispose()}
+  })
+
+  it('后台子智能体运行期间主回合已 Stop，子智能体结束后主会话自动续跑能立即解锁实时预览',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      // 1. 主回合派发两个后台子智能体后结束（Stop -> tracker.stop()），但底栏仍显示 2 running，且框上方有瞬态 agent 栏
+      await draw(content(['● 历史消息']))
+      tracker.arm(false,'派发校验')
+      const waiting=['● 历史消息','❯ 派发校验','● 已派发两个子智能体独立校验。',esc+'30;2m  2 local agents · ↓ to manage'+esc+'0m']
+      await draw(content(waiting,'esc to cancel · 2 running'))
+      tracker.stop()
+      // 停留帧不应误唤醒
+      const stillWaiting=await draw(content(waiting,'esc to cancel · 2 running'))
+      expect(stillWaiting?.active).toBe(false)
+      expect(stillWaiting?.status).toBeUndefined()
+      // 2. 子智能体结束，瞬态 2 local agents 行消失，主会话在无新 ❯ 提示行情况下自动续跑并流式输出
+      const resumed=await draw(content([
+        '● 历史消息',
+        '❯ 派发校验',
+        '● 已派发两个子智能体独立校验。',
+        '● 两个子智能体均已完成校验，结论如下：',
+        status('Synthesizing… (2s…)'),
+      ],'esc to interrupt'))
+      expect(resumed?.active).toBe(true)
+      expect(resumed?.status).toBe('✻ Synthesizing… (2s…)')
+      expect(resumed?.parts).toEqual([{kind:'assistant',text:'两个子智能体均已完成校验，结论如下：'}])
+    }finally{term.dispose()}
+  })
+})

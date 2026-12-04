@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 统一受管容器入口：
+# 1. 在普通 SSH/非 tmux 交互终端中运行时，自动纳入受管 tmux -L default 会话并注入
+#    SERVERSYNC_TMUX / SERVERSYNC_PANE，防止关终端后留下无法接回的 Docker 孤儿进程。
+# 2. 已处于 tmux 中时，开启当前窗口 allow-passthrough 并完整透传 TMUX/TMUX_PANE。
+# 3. 非交互调用（-p/--print/--help/--version/管道等）直接透传执行，不包裹 tmux。
+
+MANAGED_ROOT="${SERVERSYNC_MANAGED_ROOT:-/opt/claude-code/workspace}"
+CLAUDE_CONFIG="${SERVERSYNC_CLAUDE_CONFIG_DIR:-/opt/claude-code/home/.claude}"
+SESSION_ENTRY="${SERVERSYNC_SESSION_ENTRY:-/usr/local/bin/serversync-session}"
+RUNNER_BIN="${SERVERSYNC_MANAGED_RUNNER_BIN:-/usr/local/bin/run-managed-claude}"
+
+is_noninteractive_arg() {
+  local first="${1:-}"
+  case "$first" in
+    -h|--help|-v|--version|mcp|config|doctor|update|login|logout|setup-token|migrate-installer|plugin|plugins)
+      return 0 ;;
+  esac
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      -p|--print|-h|--help|-v|--version) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+extract_resume_uuid() {
+  if [ "$#" -eq 2 ] && { [ "$1" = "--resume" ] || [ "$1" = "-r" ]; }; then
+    local cand
+    cand="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
+    if [[ "$cand" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  elif [ "$#" -eq 1 ] && [[ "$1" =~ ^(--resume|-r)=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$ ]]; then
+    printf '%s' "${BASH_REMATCH[2]}" | tr 'A-F' 'a-f'
+    return 0
+  fi
+  return 1
+}
+
+pick_managed_session() {
+  # Interactive numbered picker for interactive SSH terminals: zero UUID memorization,
+  # directly attaches to the canonical tmux pane instead of spawning a second PID.
+  python3 - "$SESSION_ENTRY" "$CLAUDE_CONFIG" "$MANAGED_ROOT" <<'PY'
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+entry, cfg_dir, managed_root = sys.argv[1:4]
+uuid_re = re.compile(r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
+
+live_status = {}
+if os.path.isfile(entry) and os.access(entry, os.X_OK):
+    try:
+        r = subprocess.run([entry, "inventory", "managed"], text=True, capture_output=True, timeout=6)
+        if r.returncode == 0:
+            data = json.loads(r.stdout)
+            for proc in data.get("live", []):
+                for sid in proc.get("ids", []):
+                    sid_l = str(sid).lower()
+                    st = proc.get("status") or "live"
+                    if live_status.get(sid_l) != "busy":
+                        live_status[sid_l] = st
+    except Exception:
+        pass
+
+rows = {}
+cfg = Path(cfg_dir)
+
+def upsert(sid, title="", cwd="", ts=0.0):
+    if not isinstance(sid, str) or not uuid_re.fullmatch(sid):
+        return
+    sid = sid.lower()
+    item = rows.setdefault(sid, {"id": sid, "title": "", "cwd": "", "ts": 0.0})
+    if ts > item["ts"]:
+        item["ts"] = ts
+    if title and (not item["title"] or ts >= item["ts"]):
+        item["title"] = " ".join(str(title).split())[:72]
+    if cwd and (not item["cwd"] or ts >= item["ts"]):
+        item["cwd"] = str(cwd)
+
+sessions_dir = cfg / "sessions"
+if sessions_dir.is_dir():
+    for p in sessions_dir.glob("*.json"):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict):
+                ts = float(d.get("updatedAt") or d.get("startedAt") or 0)
+                if ts > 1e12:
+                    ts /= 1000.0
+                upsert(d.get("sessionId"), d.get("name") or "", d.get("cwd") or "", ts or p.stat().st_mtime)
+        except Exception:
+            continue
+
+projects_dir = cfg / "projects"
+if projects_dir.is_dir():
+    for root, dirs, files in os.walk(projects_dir):
+        dirs[:] = [d for d in dirs if d != "subagents"]
+        for fn in files:
+            if not fn.endswith(".jsonl"):
+                continue
+            sid = fn[:-6]
+            if not uuid_re.fullmatch(sid):
+                continue
+            fpath = Path(root) / fn
+            try:
+                st = fpath.stat()
+                title, cwd = "", ""
+                with fpath.open("rb") as f:
+                    head = f.read(32768).splitlines()
+                    if st.st_size > 32768:
+                        f.seek(max(0, st.st_size - 16384))
+                        tail = f.read(16384).splitlines()
+                    else:
+                        tail = []
+                for raw in head + tail:
+                    try:
+                        ev = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if not cwd and isinstance(ev.get("cwd"), str):
+                        cwd = ev["cwd"]
+                    if ev.get("type") == "custom-title" and isinstance(ev.get("customTitle"), str):
+                        title = ev["customTitle"]
+                    elif not title and ev.get("type") == "summary" and isinstance(ev.get("summary"), str):
+                        title = ev["summary"]
+                    elif not title and ev.get("type") == "user":
+                        msg = ev.get("message", {})
+                        content = msg.get("content") if isinstance(msg, dict) else ""
+                        if isinstance(content, list):
+                            text = " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+                        else:
+                            text = content if isinstance(content, str) else ""
+                        text = re.sub(r"<[^>]+>.*?</[^>]+>", "", text, flags=re.S).strip()
+                        if text and not text.startswith("/"):
+                            title = text
+                upsert(sid, title, cwd, st.st_mtime)
+            except Exception:
+                continue
+
+for sid in live_status:
+    upsert(sid, "", "", time.time())
+
+items = list(rows.values())
+items.sort(key=lambda x: (0 if x["id"] in live_status else 1, -x["ts"]))
+items = items[:20]
+
+if not items:
+    sys.exit(2)
+
+def rel_time(ts):
+    if not ts:
+        return ""
+    diff = max(0, int(time.time() - ts))
+    if diff < 60:
+        return "刚刚"
+    if diff < 3600:
+        return f"{diff // 60}分钟前"
+    if diff < 86400:
+        return f"{diff // 3600}小时前"
+    return f"{diff // 86400}天前"
+
+def to_host_dir(cwd):
+    if not cwd:
+        return managed_root
+    if cwd == "/workspace":
+        return managed_root
+    if cwd.startswith("/workspace/"):
+        cand = managed_root + cwd[len("/workspace"):]
+        if os.path.isdir(cand):
+            return cand
+    if (cwd == managed_root or cwd.startswith(managed_root + "/")) and os.path.isdir(cwd):
+        return cwd
+    return managed_root
+
+tty_out = open("/dev/tty", "w", encoding="utf-8")
+tty_in = open("/dev/tty", "r", encoding="utf-8")
+try:
+    tty_out.write("\n可接回的 Claude 会话（直接复用原进程，不产生冲突）：\n")
+    for idx, it in enumerate(items, 1):
+        st = live_status.get(it["id"])
+        badge = "● 忙碌中" if st == "busy" else ("● 运行中" if st else "○ 历史  ")
+        label = it["title"] or it["id"]
+        meta = " · ".join(p for p in (rel_time(it["ts"]), it["cwd"]) if p)
+        tty_out.write(f"  [{idx:2d}] {badge}  {label}\n")
+        if meta:
+            tty_out.write(f"       {meta}\n")
+    tty_out.write("\n输入编号接回会话（q 取消，直接回车使用原生 --resume）: ")
+    tty_out.flush()
+    choice = tty_in.readline().strip()
+finally:
+    tty_out.close()
+    tty_in.close()
+
+if choice.lower() in ("q", "quit", "exit"):
+    sys.exit(3)
+if not choice:
+    sys.exit(2)
+if not choice.isdigit() or not (1 <= int(choice) <= len(items)):
+    sys.stderr.write("无效编号。\n")
+    sys.exit(3)
+picked = items[int(choice) - 1]
+print(picked["id"] + "\t" + to_host_dir(picked["cwd"]))
+PY
+}
+
+resolve_host_and_container_dir() {
+  local cur
+  cur="$(pwd -P 2>/dev/null || pwd)"
+  if [ "$cur" = "$MANAGED_ROOT" ]; then
+    HOST_DIR="$MANAGED_ROOT"
+    CONTAINER_DIR="/workspace"
+  elif [[ "$cur" == "$MANAGED_ROOT/"* ]]; then
+    HOST_DIR="$cur"
+    CONTAINER_DIR="/workspace/${cur#"$MANAGED_ROOT/"}"
+  else
+    HOST_DIR="$MANAGED_ROOT"
+    CONTAINER_DIR="/workspace"
+  fi
+}
+
+# 已在 tmux 内：若携带 --resume <uuid> 先核验是否已有受管活跃会话，避免重复拉起第二 PID
+if [ -n "${TMUX:-}" ]; then
+  if inside_uuid="$(extract_resume_uuid "$@")" && [ -x "$SESSION_ENTRY" ]; then
+    if inspect_json="$("$SESSION_ENTRY" inspect managed "$inside_uuid" 2>/dev/null)"; then
+      target_tmux="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); t=d["instances"][0].get("target") if d.get("state")=="active" and d.get("instances") else None; print(t["sid"]+":"+t["win"]+"."+t["pane"] if t else "")' "$inspect_json" 2>/dev/null || true)"
+      if [ -n "$target_tmux" ]; then
+        if tmux -L default switch-client -t "$target_tmux" 2>/dev/null; then
+          exit 0
+        fi
+        echo "ServerSync: 该会话已在受管终端中运行（UUID $inside_uuid），已阻止在当前窗格重复启动第二进程。" >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ -n "${TMUX_PANE:-}" ]; then
+    tmux set-option -w -t "$TMUX_PANE" allow-passthrough on 2>/dev/null || true
+  fi
+  if [ "$#" -eq 0 ]; then
+    set -- claude
+  else
+    set -- claude "$@"
+  fi
+  exec sudo --preserve-env=TMUX,TMUX_PANE "$RUNNER_BIN" "$@"
+fi
+
+# 非交互或显式跳过自动托管时直接执行
+if [ "${TTMUX_NO_AUTO_TMUX:-0}" = "1" ] || [ ! -t 0 ] || [ ! -t 1 ] || ! command -v tmux >/dev/null 2>&1 || is_noninteractive_arg "$@"; then
+  if [ "$#" -eq 0 ]; then
+    set -- claude
+  else
+    set -- claude "$@"
+  fi
+  exec sudo --preserve-env=TMUX,TMUX_PANE "$RUNNER_BIN" "$@"
+fi
+
+resolve_host_and_container_dir
+
+# 交互终端且不在 tmux 中：
+# 1) 纯 `--resume <uuid>` -> 走 serversync-session ensure + attach
+# 2) 无参 `--resume` / `-r` / `--attach` / `-l` -> 弹出编号选择器，选中后同样直接 attach 原 tmux，零新 PID
+resume_uuid=""
+if picked_uuid="$(extract_resume_uuid "$@")"; then
+  resume_uuid="$picked_uuid"
+elif [ "$#" -eq 1 ] && { [ "$1" = "--resume" ] || [ "$1" = "-r" ] || [ "$1" = "--attach" ] || [ "$1" = "-l" ]; } && [ -x "$SESSION_ENTRY" ]; then
+  set +e
+  pick_out="$(pick_managed_session)"
+  pick_rc=$?
+  set -e
+  if [ "$pick_rc" -eq 0 ] && [ -n "$pick_out" ]; then
+    resume_uuid="${pick_out%%$'\t'*}"
+    picked_dir="${pick_out#*$'\t'}"
+    if [ -n "$picked_dir" ] && [ -d "$picked_dir" ]; then
+      HOST_DIR="$picked_dir"
+    fi
+  elif [ "$pick_rc" -eq 3 ]; then
+    exit 0
+  elif [ "$1" = "--attach" ] || [ "$1" = "-l" ]; then
+    echo "未找到可接回的会话。" >&2
+    exit 1
+  fi
+fi
+
+if [ -n "$resume_uuid" ] && [ -x "$SESSION_ENTRY" ]; then
+  "$SESSION_ENTRY" ensure managed "$resume_uuid" "$HOST_DIR" >/dev/null
+  conn_token="$(python3 -c 'import uuid; print(str(uuid.uuid4()))' 2>/dev/null || cat /proc/sys/kernel/random/uuid)"
+  exec "$SESSION_ENTRY" attach managed "$resume_uuid" "$conn_token"
+fi
+
+# 其他交互式启动（无参新建、--session-id、--resume 交互选择器等）：自动托管进 tmux -L default 并注入 SERVERSYNC_TMUX / SERVERSYNC_PANE
+session_uuid=""
+has_resume_or_continue=0
+args=("$@")
+i=0
+while [ "$i" -lt "${#args[@]}" ]; do
+  a="${args[$i]}"
+  case "$a" in
+    --resume|-r|--continue|-c|--resume=*|-r=*)
+      has_resume_or_continue=1 ;;
+    --session-id)
+      if [ $((i + 1)) -lt "${#args[@]}" ]; then
+        cand="$(printf '%s' "${args[$((i + 1))]}" | tr 'A-F' 'a-f')"
+        if [[ "$cand" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+          session_uuid="$cand"
+        fi
+      fi
+      ;;
+    --session-id=*)
+      cand="$(printf '%s' "${a#--session-id=}" | tr 'A-F' 'a-f')"
+      if [[ "$cand" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        session_uuid="$cand"
+      fi
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [ -n "$session_uuid" ]; then
+  tmux_name="ttmux-claude--${session_uuid}"
+elif [ "$has_resume_or_continue" -eq 0 ]; then
+  session_uuid="$(python3 -c 'import uuid; print(str(uuid.uuid4()))' 2>/dev/null || cat /proc/sys/kernel/random/uuid)"
+  tmux_name="ttmux-claude--${session_uuid}"
+  args=(--session-id "$session_uuid" "${args[@]}")
+else
+  short_id="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])' 2>/dev/null || date +%s)"
+  tmux_name="ttmux-claude-cli-${short_id}"
+fi
+
+# 如果规范化 tmux 已存在且活跃，直接附着而不重复拉起
+if tmux -L default has-session -t "=${tmux_name}" 2>/dev/null; then
+  exec tmux -L default attach-session -t "=${tmux_name}"
+fi
+
+# 若是纯无额外参数的 `--session-id <uuid>`，使用与 serversync-session 完全一致的 6 参数标准命令形态（完美兼容 session-controls.py）
+if [ "${#args[@]}" -eq 2 ] && [ "${args[0]}" = "--session-id" ]; then
+  launch_cmd="$(python3 - "$RUNNER_BIN" "$CONTAINER_DIR" "${args[1]}" <<'PY'
+import shlex, sys
+runner, cwd, sid = sys.argv[1:4]
+shell = 'cd -- "$1" && exec claude --session-id "$2"'
+print('exec ' + shlex.join(["sudo", "-n", runner, "env"]) +
+      ' "SERVERSYNC_TMUX=$TMUX" "SERVERSYNC_PANE=$TMUX_PANE" ' +
+      shlex.join(["sh", "-c", shell, "session", cwd, sid]))
+PY
+)"
+else
+  launch_cmd="$(python3 - "$RUNNER_BIN" "$CONTAINER_DIR" "${args[@]}" <<'PY'
+import shlex, sys
+runner, cwd, *cli = sys.argv[1:]
+shell = 'cd -- "$1" && shift && exec claude "$@"'
+print('exec ' + shlex.join(["sudo", "-n", runner, "env"]) +
+      ' "SERVERSYNC_TMUX=$TMUX" "SERVERSYNC_PANE=$TMUX_PANE" ' +
+      shlex.join(["sh", "-c", shell, "session", cwd, *cli]))
+PY
+)"
+fi
+
+tmux -L default new-session -d -s "$tmux_name" -c "$HOST_DIR" "$launch_cmd"
+tmux -L default set-option -t "=${tmux_name}" status off 2>/dev/null || true
+tmux -L default set-option -w -t "=${tmux_name}:" allow-passthrough on 2>/dev/null || true
+exec tmux -L default attach-session -t "=${tmux_name}"

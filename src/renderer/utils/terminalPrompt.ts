@@ -1,0 +1,588 @@
+import type { Terminal } from '@xterm/xterm'
+import { readTerminalInputState, type LocalTerminalInput } from './sessionFooter'
+
+export type TerminalPromptKind = 'approval' | 'plan' | 'question' | 'choice' | 'confirm'
+
+export interface TerminalPromptOption {
+  index: number
+  number?: number
+  label: string
+  description?: string
+  selected: boolean
+  checked?: boolean
+  freeText: boolean
+  isSubmit?: boolean
+}
+
+export interface TerminalPromptTab {
+  label: string
+  done: boolean
+  active: boolean
+}
+
+export interface TerminalInteractivePrompt {
+  /** 标识同一题/同一审批框本身（多选勾选或光标移动时保持不变，翻题或新审批时变化） */
+  id: string
+  /** 包含选中光标与勾选状态的完整签名，用于渲染层去重 */
+  signature: string
+  kind: TerminalPromptKind
+  badge: string
+  title: string
+  contextLines: string[]
+  tabs?: TerminalPromptTab[]
+  options: TerminalPromptOption[]
+  selectedIndex: number
+  multiSelect: boolean
+  canCancel: boolean
+  hint?: string
+  confirmDefault?: 'yes' | 'no'
+}
+
+export type PromptAction =
+  | { type: 'select'; index: number }
+  | { type: 'toggle'; index: number }
+  | { type: 'text'; index: number; text: string }
+  | { type: 'submit' }
+  | { type: 'cancel' }
+
+export interface KeystrokeStep {
+  data: string
+  delayMs: number
+}
+
+const RULE_LINE = /^\s*(?:[─━═]{5,}|╭[─━]+╮|╰[─━]+╯|┌[─━]+┐|└[─━]+┘|├[─━]+┤)\s*$/u
+const BOX_WRAP = /^\s*[│┃]\s?(.*?)\s?[│┃]\s*$/u
+const INTERRUPT_OR_RUNNING = /(?:^|[·•|]\s*|\s{2,})(?:esc to interrupt|esc to cancel[^·•|]*\brunning\b|\? for shortcuts|←\/→ to adjust effort)(?:$|\s*[·•|])/i
+const ACTION_HINT = /(?:^|[·•|]\s*|\s{2,})(?:esc to (?:cancel|deny|close|go back|exit)|tab to amend|enter to (?:select|confirm|submit|continue)|space to (?:toggle|select)|↑\/↓ to (?:navigate|move|select)|ctrl-?g to edit|ctrl\+e to explain)(?:\s|$|[·•|])/i
+const CANCEL_HINT = /\besc to (?:cancel|deny|close|go back|exit)\b/i
+const APPROVAL_HINT = /\b(?:esc to deny|tab to amend|ctrl\+e to explain)\b/i
+const MULTI_HINT = /\bspace to (?:toggle|select)\b/i
+const NUMBERED_OPTION = /^(\s*)([❯›>])?\s*(\d{1,2})\.\s*(?:\[([ xX✓✔●]?)\]\s*|([☐☑✓✔])\s*)?(.+)$/u
+const CHECKBOX_OPTION = /^(\s*)([❯›>])?\s*(?:\[([ xX✓✔●]?)\]|([☐☑✓✔]))\s+(.+)$/u
+const CURSOR_OPTION = /^(\s*)([❯›>])\s+(.+)$/u
+const SHORT_ACTION_LABEL = /^(?:submit(?:\s+answers?)?|next|confirm|done|continue|cancel|back|skip|yes(?:,\s*[^.]{0,40})?|no(?:,\s*[^.]{0,40})?|chat about this|提交|下一步|确认|取消|跳过|返回)$/i
+const SUBMIT_LABEL = /^(?:submit(?:\s+answers?)?|next|confirm|done|continue|提交|下一步|确认)$/i
+const FREE_TEXT_LABEL = /^(?:type\s+(?:something|here|a\s+custom|your\s+own|custom)|other\b|tell\s+claude\b|no,\s*(?:and\s*)?tell\s+claude\b|custom\s+(?:answer|response|input)|自定义|输入其他|其他(?:（|\(|：|:|$))/i
+const INTERNAL_MENU_TITLE = /^(?:select\s+model|choose\s+model|models?\b|select\s+(?:reasoning\s+)?effort|reasoning\s+effort|effort\s+level|choose\s+a?\s*theme|select\s+(?:a\s+)?theme|resume\s+session|select\s+a?\s*session|settings\b|configure\b|manage\s+mcp|permissions\b)/i
+const MODEL_OPTION = /^(?:default\s*\(recommended\)|sonnet\b|opus\b|haiku\b|claude-(?:sonnet|opus|haiku|fable)|opusplan\b)/i
+const TOOL_HEADER = /^(?:(Bash|Read|Edit|Write|MultiEdit|NotebookEdit|WebFetch|WebSearch|Glob|Grep|Agent|Skill|MCP)\b(?:\s+(?:command|file|tool))?|Fetch\b|Run\s+command\b)/i
+const CONFIRM_END = /^(.+?)\s*(?:\[(y\/n|Y\/n|y\/N|yes\/no|Yes\/No)\]|\((y\/n|Y\/n|y\/N|yes\/no|Yes\/No)\))\s*:?\s*$/
+
+function stripBox(line: string): string {
+  const m = BOX_WRAP.exec(line)
+  return m ? m[1] : line
+}
+
+function isFreeTextOption(label: string): boolean {
+  const trimmed = label.trim()
+  return FREE_TEXT_LABEL.test(trimmed) || /\btell claude what to\b/i.test(trimmed)
+}
+
+function parseCheckboxMark(bracket?: string, symbol?: string): boolean | undefined {
+  if (bracket !== undefined) return /[xX✓✔●]/.test(bracket)
+  if (symbol !== undefined) return /[☑✓✔]/.test(symbol)
+  return undefined
+}
+
+function parseTabBar(line: string): TerminalPromptTab[] | undefined {
+  const stripped = line.replace(/^\s*[←◄]\s*/, '').replace(/\s*[→►]\s*$/, '').trim()
+  if (!stripped) return undefined
+  const matches = [...stripped.matchAll(/(?:([☐☑✓✔])|\[([ xX✓✔])\])\s*([^☐☑✓✔\[\]]+?)(?=\s{2,}(?:[☐☑✓✔]|\[[ xX✓✔]\])|$)/gu)]
+  if (matches.length < 2) return undefined
+  const tabs: TerminalPromptTab[] = []
+  let activeAssigned = false
+  for (const m of matches) {
+    const label = m[3].trim()
+    if (!label) continue
+    const done = m[1] ? /[☑✓✔]/.test(m[1]) : /[xX✓✔]/.test(m[2] || '')
+    const isSubmitTab = /^submit$/i.test(label)
+    const active = !activeAssigned && !done && !isSubmitTab
+    if (active) activeAssigned = true
+    tabs.push({ label, done, active })
+  }
+  if (tabs.length < 2) return undefined
+  if (!activeAssigned) tabs[tabs.length - 1].active = true
+  return tabs
+}
+
+function isInternalControlMenu(title: string, options: TerminalPromptOption[], hint: string): boolean {
+  if (INTERNAL_MENU_TITLE.test(title.trim())) return true
+  if (/←\/→ to adjust effort/i.test(hint)) return true
+  if (
+    options.length >= 2 &&
+    !/do you want|would you like|proceed|allow|permission|question|which|how|what/i.test(title) &&
+    options.filter(o => MODEL_OPTION.test(o.label.trim())).length >= Math.min(2, options.length)
+  ) {
+    return true
+  }
+  return false
+}
+
+function detectToolBadge(contextLines: string[], title: string): string | undefined {
+  for (const line of [title, ...contextLines]) {
+    const m = TOOL_HEADER.exec(line.trim())
+    if (m) return m[1] || 'Bash'
+  }
+  if (/\b(?:make this edit|edit to|write to)\b/i.test(title)) return 'Edit'
+  if (/\b(?:run this command|bash command)\b/i.test(title)) return 'Bash'
+  return undefined
+}
+
+function buildIds(
+  kind: TerminalPromptKind,
+  title: string,
+  tabs: TerminalPromptTab[] | undefined,
+  options: TerminalPromptOption[],
+  contextLines: string[],
+  selectedIndex: number,
+): { id: string; signature: string } {
+  const id = JSON.stringify([
+    kind,
+    title,
+    tabs?.map(t => [t.label, t.done, t.active]) ?? null,
+    options.map(o => [o.number ?? null, o.label, o.freeText, !!o.isSubmit]),
+  ])
+  const signature = JSON.stringify([
+    id,
+    selectedIndex,
+    options.map(o => o.checked ?? null),
+    contextLines.slice(0, 6),
+  ])
+  return { id, signature }
+}
+
+/**
+ * 纯函数解析终端视口逻辑行中的 Claude Code / CLI 交互式询问、工具确认、计划确认与多选问卷。
+ * 调用方在标准聊天输入框处于 idle / draft / busy 时应直接跳过，避免正文列表误判。
+ */
+export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalInteractivePrompt | undefined {
+  const lines = rawLines.map(line => stripBox(line).replace(/\u00a0/g, ' ').trimEnd())
+  let end = lines.length - 1
+  while (end >= 0 && !lines[end].trim()) end--
+  if (end < 0) return undefined
+
+  // 1. 先检查底部 6 条非空逻辑行是否存在原生交互提示栏（Esc to cancel / Enter to select / Tab to amend 等）
+  let hintIdx = -1
+  let hintText = ''
+  const nonEmptyTail: number[] = []
+  for (let i = end; i >= 0 && nonEmptyTail.length < 6; i--) {
+    if (lines[i].trim()) nonEmptyTail.push(i)
+  }
+  for (let k = 0; k < nonEmptyTail.length; k++) {
+    const idx = nonEmptyTail[k]
+    const trimmed = lines[idx].trim()
+    if (INTERRUPT_OR_RUNNING.test(trimmed)) return undefined
+    if (ACTION_HINT.test(trimmed)) {
+      hintIdx = idx
+      hintText = trimmed
+      break
+    }
+    if (k + 1 < nonEmptyTail.length) {
+      const prevIdx = nonEmptyTail[k + 1]
+      if (idx - prevIdx === 1) {
+        const joined = `${lines[prevIdx].trim()} ${trimmed}`.replace(/\s+/g, ' ')
+        if (INTERRUPT_OR_RUNNING.test(joined)) return undefined
+        if (ACTION_HINT.test(joined)) {
+          hintIdx = prevIdx
+          hintText = joined
+          break
+        }
+      }
+    }
+  }
+
+  // 2. 若无原生操作栏，检查末行是否为经典 [Y/n] / (y/N) 确认提示
+  if (hintIdx < 0) {
+    const lastLine = lines[end].trim()
+    if (lastLine.length <= 200 && !/^❯/.test(lastLine)) {
+      const m = CONFIRM_END.exec(lastLine)
+      if (m) {
+        const question = m[1].trim()
+        if (question.length >= 3) {
+          const token = m[2] || m[3] || 'Y/n'
+          const defaultNo = token.startsWith('y/N')
+          const options: TerminalPromptOption[] = [
+            { index: 0, number: 1, label: '是 (Y)', selected: !defaultNo, freeText: false },
+            { index: 1, number: 2, label: '否 (N)', selected: defaultNo, freeText: false },
+          ]
+          const contextLines: string[] = []
+          for (let i = Math.max(0, end - 6); i < end; i++) {
+            const t = lines[i].trim()
+            if (t && !RULE_LINE.test(t)) contextLines.push(t)
+          }
+          const selectedIndex = defaultNo ? 1 : 0
+          const { id, signature } = buildIds('confirm', question, undefined, options, contextLines, selectedIndex)
+          return {
+            id,
+            signature,
+            kind: 'confirm',
+            badge: '终端确认',
+            title: question,
+            contextLines: contextLines.slice(-6),
+            options,
+            selectedIndex,
+            multiSelect: false,
+            canCancel: true,
+            confirmDefault: defaultNo ? 'no' : 'yes',
+            hint: `输入 y / n 确认（默认 ${defaultNo ? '否' : '是'}）`,
+          }
+        }
+      }
+    }
+    return undefined
+  }
+
+  // 3. 从提示栏上方紧邻区域向上解析连续选项块
+  let scanEnd = hintIdx - 1
+  let skipped = 0
+  while (scanEnd >= 0 && skipped < 3 && (!lines[scanEnd].trim() || RULE_LINE.test(lines[scanEnd]))) {
+    scanEnd--
+    skipped++
+  }
+  if (scanEnd < 0) return undefined
+
+  interface RawParsedItem {
+    lineIndex: number
+    indent: number
+    cursor: boolean
+    number?: number
+    checked?: boolean
+    label: string
+    descriptions: string[]
+    unnumberedAction?: boolean
+  }
+
+  const parsedItems: RawParsedItem[] = []
+  const pendingDesc: { lineIndex: number; indent: number; text: string }[] = []
+  let optionRegionTop = scanEnd
+  let baseMarkerIndent: number | undefined
+  let sawNumbered = false
+  let sawCheckbox = false
+
+  const flushDescInto = (item: RawParsedItem) => {
+    if (!pendingDesc.length) return
+    pendingDesc.reverse()
+    for (const d of pendingDesc) item.descriptions.push(d.text)
+    pendingDesc.length = 0
+  }
+
+  for (let i = scanEnd; i >= Math.max(0, scanEnd - 40); i--) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      if (parsedItems.length === 0) continue
+      // 选项之间最多容忍 1 个空行（如选项带说明后与 Submit 之间空一行）
+      const prevNonEmpty = i > 0 ? lines[i - 1].trim() : ''
+      if (prevNonEmpty && (NUMBERED_OPTION.test(lines[i - 1]) || CHECKBOX_OPTION.test(lines[i - 1]))) {
+        continue
+      }
+      break
+    }
+    if (RULE_LINE.test(raw)) break
+
+    const numMatch = NUMBERED_OPTION.exec(raw)
+    if (numMatch) {
+      const indent = numMatch[1].length
+      const cursor = Boolean(numMatch[2])
+      const num = Number(numMatch[3])
+      const checked = parseCheckboxMark(numMatch[4], numMatch[5])
+      const label = numMatch[6].trim()
+      if (label) {
+        const item: RawParsedItem = { lineIndex: i, indent, cursor, number: num, checked, label, descriptions: [] }
+        flushDescInto(item)
+        parsedItems.push(item)
+        optionRegionTop = i
+        sawNumbered = true
+        if (checked !== undefined) sawCheckbox = true
+        if (baseMarkerIndent === undefined) baseMarkerIndent = indent
+        continue
+      }
+    }
+
+    const chkMatch = CHECKBOX_OPTION.exec(raw)
+    if (chkMatch) {
+      const indent = chkMatch[1].length
+      const cursor = Boolean(chkMatch[2])
+      const checked = parseCheckboxMark(chkMatch[3], chkMatch[4])
+      const label = chkMatch[5].trim()
+      if (label) {
+        const item: RawParsedItem = { lineIndex: i, indent, cursor, checked, label, descriptions: [] }
+        flushDescInto(item)
+        parsedItems.push(item)
+        optionRegionTop = i
+        sawCheckbox = true
+        if (baseMarkerIndent === undefined) baseMarkerIndent = indent
+        continue
+      }
+    }
+
+    const curMatch = CURSOR_OPTION.exec(raw)
+    if (curMatch && !/^❯\s*$/.test(trimmed)) {
+      const indent = curMatch[1].length
+      const label = curMatch[3].trim()
+      const item: RawParsedItem = { lineIndex: i, indent, cursor: true, label, descriptions: [], unnumberedAction: true }
+      flushDescInto(item)
+      parsedItems.push(item)
+      optionRegionTop = i
+      if (baseMarkerIndent === undefined) baseMarkerIndent = indent
+      continue
+    }
+
+    const leadingSpaces = raw.length - raw.trimStart().length
+    // 底部无编号短动作项（如 Submit / Next / Cancel / Yes / No）
+    if (
+      SHORT_ACTION_LABEL.test(trimmed) &&
+      (parsedItems.length === 0 || (baseMarkerIndent !== undefined && leadingSpaces <= baseMarkerIndent + 3))
+    ) {
+      const item: RawParsedItem = {
+        lineIndex: i,
+        indent: leadingSpaces,
+        cursor: false,
+        label: trimmed,
+        descriptions: [],
+        unnumberedAction: true,
+      }
+      flushDescInto(item)
+      parsedItems.push(item)
+      optionRegionTop = i
+      if (baseMarkerIndent === undefined) baseMarkerIndent = leadingSpaces
+      continue
+    }
+
+    // 缩进较深的行视为前一个选项的说明文字（从下往上扫，先暂存，遇到上方选项时挂上去）
+    if (leadingSpaces >= 3 && pendingDesc.length < 4) {
+      pendingDesc.push({ lineIndex: i, indent: leadingSpaces, text: trimmed })
+      continue
+    }
+
+    break
+  }
+
+  parsedItems.reverse()
+  if (parsedItems.length < 2) return undefined
+
+  // 若仅有无编号项，要求存在光标标记且不含任意非选项长段落
+  const selectedIndices = parsedItems.map((it, idx) => (it.cursor ? idx : -1)).filter(idx => idx >= 0)
+  if (selectedIndices.length !== 1) return undefined
+  const selectedIndex = selectedIndices[0]
+
+  // 校验编号连续性（防止误吞正文里不连续的编号列表）
+  if (sawNumbered) {
+    const numbered = parsedItems.filter(it => it.number !== undefined)
+    if (numbered.length < 2 || numbered[0].number !== 1) return undefined
+    for (let i = 1; i < numbered.length; i++) {
+      if (numbered[i].number !== numbered[i - 1].number! + 1) return undefined
+    }
+  }
+
+  const multiSelect = sawCheckbox || MULTI_HINT.test(hintText)
+  const options: TerminalPromptOption[] = parsedItems.map((item, idx) => {
+    const freeText = isFreeTextOption(item.label)
+    const isSubmit = multiSelect && item.checked === undefined && SUBMIT_LABEL.test(item.label.trim())
+    return {
+      index: idx,
+      ...(item.number !== undefined ? { number: item.number } : {}),
+      label: item.label,
+      ...(item.descriptions.length ? { description: item.descriptions.join(' ') } : {}),
+      selected: item.cursor,
+      ...(item.checked !== undefined ? { checked: item.checked } : {}),
+      freeText,
+      ...(isSubmit ? { isSubmit: true } : {}),
+    }
+  })
+
+  // 4. 在选项块上方提取多题页签、问题标题与上下文摘要
+  const headerRaw: string[] = []
+  let blankRun = 0
+  for (let i = optionRegionTop - 1; i >= Math.max(0, optionRegionTop - 26); i--) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (RULE_LINE.test(raw)) break
+    if (!trimmed) {
+      blankRun++
+      if (blankRun >= 3 && headerRaw.length > 0) break
+      continue
+    }
+    blankRun = 0
+    headerRaw.push(trimmed)
+  }
+  headerRaw.reverse()
+
+  let tabs: TerminalPromptTab[] | undefined
+  const cleanedHeader: string[] = []
+  for (const line of headerRaw) {
+    if (!tabs) {
+      const parsedTabs = parseTabBar(line)
+      if (parsedTabs) {
+        tabs = parsedTabs
+        continue
+      }
+    }
+    cleanedHeader.push(line)
+  }
+
+  let titleIdx = -1
+  for (let i = cleanedHeader.length - 1; i >= 0; i--) {
+    const l = cleanedHeader[i]
+    if (/[?？]$/.test(l) || /^(?:do you want|would you like|allow\b|ready to\b|review your answers|select\b|choose\b|which\b|how\b|what\b|请|是否|确认)/i.test(l)) {
+      titleIdx = i
+      break
+    }
+  }
+  if (titleIdx < 0 && cleanedHeader.length > 0) titleIdx = cleanedHeader.length - 1
+
+  const title = titleIdx >= 0 ? cleanedHeader[titleIdx] : '终端正在等待你的选择'
+  const contextLines = cleanedHeader
+    .filter((_, idx) => idx !== titleIdx)
+    .slice(-12)
+
+  if (isInternalControlMenu(title, options, hintText)) return undefined
+
+  // 5. 归类提示类型与徽标
+  let kind: TerminalPromptKind
+  let badge: string
+  const isPlan =
+    /\b(?:would you like to proceed|ready to code|claude's plan|exit plan)\b/i.test(title) ||
+    options.some(o => /\b(?:auto-accept edits|manually approve edits|clear context and auto-accept)\b/i.test(o.label)) ||
+    /\bctrl-?g to edit\b/i.test(hintText)
+  const isApproval =
+    /\b(?:do you want to|allow this|permission|proceed\?)\b/i.test(title) ||
+    APPROVAL_HINT.test(hintText) ||
+    Boolean(detectToolBadge(contextLines, title))
+  const isQuestion =
+    Boolean(tabs?.length) ||
+    multiSelect ||
+    (!isPlan && !isApproval && (options.some(o => o.freeText) || /\benter to select\b/i.test(hintText)))
+
+  if (isQuestion) {
+    kind = 'question'
+    badge = multiSelect ? '多选问题' : '请选择'
+  } else if (isPlan) {
+    kind = 'plan'
+    badge = '计划确认'
+  } else if (isApproval) {
+    kind = 'approval'
+    badge = detectToolBadge(contextLines, title) || '需要确认'
+  } else {
+    kind = 'choice'
+    badge = '终端选择'
+  }
+
+  const { id, signature } = buildIds(kind, title, tabs, options, contextLines, selectedIndex)
+  return {
+    id,
+    signature,
+    kind,
+    badge,
+    title,
+    contextLines,
+    ...(tabs ? { tabs } : {}),
+    options,
+    selectedIndex,
+    multiSelect,
+    canCancel: CANCEL_HINT.test(hintText),
+    hint: hintText,
+  }
+}
+
+/**
+ * 从本地无头 xterm 视口读取交互式提示。
+ * 当标准聊天输入框处于 idle / draft / busy 时直接返回 undefined，彻底杜绝正常对话误触发。
+ */
+export function readTerminalPrompt(
+  term: Pick<Terminal, 'buffer' | 'rows' | 'cols'>,
+  inputState?: LocalTerminalInput,
+): TerminalInteractivePrompt | undefined {
+  const state = inputState ?? readTerminalInputState(term)
+  if (state.phase === 'idle' || state.phase === 'draft' || state.phase === 'busy') return undefined
+  const buf = term.buffer.active
+
+  const logicalLines: string[] = []
+  for (let i = 0; i < term.rows; i++) {
+    const line = buf.getLine(buf.baseY + i)
+    if (!line) {
+      logicalLines.push('')
+      continue
+    }
+    const nextWrapped = i + 1 < term.rows && Boolean(buf.getLine(buf.baseY + i + 1)?.isWrapped)
+    const text = line.translateToString(!nextWrapped)
+    if (line.isWrapped && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += text
+    } else {
+      logicalLines.push(text)
+    }
+  }
+  return parseTerminalPromptLines(logicalLines)
+}
+
+function navigationSteps(from: number, to: number): KeystrokeStep[] {
+  const delta = to - from
+  if (delta === 0) return []
+  const key = delta > 0 ? '\x1b[B' : '\x1b[A'
+  return Array.from({ length: Math.abs(delta) }, () => ({ data: key, delayMs: 22 }))
+}
+
+/**
+ * 生成发往远端 PTY 的精准按键序列，带步间延时防 Ink TUI 丢键。
+ */
+export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action: PromptAction): KeystrokeStep[] {
+  if (prompt.kind === 'confirm') {
+    if (action.type === 'cancel') return [{ data: 'n', delayMs: 0 }, { data: '\r', delayMs: 25 }]
+    if (action.type === 'select') {
+      const answer = action.index === 0 ? 'y' : 'n'
+      return [{ data: answer, delayMs: 0 }, { data: '\r', delayMs: 25 }]
+    }
+    return []
+  }
+
+  if (action.type === 'cancel') {
+    return [{ data: '\x1b', delayMs: 0 }]
+  }
+
+  if (action.type === 'select') {
+    if (action.index < 0 || action.index >= prompt.options.length) return []
+    const steps = navigationSteps(prompt.selectedIndex, action.index)
+    steps.push({ data: '\r', delayMs: steps.length > 0 ? 45 : 0 })
+    return steps
+  }
+
+  if (action.type === 'toggle') {
+    if (action.index < 0 || action.index >= prompt.options.length) return []
+    const steps = navigationSteps(prompt.selectedIndex, action.index)
+    steps.push({ data: ' ', delayMs: steps.length > 0 ? 35 : 0 })
+    return steps
+  }
+
+  if (action.type === 'submit') {
+    const submitOpt = prompt.options.find(o => o.isSubmit)
+    if (submitOpt) {
+      const steps = navigationSteps(prompt.selectedIndex, submitOpt.index)
+      steps.push({ data: '\r', delayMs: steps.length > 0 ? 45 : 0 })
+      return steps
+    }
+    return [{ data: '\r', delayMs: 0 }]
+  }
+
+  if (action.type === 'text') {
+    const cleaned = action.text.replace(/\r?\n+/g, ' ').replace(/[\x00-\x1f\x7f]/g, '').trim()
+    if (!cleaned || action.index < 0 || action.index >= prompt.options.length) return []
+    const steps = navigationSteps(prompt.selectedIndex, action.index)
+    steps.push({ data: cleaned, delayMs: steps.length > 0 ? 55 : 0 })
+    steps.push({ data: '\r', delayMs: 45 })
+    return steps
+  }
+
+  return []
+}
+
+export async function dispatchPromptKeystrokes(
+  steps: readonly KeystrokeStep[],
+  write: (data: string) => void | Promise<void>,
+): Promise<void> {
+  for (const step of steps) {
+    if (step.delayMs > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, step.delayMs))
+    }
+    await write(step.data)
+  }
+}

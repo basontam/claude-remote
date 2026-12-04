@@ -1,0 +1,81 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 非输入元素不显示文本光标 */
+*:not(input):not(textarea):not([contenteditable="true"]) {
+  caret-color: transparent;
+}
+
+/* ═══ Warp Light Theme (Default) ═══ */
+:root,
+[data-theme="light"] {
+  --bg-primary: #ffffff;
+  --bg-secondary: #f8f8f8;
+  --bg-tertiary: #f5f5f5;
+  --bg-hover: #efefef;
+  --text-primary: #111111;
+  --text-secondary: #333333;
+  --text-muted: #666666;
+  --text-placeholder: #999999;
+  --accent: #0169cc;
+  --accent-green: #246f4a;
+  color-scheme: light;
+  --border: #e5e5e5;
+  --border-subtle: #f0f0f0;
+}
+
+/* ═══ Warp Dark Theme ═══ */
+[data-theme="dark"] {
+  --bg-primary: #19191a;
+  --bg-secondary: #141415;
+  --bg-tertiary: #1a1a1a;
+  --bg-hover: #2a2a2a;
+  --text-primary: #ffffff;
+  --text-secondary: #e0e0e0;
+  --text-muted: #999999;
+  --text-placeholder: #666666;
+  --accent: #82b5eb;
+  --accent-green: #83c4a0;
+  color-scheme: dark;
+  --border: #333333;
+  --border-subtle: #222222;
+}
+
+/* xterm.js 容器样式 */
+.xterm {
+  height: 100%;
+  width: 100%;
+}
+
+/* 自定义滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--text-placeholder);
+  border-radius: 3px;
+  opacity: 0.5;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* 通知光环动画 */
+@keyframes notify-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(0, 194, 255, 0.4); }
+  50% { box-shadow: 0 0 0 4px rgba(0, 194, 255, 0); }
+}
+.notify-ring {
+  animation: notify-pulse 2s ease-in-out infinite;
+}
+
+/* 全局字体 */
+body {
+  font-family: 'Inter', 'SF Pro Display', system-ui, -apple-system, sans-serif;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}

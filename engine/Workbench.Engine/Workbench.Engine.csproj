@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><AssemblyName>Workbench.Engine</AssemblyName></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../ServerSync.Core/ServerSync.Core.csproj" /></ItemGroup>
+</Project>

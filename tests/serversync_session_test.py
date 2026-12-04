@@ -1,0 +1,184 @@
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import types
+import unittest
+from unittest.mock import patch
+
+if 'fcntl' not in sys.modules:
+    fake_fcntl = types.ModuleType('fcntl')
+    fake_fcntl.LOCK_EX = 2
+    fake_fcntl.flock = lambda *_args, **_kwargs: None
+    sys.modules['fcntl'] = fake_fcntl
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'resources/remote/host/serversync-session'
+loader = importlib.machinery.SourceFileLoader('serversync_session', str(SCRIPT))
+spec = importlib.util.spec_from_loader('serversync_session', loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+SID = '5656ef47-9e6a-4781-beb8-ef6f468f6a93'
+
+
+def make_proc_entry(root: Path, pid: int, ppid: int, argv: list[str]):
+    p = root / str(pid)
+    p.mkdir(parents=True, exist_ok=True)
+    # Minimal /proc/<pid>/stat format: `<pid> (comm) S <ppid> ...`
+    comm = Path(argv[0]).name if argv else 'proc'
+    fields = ['S', str(ppid)] + ['0'] * 20
+    (p / 'stat').write_text(f'{pid} ({comm}) ' + ' '.join(fields))
+    (p / 'cmdline').write_bytes(('\0'.join(argv) + '\0').encode())
+
+
+class ServerSyncSessionHostTest(unittest.TestCase):
+    def test_has_unmapped_host_docker_exec_distinguishes_tmux_vs_external_clients(self):
+        with TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            # Live tmux pane root pid=200 -> sudo 201 -> docker exec -it 202
+            make_proc_entry(proc, 100, 1, ['tmux', 'new-session'])
+            make_proc_entry(proc, 200, 100, ['sudo', '/usr/local/bin/run-managed-claude', 'claude'])
+            make_proc_entry(proc, 201, 200, ['sudo', '/usr/local/bin/run-managed-claude', 'claude'])
+            make_proc_entry(proc, 202, 201, ['docker', 'exec', '-it', 'cid123', 'claude'])
+            # Non-TTY probe outside tmux (like SCAN) must be ignored
+            make_proc_entry(proc, 300, 1, ['docker', 'exec', 'cid123', 'node', '-e', 'console.log(1)'])
+
+            items = [{'key': '/tmp/tmux-1000/default,100,0', 'pane': '%0', 'dead': '0', 'panePid': '200'}]
+            self.assertFalse(mod.has_unmapped_host_docker_exec(items, proc_root=proc))
+
+            # Add an external live interactive docker exec (parent is sshd/bash pid=400, NOT any live tmux pane)
+            make_proc_entry(proc, 400, 1, ['bash'])
+            make_proc_entry(proc, 401, 400, ['docker', 'exec', '-it', 'cid123', 'claude'])
+            self.assertTrue(mod.has_unmapped_host_docker_exec(items, proc_root=proc))
+
+    def test_ensure_auto_reclaims_physically_unreachable_idle_orphan_and_recreates(self):
+        orphan_report = {
+            'state': 'unmapped',
+            'instances': [{'pid': 209104, 'start': '15998286', 'target': None, 'status': 'idle', 'orphan': True}],
+            'unidentified': [],
+        }
+        absent_report = {'state': 'absent', 'instances': [], 'unidentified': []}
+        active_report = {
+            'state': 'active',
+            'instances': [{'pid': 300001, 'start': '16000000', 'target': {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}}],
+            'unidentified': [],
+        }
+        active_items = [{'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID, 'panePid': '500'}]
+        snaps = iter([
+            (orphan_report, []),
+            (absent_report, []),
+            (active_report, active_items),
+        ])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'absent')) as term, \
+                 patch.object(mod, 'create') as create, \
+                 patch.object(mod.time, 'sleep'):
+                result = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(result['state'], 'active')
+                term.assert_called_once_with('managed', SID, 209104, '15998286', require_idle=True)
+                create.assert_called_once_with('managed', SID, '/opt/claude-code/workspace', False, name_title=None)
+
+    def test_ensure_refuses_auto_reclaim_when_external_client_exists_or_busy(self):
+        cases = [
+            # External docker exec still attached (orphan=False)
+            {'state': 'unmapped', 'instances': [{'pid': 209104, 'start': '15998286', 'target': None, 'status': 'idle'}], 'unidentified': []},
+            # Orphaned but still busy
+            {'state': 'unmapped', 'instances': [{'pid': 209104, 'start': '15998286', 'target': None, 'status': 'busy', 'orphan': True}], 'unidentified': []},
+            # Ambiguous multi-UUID process
+            {'state': 'unmapped', 'instances': [{'pid': 209104, 'start': '15998286', 'target': None, 'status': 'idle', 'orphan': True, 'ambiguous': True}], 'unidentified': []},
+        ]
+        for report in cases:
+            with self.subTest(report=report), TemporaryDirectory() as home:
+                with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                     patch.object(mod, 'snapshot', return_value=(report, [])), \
+                     patch.object(mod, 'terminate_verified_instance') as term, \
+                     patch.object(mod, 'create') as create:
+                    with self.assertRaisesRegex(ValueError, 'Session unmapped'):
+                        mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                    term.assert_not_called()
+                    create.assert_not_called()
+
+    def test_reclaim_refuses_active_and_verifies_pid_start_on_unmapped(self):
+        active_report = {
+            'state': 'active',
+            'instances': [{'pid': 10, 'start': '100', 'target': {'pane': '%1'}}],
+            'unidentified': [],
+        }
+        unmapped_report = {
+            'state': 'unmapped',
+            'instances': [{'pid': 209104, 'start': '15998286', 'target': None, 'status': 'idle'}],
+            'unidentified': [],
+        }
+        absent_report = {'state': 'absent', 'instances': [], 'unidentified': []}
+
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)):
+                with patch.object(mod, 'snapshot', return_value=(active_report, [])):
+                    with self.assertRaisesRegex(ValueError, 'already active'):
+                        mod.reclaim('managed', SID, '10', '100')
+
+                with patch.object(mod, 'snapshot', return_value=(unmapped_report, [])):
+                    with self.assertRaisesRegex(ValueError, 'not found'):
+                        mod.reclaim('managed', SID, '209104', '99999999')
+
+                snaps = iter([(unmapped_report, []), (absent_report, [])])
+                with patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                     patch.object(mod, 'terminate_verified_instance', return_value=(True, 'absent')) as term:
+                    after = mod.reclaim('managed', SID, '209104', '15998286')
+                    self.assertEqual(after['state'], 'absent')
+                    term.assert_called_once_with('managed', SID, 209104, '15998286', require_idle=False)
+
+    def test_create_fresh_with_name_injects_serversync_tmux_and_pane(self):
+        seen = []
+
+        def fake_run(args):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'workspace'
+            root.mkdir()
+            with patch.object(mod, 'ROOT', root), \
+                 patch.object(mod, 'RUNNER', ['sudo', '-n', '/usr/local/bin/run-managed-claude']), \
+                 patch.object(mod, 'run', side_effect=fake_run):
+                mod.create('managed', SID, str(root), fresh=True, name_title='新会话测试')
+        self.assertEqual(seen[0][:4], ['tmux', '-L', 'default', 'new-session'])
+        cmd = seen[0][-1]
+        self.assertIn('"SERVERSYNC_TMUX=$TMUX"', cmd)
+        self.assertIn('"SERVERSYNC_PANE=$TMUX_PANE"', cmd)
+        self.assertIn('--session-id "$2" --name="$3"', cmd)
+        self.assertIn('新会话测试', cmd)
+
+    def test_launch_fast_path_and_verified_client_args(self):
+        token = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+        # confirmed / is_verified_client_args 应同时识别 attach 与 launch 两种合法参数
+        script = '/usr/local/bin/serversync-session'
+        self.assertTrue(mod.is_verified_client_args(['python3', script, 'attach', 'managed', SID, token], 'managed', SID, token, script))
+        self.assertTrue(mod.is_verified_client_args(['python3', script, 'launch', 'managed', SID, token, '/opt/claude-code/workspace', '--name=新会话'], 'managed', SID, token, script))
+        self.assertFalse(mod.is_verified_client_args(['python3', script, 'launch', 'managed', SID, 'wrong', '/opt/claude-code/workspace'], 'managed', SID, token, script))
+
+        # launch 不触发慢速 snapshot()/probe() 容器扫描，直接 create + attach-session
+        called = []
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp) / 'home'
+            root = Path(tmp) / 'workspace'
+            home.mkdir()
+            root.mkdir()
+            with patch.object(Path, 'home', return_value=home), \
+                 patch.object(mod, 'panes', return_value=[]), \
+                 patch.object(mod, 'snapshot', side_effect=AssertionError('launch must not call snapshot')), \
+                 patch.object(mod, 'create', side_effect=lambda *a, **kw: called.append(('create', a, kw))) as mock_create, \
+                 patch.object(mod.subprocess, 'call', side_effect=lambda argv: (called.append(('attach', argv)), 0)[1]):
+                rc = mod.launch('managed', SID, str(root), name_title='快速新会话')
+        self.assertEqual(rc, 0)
+        mock_create.assert_called_once()
+        self.assertEqual(called[1][0], 'attach')
+        self.assertEqual(called[1][1][-1], '=ttmux-claude--' + SID + ':')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,68 @@
+ttmux 远端 Claude Code 重建保护器 · 协议 2
+
+适用环境
+
+Windows setup 更新桌面程序。每台受管 Linux 主机由管理员部署一次保护器。首次安装和替换旧保护器共用下列步骤。若其他用户通过不同 SSH 账号连接同一主机，每个账号都需要对应的 sudo 授权。
+
+保护器依赖该主机现有的 /usr/local/sbin/claude-runtime-upgrade、受支持的控制器版本及持久化挂载。控制器缺失、来源未获识别或挂载校验失败时，先由该主机的管理员处理具体原因。保留旧容器和原有配置，待现有升级任务结束后再部署。
+
+1. 取得配套文件
+
+从可信桌面程序的「设置与更新 → 更新 → 远端环境 → 检查版本 → 配置重建保护器」分别导出保护器和本说明。「ServerSync → 远端环境」也可进入。将保护器以原始字节传至远端，文件名保留为 ttmux-guarded-upgrade。管理员从可信导出端取得本说明，以其中的 SHA-256 核对收到的脚本。
+
+2. 管理员在远端部署
+
+进入收到脚本的目录，在 GNU/Linux 上执行下列整段命令。它先在目标目录暂存、校验哈希，再用暂存文件执行只读的 --check。旧保护器若存在，会在替换前保留副本并打印路径。重复部署相同文件及权限会直接结束。此步骤不会发起容器升级。
+
+sudo bash -s -- "$PWD/ttmux-guarded-upgrade" <<'TTMUX_GUARD'
+set -eu
+umask 077
+dir=/usr/local/sbin
+target=$dir/ttmux-guarded-upgrade
+stage=$(mktemp "$dir/.ttmux-guard-stage.XXXXXXXX")
+trap 'rm -f -- "$stage"' EXIT
+install -o root -g root -m 0755 -- "$1" "$stage"
+if ! printf '%s  %s\n' '__GUARD_SHA256__' "$stage" | sha256sum --check --status; then
+  echo 'SHA-256 不匹配，请重新核对可信导出端的文件与说明。' >&2
+  exit 1
+fi
+report=$("$stage" --check)
+printf '%s\n' "$report"
+printf '%s\n' "$report" | /usr/bin/python3 -I -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if type(r.get("protocol")) is int and r["protocol"]==2 and r.get("protected") is True and type(r.get("busy")) is bool and {"interrupted-stop-rollback","verified-tmp-bind"}.issubset(r.get("capabilities",[])) else 1)'
+if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+  echo '目标为链接或特殊文件，请管理员检查。' >&2
+  exit 1
+fi
+if [ -f "$target" ]; then
+  if cmp -s -- "$stage" "$target" && [ "$(stat -c '%u:%g:%a' -- "$target")" = '0:0:755' ]; then
+    echo '协议 2 保护器已就位。请继续检查 SSH 账号授权。'
+    exit 0
+  fi
+  backup=$(mktemp "$dir/.ttmux-guard-previous.XXXXXXXX")
+  cp --preserve=mode,ownership,timestamps -- "$target" "$backup"
+  printf '旧保护器已保留在 %s\n' "$backup"
+fi
+mv -T -- "$stage" "$target"
+printf '协议 2 保护器已就位：%s\n' "$target"
+TTMUX_GUARD
+
+3. 核对工作台 SSH 用户的授权
+
+管理员先确认工作台使用的实际 Linux 登录账号。用 visudo 检查已有授权；有旧规则时更新对应条目，保留其他用途的规则。没有规则时，可用 sudo visudo -f /etc/sudoers.d/ttmux-runtime-guard 创建独立文件。下例中的 <ssh-user> 需换成实际账号。
+
+<ssh-user> ALL=(root) NOPASSWD: /usr/local/sbin/claude-runtime-upgrade --check-release, /usr/local/sbin/ttmux-guarded-upgrade --check, /usr/local/sbin/ttmux-guarded-upgrade --upgrade-v2 [0-9]*
+
+新客户端使用带 --upgrade-v2 的入口。仅允许旧的单个版本号参数，或仅允许 --check，都不足以执行新入口。保护器会再检查参数个数及三段数字版本号。控制器只需授予 --check-release。用 sudo visudo -c 检查完整 sudoers 配置，确认所用片段被包含。独立新片段应为 root:root、0440。
+
+4. 用实际 SSH 登录账号只读验收
+
+sudo -n /usr/local/sbin/claude-runtime-upgrade --check-release
+sudo -n /usr/local/sbin/ttmux-guarded-upgrade --check
+
+第一条应返回带 from_version 和 to_version 的 CRW_RESULT。第二条的 version 应与 from_version 一致，protected 为 true，protocol 为 2，capabilities 包含 interrupted-stop-rollback 和 verified-tmp-bind。busy 为 true 表示运行中的工作仍受保护，等待空闲后再考虑跨版本升级。
+
+把下一条中的 1.2.3 换成上面回执的 to_version。保留 -l：它只列出该版本命令的授权，不运行升级。管理员另行核实上述 NOPASSWD 规则。
+
+sudo -n -l -- /usr/local/sbin/ttmux-guarded-upgrade --upgrade-v2 1.2.3
+
+回到工作台，选择同一 SSH 主机并点「检查版本」。应显示「已确认协议 2 重建保护」。若需回退保护器，由管理员按部署输出的备份路径恢复到原目标，并用 visudo 恢复对应旧规则。首次安装没有旧副本，按本次安装记录撤销新增规则和文件。回退到旧协议后，新客户端会继续禁止跨版本重建。

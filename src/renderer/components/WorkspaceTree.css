@@ -1,0 +1,13 @@
+.workspace-file-tree{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:4px;background:var(--desk-plane);color:var(--desk-ink);font:13px/1.4 "Segoe UI","Microsoft YaHei UI",sans-serif;scrollbar-color:color-mix(in srgb,var(--desk-muted) 45%,transparent) transparent;scrollbar-width:thin}
+.file-list-row{display:flex;align-items:center;min-width:0;min-height:32px;border-radius:6px;margin:1px 0}
+.file-list-row:hover,.file-list-row:focus-within{background:var(--desk-field)}
+.file-list-row[data-selected=true]{background:var(--desk-selected)}
+.file-list-row:has(.file-list-item:focus-visible){outline:1px solid var(--desk-link);outline-offset:-1px}
+.file-list-item{display:flex;align-items:center;gap:7px;min-height:32px;min-width:0;flex:1;text-align:left;padding:0 4px;color:inherit;outline:none}
+.file-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file-chevron{flex:none;width:18px;height:14px;fill:none;stroke:var(--desk-muted);stroke-width:1.2;transition:transform .12s}
+.file-chevron[data-open=true]{transform:rotate(90deg)}
+.file-download{flex:none;font-size:12px;color:var(--desk-muted);margin-right:5px;padding:2px 5px;border-radius:4px}
+.file-download:hover{color:var(--desk-ink);background:var(--desk-selected)}
+.file-list-note{display:block;padding:4px 12px;color:var(--desk-muted);font-size:12px}
+@media(prefers-reduced-motion:reduce){.file-chevron{transition:none}}

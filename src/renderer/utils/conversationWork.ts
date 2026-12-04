@@ -1,0 +1,328 @@
+import type { ConversationEvent as Event } from '../../shared/conversation'
+import { parseLocalCommandEvent, type LocalCommandDivider } from './localCommand'
+
+export type TurnBlock =
+  | { type: 'event'; event: Event }
+  | { type: 'tool-group'; key: string; items: Event[] }
+  | { type: 'command-divider'; key: string; events: Event[]; divider: LocalCommandDivider }
+
+export interface GroupedConversation {
+  turns: Event[][]
+  results: Map<string, Event>
+  snapshots: Map<string, Event>
+  net: Map<string, Event>
+  endedTurns: Set<string>
+  endTimes: Map<string, string>
+}
+
+export function groupConversationRecords(records: Event[]): GroupedConversation {
+  const turns: Event[][] = []
+  const results = new Map<string, Event>()
+  const snapshots = new Map<string, Event>()
+  const net = new Map<string, Event>()
+  const endedTurns = new Set<string>()
+  const endTimes = new Map<string, string>()
+
+  for (const e of records) {
+    if (e.kind === 'end') {
+      const currentHead = turns.at(-1)?.[0]
+      if (currentHead) {
+        endedTurns.add(currentHead.id)
+        if (e.time) endTimes.set(currentHead.id, e.time)
+      }
+      continue
+    }
+    if (e.kind === 'agent' || e.kind === 'native-queue') continue
+    if (e.kind === 'snapshot' || e.kind === 'net') {
+      if (e.snapshotMessage) (e.kind === 'net' ? net : snapshots).set(e.snapshotMessage, e)
+      continue
+    }
+    if (e.kind === 'result') {
+      if (e.tool) results.set(e.tool, e)
+      continue
+    }
+    const parsed = parseLocalCommandEvent(e)
+    if (parsed?.kind === 'caveat') continue
+    if (parsed?.kind === 'compact') {
+      const prev = turns.at(-1)
+      const prevHead = prev?.[0] ? parseLocalCommandEvent(prev[0]) : null
+      if (prev && prevHead?.kind === 'command' && prevHead.command.toLowerCase() === '/compact') {
+        prev.push(e)
+        continue
+      }
+      turns.push([e])
+      continue
+    }
+    if (parsed && (parsed.kind === 'stdout' || parsed.kind === 'stderr')) {
+      const prev = turns.at(-1)
+      if (prev && prev.length === 1 && parseLocalCommandEvent(prev[0])?.kind === 'command') {
+        prev.push(e)
+        continue
+      }
+      turns.push([e])
+      continue
+    }
+    if (parsed?.kind === 'command') {
+      turns.push([e])
+      continue
+    }
+    if (!turns.length || (e.kind === 'user' && turns.at(-1)![0].id.split(':')[0] !== e.id.split(':')[0])) {
+      turns.push([])
+    }
+    turns[turns.length - 1].push(e)
+  }
+
+  return { turns, results, snapshots, net, endedTurns, endTimes }
+}
+
+export interface TurnCompletionInput {
+  turn: Event[]
+  turnIndex: number
+  totalTurns: number
+  ended: boolean
+  results: Map<string, Event>
+  hasLiveActivity: boolean
+}
+
+export function isTurnCompleted({
+  turn,
+  turnIndex,
+  totalTurns,
+  ended,
+  results,
+  hasLiveActivity,
+}: TurnCompletionInput): boolean {
+  if (turnIndex < totalTurns - 1) return true
+  if (hasLiveActivity || !ended) return false
+  for (const e of turn) {
+    if (e.kind === 'start' && (!e.tool || !results.has(e.tool))) return false
+  }
+  return true
+}
+
+export interface PartitionedTurnBlocks {
+  collapsible: boolean
+  leading: TurnBlock[]
+  process: TurnBlock[]
+  final: TurnBlock[]
+}
+
+function blockHasWork(block: TurnBlock): boolean {
+  if (block.type === 'tool-group') return block.items.length > 0
+  if (block.type === 'event') return block.event.kind === 'thinking' || block.event.kind === 'start'
+  return false
+}
+
+function countFailedInBlocks(blocks: TurnBlock[], results: Map<string, Event>): number {
+  let failed = 0
+  for (const block of blocks) {
+    if (block.type === 'tool-group') {
+      for (const item of block.items) {
+        if (item.tool && results.get(item.tool)?.failed) failed++
+      }
+    } else if (block.type === 'event' && block.event.kind === 'start') {
+      if (block.event.tool && results.get(block.event.tool)?.failed) failed++
+    }
+  }
+  return failed
+}
+
+/**
+ * 将一轮对话按「用户输入前缀 / 可折叠工作过程（思考、工具、中间说明）/ 最终答复正文」切分。
+ * - 纯问答（无思考且无工具）或纯命令轮次不生成折叠块。
+ * - 最终答复之前的全部思考、工具和中间过渡性说明归入 process；末尾连续最终答复（及末尾 notice）留在外层。
+ * - 若不存在最终答复且工具出现失败，保持展开，避免隐藏报错信息。
+ */
+export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Event>): PartitionedTurnBlocks {
+  if (!blocks.some(blockHasWork)) {
+    return { collapsible: false, leading: blocks, process: [], final: [] }
+  }
+  const bodyStart = blocks.findIndex(
+    b =>
+      b.type === 'tool-group' ||
+      (b.type === 'event' && (b.event.kind === 'thinking' || b.event.kind === 'start' || b.event.kind === 'assistant')),
+  )
+  if (bodyStart < 0) {
+    return { collapsible: false, leading: blocks, process: [], final: [] }
+  }
+  const leading = blocks.slice(0, bodyStart)
+  const body = blocks.slice(bodyStart)
+
+  // 从末尾向前收集最终答复（连续的非空 assistant / notice 块）
+  let splitIdx = body.length
+  let sawFinalAssistant = false
+  while (splitIdx > 0) {
+    const candidate = body[splitIdx - 1]
+    if (candidate.type === 'event' && candidate.event.kind === 'assistant' && candidate.event.text.trim().length > 0) {
+      sawFinalAssistant = true
+      splitIdx--
+      continue
+    }
+    if (candidate.type === 'event' && candidate.event.kind === 'notice' && !sawFinalAssistant) {
+      splitIdx--
+      continue
+    }
+    break
+  }
+
+  if (sawFinalAssistant && splitIdx > 0) {
+    const process = body.slice(0, splitIdx)
+    const final = body.slice(splitIdx)
+    if (process.some(blockHasWork)) {
+      return { collapsible: true, leading, process, final }
+    }
+  }
+
+  // 无最终答复的纯工具/思考轮次：无失败且包含多步过程时也可折叠，有失败则保持展开以便排查
+  if (!sawFinalAssistant) {
+    const process = body.slice(0, splitIdx)
+    const final = body.slice(splitIdx)
+    const failed = countFailedInBlocks(process, results)
+    if (failed === 0 && process.length >= 2 && process.some(blockHasWork)) {
+      return { collapsible: true, leading, process, final }
+    }
+  }
+
+  return { collapsible: false, leading: blocks, process: [], final: [] }
+}
+
+export function blocksContainEvent(blocks: TurnBlock[], eventId: string | undefined): boolean {
+  if (!eventId) return false
+  for (const block of blocks) {
+    if (block.type === 'event' && block.event.id === eventId) return true
+    if (block.type === 'tool-group' && block.items.some(item => item.id === eventId)) return true
+    if (block.type === 'command-divider' && block.events.some(ev => ev.id === eventId)) return true
+  }
+  return false
+}
+
+export interface WorkProcessSummary {
+  thinkingCount: number
+  narrationCount: number
+  reads: number
+  searches: number
+  edits: number
+  commands: number
+  agents: number
+  otherTools: number
+  totalTools: number
+  failedCount: number
+  durationMs: number
+  headline: string
+  durationLabel: string
+}
+
+const READ_TOOLS = new Set(['Read'])
+const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'ToolSearch', 'LSP', 'WebSearch', 'WebFetch'])
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
+const COMMAND_TOOLS = new Set(['Bash'])
+const AGENT_TOOLS = new Set(['Agent', 'Task'])
+
+export function formatWorkDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 500) return ''
+  const totalSec = ms / 1000
+  if (totalSec < 60) {
+    return totalSec < 10 ? `${totalSec.toFixed(1)} 秒` : `${Math.round(totalSec)} 秒`
+  }
+  const mins = Math.floor(totalSec / 60)
+  const secs = Math.round(totalSec % 60)
+  return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`
+}
+
+export function summarizeWorkProcess(
+  processBlocks: TurnBlock[],
+  results: Map<string, Event>,
+  endTime?: string,
+): WorkProcessSummary {
+  let thinkingCount = 0
+  let narrationCount = 0
+  let reads = 0
+  let searches = 0
+  let edits = 0
+  let commands = 0
+  let agents = 0
+  let otherTools = 0
+  let failedCount = 0
+  let minStart = Infinity
+  let maxEnd = -Infinity
+
+  const touchTime = (iso?: string) => {
+    if (!iso) return
+    const ts = Date.parse(iso)
+    if (!Number.isFinite(ts)) return
+    if (ts < minStart) minStart = ts
+    if (ts > maxEnd) maxEnd = ts
+  }
+
+  const visitTool = (event: Event) => {
+    touchTime(event.time)
+    const name = event.name || ''
+    if (READ_TOOLS.has(name)) reads++
+    else if (SEARCH_TOOLS.has(name)) searches++
+    else if (EDIT_TOOLS.has(name)) edits++
+    else if (COMMAND_TOOLS.has(name)) commands++
+    else if (AGENT_TOOLS.has(name)) agents++
+    else otherTools++
+    const res = event.tool ? results.get(event.tool) : undefined
+    if (res) {
+      if (res.failed) failedCount++
+      touchTime(res.time)
+    }
+  }
+
+  for (const block of processBlocks) {
+    if (block.type === 'tool-group') {
+      for (const item of block.items) visitTool(item)
+    } else if (block.type === 'event') {
+      const ev = block.event
+      touchTime(ev.time)
+      if (ev.kind === 'thinking') thinkingCount++
+      else if (ev.kind === 'start') visitTool(ev)
+      else if (ev.kind === 'assistant' && ev.text.trim()) narrationCount++
+    }
+  }
+
+  if (endTime) touchTime(endTime)
+
+  const totalTools = reads + searches + edits + commands + agents + otherTools
+  const durationMs = Number.isFinite(minStart) && Number.isFinite(maxEnd) && maxEnd >= minStart ? maxEnd - minStart : NaN
+  const durationLabel = formatWorkDuration(durationMs)
+
+  const parts: string[] = []
+  if (thinkingCount > 0) parts.push(`思考 ${thinkingCount} 次`)
+  const toolParts: string[] = []
+  if (reads > 0) toolParts.push(`读取 ${reads}`)
+  if (searches > 0) toolParts.push(`搜索 ${searches}`)
+  if (edits > 0) toolParts.push(`修改 ${edits}`)
+  if (commands > 0) toolParts.push(`命令 ${commands}`)
+  if (agents > 0) toolParts.push(`子任务 ${agents}`)
+  if (otherTools > 0) toolParts.push(`工具 ${otherTools}`)
+
+  if (toolParts.length <= 3) {
+    parts.push(...toolParts)
+  } else {
+    parts.push(`执行 ${totalTools} 步工具`)
+    if (edits > 0) parts.push(`修改 ${edits} 处`)
+  }
+  if (parts.length === 0 && narrationCount > 0) {
+    parts.push(`${narrationCount} 段中间说明`)
+  }
+
+  const headline = parts.join(' · ') || '工作过程'
+
+  return {
+    thinkingCount,
+    narrationCount,
+    reads,
+    searches,
+    edits,
+    commands,
+    agents,
+    otherTools,
+    totalTools,
+    failedCount,
+    durationMs,
+    headline,
+    durationLabel,
+  }
+}

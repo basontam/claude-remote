@@ -1,0 +1,611 @@
+"""按当前 Claude 会话增量读取可展示的事件；保持原终端独立运行。"""
+import difflib
+import base64
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime
+
+
+@contextmanager
+def directory(path):
+    """逐段打开目录，拒绝沿符号链接离开选定目录。"""
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        raise ValueError("目录无效")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in path.split("/"):
+            if part:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def signature(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def digest_at(fd, name, budget, deadline):
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > budget[0]:
+            raise ValueError("文件类型或大小超出核对范围")
+        digest = hashlib.sha256()
+        while True:
+            if time.monotonic() > deadline:
+                raise ValueError("核对超时")
+            chunk = f.read(256 * 1024)
+            if not chunk:
+                break
+            budget[0] -= len(chunk)
+            if budget[0] < 0:
+                raise ValueError("文件超过核对上限")
+            digest.update(chunk)
+        if signature(st) != signature(os.fstat(f.fileno())):
+            raise ValueError("读取期间文件已变动")
+        return digest.hexdigest()
+
+
+def project_manifest(root, boundary_ns):
+    files, marks = {}, {}
+    budget, deadline = [256 * 1024 * 1024], time.monotonic() + 3
+    with directory(root) as base:
+        device = os.fstat(base).st_dev
+
+        path_bytes = 0
+        def walk(fd, prefix, verify=False):
+            nonlocal path_bytes
+            if time.monotonic() > deadline or len(marks) > 16000 or len(prefix) > 2048:
+                raise ValueError("目录超过核对上限")
+            with os.scandir(fd) as scan:
+                for entry in scan:
+                    if entry.name == ".git":
+                        continue
+                    path = prefix + entry.name
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_dev != device or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                        continue
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                        continue
+                    if st.st_ctime_ns > boundary_ns or (verify and marks.get(path) != signature(st)):
+                        raise ValueError("采样期间目录已变动")
+                    if not verify:
+                        path_bytes += len(os.fsencode(path))
+                        if len(marks) >= 16000 or path_bytes > 1024 * 1024 or time.monotonic() > deadline:
+                            raise ValueError("目录超过核对上限")
+                        marks[path] = signature(st)
+                    if stat.S_ISDIR(st.st_mode):
+                        child = os.open(entry.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                        try:
+                            walk(child, path + "/", verify)
+                        finally:
+                            os.close(child)
+                    elif not verify:
+                        files[path] = digest_at(fd, entry.name, budget, deadline)
+        start = signature(os.fstat(base))
+        if start[-1] > boundary_ns:
+            raise ValueError("边界事件之后目录已有写入")
+        walk(base, "")
+        walk(base, "", True)
+        if start != signature(os.fstat(base)):
+            raise ValueError("采样期间项目已变动")
+        return dict(files=files, directory="%s:%s" % start[:2])
+
+
+def mapped(path):
+    if path == "/workspace" or path.startswith("/workspace/"):
+        return "/opt/claude-code" + path
+    return path
+
+
+def bounded(value, limit=24000):
+    if not isinstance(value, str):
+        return ""
+    return value if len(value) <= limit else value[:limit] + "\n…（过长输出已截取）"
+
+
+def identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", value) else None
+
+
+def agent_phase(status):
+    if not isinstance(status, str):
+        return None
+    if status in ("stopped", "killed", "cancelled", "canceled", "interrupted"):
+        return "stopped"
+    if status == "async_launched":
+        return "running"
+    return status if status in ("queued", "running", "completed", "failed") else None
+
+
+def agent_notice(row):
+    role = row.get("type")
+    if role == "queue-operation" and row.get("operation") == "enqueue":
+        body = row.get("content")
+    elif role == "attachment" and (row.get("attachment") or {}).get("type") == "queued_command":
+        body = row["attachment"].get("prompt")
+    elif role == "user" and row.get("promptSource") == "system" and isinstance(row.get("origin"), dict):
+        body = (row.get("message") or {}).get("content")
+    else:
+        return
+    if isinstance(body, list):
+        body = next((b.get("text") for b in body if isinstance(b, dict) and b.get("type") == "text"), "")
+    if not isinstance(body, str) or not body.lstrip().startswith("<task-notification>"):
+        return
+    def field(label):
+        m = re.search(r"<" + label + r">([\s\S]*?)</" + label + ">", body[:160000])
+        return m[1].strip() if m else ""
+    tool, task = identifier(field("tool-use-id")), identifier(field("task-id"))
+    phase = agent_phase(field("status"))
+    if not (tool or task) or not phase:
+        return
+    agent = dict(key=tool or "", record="notice", taskId=task, phase=phase,
+                 activity=bounded(field("summary"), 600), result=bounded(field("result")))
+    # 同一通知可先后出现在队列和主记录里，两次读取共用事件标识。
+    marker = hashlib.sha256(json.dumps([task, tool, phase, agent["result"], agent["activity"]]).encode()).hexdigest()
+    return dict(kind="agent", agent=agent, id="agent-notice:"+marker, time=row.get("timestamp",""), cwd=row.get("cwd",""), text="")
+
+
+def link_agents(parent, sid, requested):
+    requested = set(filter(identifier, requested))
+    if not requested or not os.path.isdir(os.path.join(parent, sid, "subagents")):
+        return []
+    linked = []
+    try:
+        with directory(os.path.join(parent, sid, "subagents")) as fd, os.scandir(fd) as entries:
+            for entry in entries:
+                match = re.fullmatch(r"agent-([A-Za-z0-9_-]{1,96})\.meta\.json", entry.name)
+                if not match or not entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    with os.fdopen(os.open(entry.name, os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW, dir_fd=fd),"rb") as f:
+                        st = os.fstat(f.fileno())
+                        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 131072:
+                            continue
+                        meta = json.loads(f.read(131073))
+                except (OSError, ValueError):
+                    continue
+                tool = meta.get("toolUseId") if isinstance(meta, dict) else None
+                if not isinstance(tool, str) or tool not in requested:
+                    continue
+                child = match[1]
+                linked.append(dict(kind="agent", id="agent-link:"+tool+":"+child, time="", cwd="", text="",
+                                   agent=dict(key=tool, record="link", childId=child, phase="unknown")))
+                requested.remove(tool)
+                if not requested:
+                    break
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return linked
+
+
+def prompt_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(block["text"] for block in content if isinstance(block, dict)
+                     and block.get("type") == "text" and isinstance(block.get("text"), str)
+                     and block["text"].strip()) if isinstance(content, list) else ""
+
+
+def prompt_fields(text, position, kind):
+    fields = dict(history=kind, logOffset=position)
+    if len(text) > 64000:
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        fields["historyDigest"] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    else:
+        fields["historyText"] = text
+    return fields
+
+
+def human_prompt(value, text):
+    origin = value.get("origin")
+    return (not value.get("isMeta") and value.get("humanTurn") is not False
+            and value.get("promptSource") != "system"
+            and (origin is None or isinstance(origin, dict) and origin.get("kind") == "human")
+            and bool(text.strip())
+            and not text.lstrip().startswith(("<task-notification", "<cross-session-message", "<teammate-message",
+                                             "<local-command-", "<command-name>", "<command-message>", "[Request interrupted by user")))
+
+
+def native_queue_record(row, position):
+    operation = row.get("operation")
+    if row["type"] == "queue-operation" and operation in ("enqueue", "dequeue"):
+        value = row
+        text = prompt_text(row.get("content"))
+        command_id, delivery_id = identifier(row.get("commandUuid")), identifier(row.get("deliveryId"))
+        history = "native_queued" if operation == "enqueue" else "native_dequeue"
+    elif row["type"] == "attachment" and isinstance(row.get("attachment"), dict) and row["attachment"].get("type") == "queued_command":
+        value = row["attachment"]
+        operation = "queued_command"
+        text = prompt_text(value.get("prompt"))
+        command_id, delivery_id = identifier(value.get("source_uuid")), identifier(value.get("delivery_id"))
+        origin = value.get("origin")
+        if not (isinstance(origin, dict) and origin.get("kind") == "human" or origin is None and value.get("humanTurn") is True):
+            return
+        if value.get("commandMode") != "prompt" or not (command_id or delivery_id or identifier(row.get("uuid"))):
+            return
+        history = "queued_command"
+    else:
+        return
+    if value.get("commandMode") not in (None, "prompt") or not human_prompt(value, text) or not human_prompt(row, text):
+        return
+    native = dict(operation=operation)
+    if command_id:
+        native["commandId"] = command_id
+    if delivery_id:
+        native["deliveryId"] = delivery_id
+    # 同一命令的消费附件可能重写，使用来源标识去重；有相同正文的不同命令仍然独立。
+    key = (command_id or delivery_id) if operation == "queued_command" else None
+    return dict(kind="user" if operation == "queued_command" else "native-queue",
+                id="native:" + operation + ":" + str(key or row.get("uuid") or position), nativeQueue=native,
+                parent=row.get("parentUuid"), time=row.get("timestamp") or "", cwd=bounded(row.get("cwd"), 3000),
+                text=bounded(text, 64000), **prompt_fields(text, position, history))
+
+
+def events(row, sid, position, config="", backup_cache=None, budget=None, deadline=None, root=None):
+    if row.get("sessionId", sid) != sid or row.get("isSidechain") or row.get("isMeta"):
+        return []
+    notice = agent_notice(row)
+    if notice:
+        return [notice]
+    role = row.get("type")
+    if role in ("queue-operation", "attachment"):
+        queued = native_queue_record(row, position)
+        return [queued] if queued else []
+    if role == "file-history-snapshot" and not row.get("isSnapshotUpdate"):
+        snapshot = row.get("snapshot") or {}
+        message = snapshot.get("messageId") or row.get("messageId")
+        files = {}
+        budget = budget if budget is not None else [64 * 1024 * 1024]
+        deadline = deadline if deadline is not None else time.monotonic() + 2
+        cache = {} if backup_cache is None else backup_cache
+        for path, backup in (snapshot.get("trackedFileBackups") or {}).items():
+            if root is not None:
+                if not root or ".." in path.split("/") or (path.startswith("/") and not mapped(path).startswith(root + "/")):
+                    continue
+            if len(files) >= 16000 or len(path) > 2048:
+                continue
+            if not isinstance(backup, dict) or "backupFileName" not in backup:
+                continue
+            name = backup["backupFileName"]
+            if name is None:
+                files[path] = None
+            elif isinstance(name, str) and re.fullmatch(r"[\w.-]+@v[0-9]+", name) and config:
+                try:
+                    if name not in cache:
+                        with directory(os.path.join(config, "file-history", sid)) as fd:
+                            cache[name] = digest_at(fd, name, budget, deadline)
+                    files[path] = cache[name]
+                except (OSError, ValueError):
+                    continue
+        return [dict(kind="snapshot", id="snapshot:"+str(message), snapshotMessage=message, files=files,
+                     time=snapshot.get("timestamp", ""), cwd="", text="")] if message else []
+    if role == "system" and row.get("subtype") == "turn_duration":
+        return [dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),
+                     time=row.get("timestamp", ""), text="", logOffset=position, history="turn_duration")]
+    if role not in ("assistant", "user") or row.get("isApiErrorMessage"):
+        return []
+    blocks = row.get("message", {}).get("content", [])
+    if isinstance(blocks, str):
+        blocks = [{"type": "text", "text": blocks}]
+    if not isinstance(blocks, list):
+        blocks = []
+    full_text = prompt_text(blocks) if role == "user" else ""
+    if role == "user" and row.get("isCompactSummary"):
+        body = bounded(full_text, 64000)
+        if body.strip():
+            common = dict(id=str(row.get("uuid") or position) + ":0", parent=row.get("parentUuid"),
+                          time=row.get("timestamp") or "", cwd=bounded(row.get("cwd"), 3000))
+            return [dict(common, kind="user", text=body, compactSummary=True)]
+        return []
+    prompt = role == "user" and human_prompt(row, full_text) and not any(
+        row.get(flag) for flag in ("isCompactSummary", "isVisibleInTranscriptOnly", "isSynthetic", "toolUseResult", "sourceToolAssistantUUID")
+    ) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
+    result = []
+    for index, b in enumerate(blocks):
+        if not isinstance(b, dict):
+            continue
+        common = dict(id=str(row.get("uuid") or position) + ":" + str(index), parent=row.get("parentUuid"),
+                      time=row.get("timestamp") or "", cwd=bounded(row.get("cwd"), 3000))
+        kind = b.get("type")
+        if kind == "text":
+            body = bounded(b.get("text"), 64000)
+            if body.strip():
+                result.append(dict(common, kind=role, text=body))
+                if prompt and len(result) == 1:
+                    result[-1].update(prompt_fields(full_text, position, "user_message"))
+        elif role == "assistant" and kind == "thinking":
+            thought = bounded(b.get("thinking") or b.get("text"), 24000)
+            if thought.strip():
+                result.append(dict(common, kind="thinking", text=thought))
+        elif role == "assistant" and kind == "redacted_thinking":
+            result.append(dict(common, kind="thinking", text="", redacted=True))
+        elif role == "assistant" and kind == "tool_use":
+            inp = b.get("input") or {}
+            path = bounded(inp.get("file_path") or inp.get("notebook_path"), 3000)
+            name = bounded(b.get("name"), 128)
+            if name in ("Agent", "Task") and identifier(b.get("id")):
+                agent = dict(key=b["id"], record="spawn", phase="queued",
+                             name=bounded(inp.get("name") or inp.get("description") or inp.get("subagent_type") or "子智能体", 180),
+                             task=bounded(inp.get("prompt") or inp.get("description")))
+                result.append(dict(common, kind="agent", agent=agent, text=""))
+                continue
+            todos = None
+            if name == "TodoWrite" and isinstance(inp.get("todos"), list):
+                parsed_todos = [
+                    dict(content=bounded(t.get("content"), 160), status=bounded(t.get("status") or "pending", 24))
+                    for t in inp["todos"][:20]
+                    if isinstance(t, dict) and isinstance(t.get("content"), str) and t["content"].strip()
+                ]
+                if parsed_todos:
+                    todos = parsed_todos
+            result.append(dict(common, kind="start", tool=b.get("id"), name=name, path=path,
+                               text=bounded(inp.get("command") or path or inp.get("description") or name),
+                               before=bounded(inp.get("old_string")), after=bounded(inp.get("new_string")),
+                               **({"todos": todos} if todos else {})))
+        elif role == "user" and kind == "tool_result":
+            payload = row.get("toolUseResult")
+            meta = payload if isinstance(payload, dict) else {}
+            content = b.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(bounded(i.get("text")) for i in content if isinstance(i, dict) and i.get("type") == "text")
+            content = bounded(content or "\n".join(filter(None, [bounded(meta.get("stdout")), bounded(meta.get("stderr"))])))
+            child, tool = identifier(meta.get("agentId")), identifier(b.get("tool_use_id"))
+            phase = agent_phase(meta.get("status"))
+            if meta.get("interrupted") or phase == "stopped":
+                phase = "stopped"
+            elif b.get("is_error"):
+                phase = "failed"
+            if tool and child:
+                phase = phase or ("running" if meta.get("isAsync") is True else "unknown")
+                agent = dict(key=tool, childId=child, record="update", phase=phase)
+                if phase in ("completed","failed","stopped"):
+                    agent["result"] = content
+                result.append(dict(common, kind="agent", agent=agent, text=""))
+                continue
+            stopped_task = identifier(meta.get("task_id")) if meta.get("task_type") == "local_agent" and not b.get("is_error") else None
+            code = meta.get("exitCode", meta.get("exit_code"))
+            hunks = meta.get("structuredPatch") or []
+            patch = "\n".join(str(line) for h in hunks if isinstance(h, dict) for line in
+                              (["@@ -" + str(h.get("oldStart")) + " +" + str(h.get("newStart")) + " @@"] + list(h.get("lines", []))))
+            if not patch and isinstance(meta.get("content"), str):
+                old = meta.get("originalFile")
+                new = meta["content"]
+                if meta.get("type") == "create":
+                    old = ""
+                if isinstance(old, str) and len(old) + len(new) <= 48000:
+                    patch = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm=""))
+            result.append(dict(common, kind="result", tool=b.get("tool_use_id"), text=content, patch=bounded(patch),
+                               failed=bool(b.get("is_error") or meta.get("interrupted") or (type(code) is int and code != 0)),
+                               code=code if type(code) is int else None, **({"agentPhase": phase} if phase else {}),
+                               **({"stoppedAgentTask": stopped_task} if stopped_task else {})))
+    if role == "assistant" and row.get("message", {}).get("stop_reason") == "end_turn" and not any(
+        isinstance(block, dict) and block.get("type") == "tool_use" for block in blocks
+    ):
+        result.append(dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),
+                           time=row.get("timestamp", ""), text="", logOffset=position, history="end_turn"))
+    return result
+
+
+@contextmanager
+def open_transcript(parent, sid, child):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if child:
+        with directory(os.path.join(parent, sid, "subagents")) as fd:
+            handle = os.open("agent-"+child+".jsonl", flags, dir_fd=fd)
+    else:
+        handle = os.open(os.path.join(parent, sid+".jsonl"), flags)
+    with os.fdopen(handle, "rb") as stream:
+        yield stream
+
+
+def complete_boundary(stream, end):
+    """返回 end 之前最后一个完整行的结束位置，保留末尾未写完的记录。"""
+    while end:
+        start = max(0, end - 65536)
+        stream.seek(start)
+        newline = stream.read(end - start).rfind(b"\n")
+        if newline >= 0:
+            return start + newline + 1
+        end = start
+    return 0
+
+
+def recent_start(stream, end, sid, turn_limit):
+    """按真实用户输入划轮；工具密集的长轮另以字节数分页，整行只属于一页。"""
+    floor = max(0, end - 128 * 1024)
+    stream.seek(max(0, floor - 1))
+    if floor and stream.read(1) != b"\n":
+        stream.readline(end - floor)
+    start = stream.tell()
+    if end and start == end:
+        return complete_boundary(stream, end - 1)
+    lines = stream.read(end - start).split(b"\n")
+    pos, turns = end, 0
+    for line in reversed(lines[:-1]):
+        pos -= len(line) + 1
+        if b'"user"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            if (not isinstance(row, dict) or row.get("type") != "user" or row.get("sessionId", sid) != sid
+                    or row.get("isSidechain") or row.get("isMeta") or agent_notice(row)):
+                continue
+            content = row["message"]["content"]
+            text = prompt_text(content)
+            if text.strip() and not text.lstrip().startswith(("<local-command-", "<command-name>", "<command-message>")):
+                turns += 1
+                if turns == turn_limit:
+                    return pos
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+    return start
+
+
+def page(req):
+    sid = req["sid"]
+    if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", sid):
+        raise ValueError("无效会话 ID")
+    projects = os.path.join(req["config"], "projects")
+    absent = "absent:" + sid
+    found = []
+    try:
+        entries = os.scandir(projects)
+    except FileNotFoundError:
+        # 只有配置目录本身可读且 projects 确实不存在，才可给出零基线。
+        with os.scandir(req["config"]):
+            if os.path.lexists(projects):
+                raise
+        entries = None
+    if entries is not None:
+        with entries:
+            for project in entries:
+                if not project.is_dir(follow_symlinks=False):
+                    continue
+                candidate = os.path.join(project.path, sid + ".jsonl")
+                try:
+                    info = os.stat(candidate, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("会话记录不可读")
+                found.append(candidate)
+    if len(found) > 1:
+        raise ValueError("存在多个同名记录，无法确认来源")
+    child = req.get("childId")
+    if not found:
+        if child is not None or req.get("before") is not None:
+            raise ValueError("尚无会话记录")
+        return dict(identity=absent, offset=0, before=0, more=False, complete=True, events=[],
+                    reset=req.get("identity") != absent or req.get("offset", 0) != 0)
+    if child is not None and (not identifier(child) or not identifier(req.get("tool"))):
+        raise ValueError("无效子智能体记录")
+    folder = os.path.dirname(found[0])
+    with open_transcript(folder, sid, child) as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("会话记录不可读")
+        identity = "%d:%d" % (info.st_dev, info.st_ino)
+        offset = req.get("offset", 0)
+        created = child is None and req.get("before") is None and req.get("identity") == absent and offset == 0
+        reset = not created and (identity != req.get("identity") or not 0 <= offset <= info.st_size)
+        before = req.get("before")
+        windowed = before is not None or (req.get("recent") and reset)
+        end_offset = info.st_size
+        if before is not None:
+            if req.get("identity") != identity or type(before) is not int or not 0 <= before <= info.st_size:
+                raise ValueError("历史游标已失效，请刷新当前会话")
+            if before:
+                f.seek(before - 1)
+                if f.read(1) != b"\n":
+                    raise ValueError("历史游标已失效，请刷新当前会话")
+            end_offset = before
+        elif windowed:
+            end_offset = complete_boundary(f, end_offset)
+        # 上翻可一次补多几轮，搜索较早消息时也能减少 SSH 往返。
+        f.seek(recent_start(f, end_offset, sid, 24 if before is not None else 6) if windowed else (0 if reset else offset))
+        start, output, chars = f.tell(), [], 0
+        child_model = None
+        cache, budget, deadline = {}, [64 * 1024 * 1024], time.monotonic() + 2
+        root = mapped(req.get("root") or "").rstrip("/")
+        # 首屏和实时追尾保持小页。补读积压历史时增大页，减少逐页 SSH 往返。
+        batch = 4 if not reset and info.st_size - start >= 1024 * 1024 else 1
+        blocked_on_partial = False
+        while f.tell() < end_offset and (windowed or (f.tell()-start < batch*1024*1024 and chars < batch*160000)):
+            pos = f.tell()
+            line = f.readline(16*1024*1024)
+            if not line.endswith(b"\n"):
+                if len(line) == 16*1024*1024:
+                    while line and not line.endswith(b"\n"):
+                        line = f.readline(65536)
+                    if line:
+                        output.append(dict(kind="notice", id=str(pos), cwd="", time="", text="一条超大会话事件已略过"))
+                        continue
+                f.seek(pos)
+                blocked_on_partial = True
+                break
+            try:
+                row = json.loads(line)
+                if child:
+                    if not isinstance(row, dict) or row.get("sessionId") != sid or row.get("agentId") != child:
+                        continue
+                    if row.get("type") not in ("user","assistant","system"):
+                        continue
+                    if row.get("type") == "assistant" and not row.get("isMeta") and not row.get("isApiErrorMessage") and isinstance(row.get("message"), dict):
+                        model = row["message"].get("model")
+                        if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,159}", model):
+                            child_model = model
+                    row["isSidechain"] = False
+                values = events(row, sid, pos, req["config"], cache, budget, deadline, root) if isinstance(row, dict) else []
+            except (ValueError, TypeError, AttributeError):
+                values = [dict(kind="notice", id=str(pos), cwd="", time="", text="一条会话事件无法解析")]
+            output.extend(values)
+            chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
+        cursor = f.tell()
+        page_data = dict(identity=identity, offset=cursor,
+                         more=not blocked_on_partial and cursor < end_offset,
+                         complete=cursor >= (end_offset if before is not None else info.st_size),
+                         reset=reset, events=output)
+        if created:
+            page_data["created"] = True
+        if windowed:
+            page_data["before"] = start
+        if child:
+            if child_model:
+                page_data["model"] = child_model
+            return page_data
+        wanted = [e["agent"]["key"] for e in output if e.get("agent",{}).get("record") == "spawn"]
+        pending_agents = req.get("pendingAgents") or []
+        if isinstance(pending_agents, list):
+            wanted.extend(pending_agents[:32])
+        if wanted:
+            output.extend(link_agents(folder, sid, wanted))
+        # 只在看到轮初输入、尚无工具，或看到有基线的结束事件时采样。旧日志不能重建现场。
+        tail = [e for e in output if e["kind"] not in ("snapshot","agent","native-queue","thinking") and e.get("history") != "queued_command"]
+        if before is not None or reset or not tail or f.tell() != info.st_size or root != os.path.normpath(root) or not root.startswith("/opt/claude-code/workspace/"):
+            return page_data
+        last = tail[-1]
+        begin = last["kind"] == "user"
+        end = last["kind"] == "end" and req.get("pending") and not reset and not any(e["kind"] == "user" for e in tail)
+        cwd = mapped(last["cwd"] or req.get("pendingCwd") or "")
+        if not (begin or end) or not (root == cwd or cwd.startswith(root + "/")) or ".." in cwd.split("/"):
+            return page_data
+        try:
+            stamp = datetime.fromisoformat(last["time"].replace("Z", "+00:00"))
+            if not stamp.tzinfo or not 0 <= time.time() - stamp.timestamp() < 30:
+                return page_data
+            sample = project_manifest(root, int(stamp.timestamp() * 1_000_000_000))
+            if signature(info) == signature(os.stat(found[0], follow_symlinks=False)):
+                row_id = last["id"].split(":")[0]
+                event = next(e["id"] for e in tail if e["id"].split(":")[0] == row_id) if begin else last["id"]
+                page_data["sample"] = dict(sample, edge="start" if begin else "end", root=root, event=event)
+        except (OSError, ValueError, RecursionError):
+            pass
+        return page_data
+
+
+def serve():
+    """同一 SSH 连接按请求读取，空闲时阻塞等待输入。"""
+    for line in sys.stdin.buffer:
+        try:
+            reply = page(json.loads(line))
+        except (OSError, ValueError) as exc:
+            reply = {"error": str(exc)}
+        print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(page(json.loads(base64.b64decode(sys.argv[1]))), ensure_ascii=False))
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

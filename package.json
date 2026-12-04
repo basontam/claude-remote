@@ -1,0 +1,152 @@
+{
+  "name": "ttmux",
+  "version": "1.0.18",
+  "type": "module",
+  "description": "Claude Remote 远端终端与工作区同步",
+  "main": "dist/main/index.cjs",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "build:distribution": "npm run build:engine && node tools/prepare-mutagen.mjs && npm run build",
+    "package": "npm run build:distribution && electron-builder --win --publish never",
+    "package:portable": "npm run build:distribution && electron-builder --win portable --publish never",
+    "package:installer": "npm run build:distribution && electron-builder --win nsis --publish never",
+    "test": "vitest run",
+    "test:ime": "node tests/run-electron.cjs ime-electron.cjs",
+    "test:session-flush": "node tests/run-electron.cjs session-flush-electron.cjs",
+    "test:relay": "python3 -m unittest -v tests/relay_test.py",
+    "build:engine": "dotnet publish engine/Workbench.Engine -r win-x64 -c Release --self-contained true -o dist/engine --nologo"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/addon-image": "^0.9.0",
+    "@xterm/addon-search": "^0.16.0",
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/addon-unicode11": "^0.8.0",
+    "@xterm/addon-web-links": "^0.11.0",
+    "@xterm/xterm": "^5.5.0",
+    "electron-store": "^10.0.0",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.12.0",
+    "node-pty": "^1.0.0",
+    "pdfjs-dist": "^4.10.38",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "autoprefixer": "^10.4.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "postcss": "^8.4.0",
+    "react": "^18.3.0",
+    "react-dom": "^18.3.0",
+    "tailwindcss": "^3.4.0",
+    "typescript": "^5.5.0",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <11.0.1": "^11.0.9"
+  },
+  "build": {
+    "appId": "com.ttmux.app",
+    "productName": "Claude Remote",
+    "executableName": "ttmux",
+    "copyright": "Copyright © 2026 ttmux contributors",
+    "asar": true,
+    "buildDependenciesFromSource": false,
+    "npmRebuild": false,
+    "files": [
+      "dist/main/**/*",
+      "dist/preload/**/*",
+      "dist/renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/tray-16.png",
+        "to": "tray-16.png"
+      },
+      {
+        "from": "resources/icon-256.png",
+        "to": "icon-256.png"
+      },
+      {
+        "from": "dist/engine",
+        "to": "engine",
+        "filter": [
+          "**/*",
+          "!**/*.pdb"
+        ]
+      },
+      {
+        "from": "resources/remote",
+        "to": "remote",
+        "filter": [
+          "new-claude-session.py",
+          "workbench-runtime.py",
+          "workbench-guarded-upgrade.py"
+        ]
+      },
+      {
+        "from": "dist/mutagen",
+        "to": "mutagen",
+        "filter": [
+          "mutagen.exe",
+          "mutagen-agents.tar.gz",
+          "LICENSE"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "resources/icon.ico",
+      "signExecutable": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "Claude-Remote-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "guid": "672ab535-4d96-5977-a86d-5bc9aa706217",
+      "oneClick": false,
+      "installerIcon": "resources/icon.ico",
+      "uninstallerIcon": "resources/icon.ico",
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "shortcutName": "Claude Remote",
+      "artifactName": "Claude-Remote-${version}-${arch}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "Claude-Remote-${version}-portable.${ext}"
+    },
+    "directories": {
+      "output": "release",
+      "buildResources": "resources"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "basontam",
+      "repo": "claude-remote"
+    }
+  }
+}

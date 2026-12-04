@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""ServerSync protocol v1: one live Claude per bound UUID in the selected Linux runtime."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+import uuid
+
+TMUX = ["tmux", "-L", "default"]
+ROOT = Path("/opt/claude-code/workspace")
+
+
+def resolve_runner():
+    override = os.environ.get("SERVERSYNC_MANAGED_RUNNER", "").strip()
+    if override:
+        return shlex.split(override)
+    for candidate in ("/usr/local/bin/run-managed-claude",):
+        if os.path.exists(candidate):
+            return ["sudo", "-n", candidate]
+    return ["sudo", "-n", "/usr/local/bin/run-managed-claude"]
+
+
+RUNNER = resolve_runner()
+
+# Run inside the same PID namespace, account and config directory as Claude.
+SCAN = r"""
+const fs = require('fs'), path = require('path'), id = process.argv[1];
+const registered = new Map(), metaByProc = new Map(), live = [], unknown = [];
+const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME,'.claude'),'sessions');
+function vanished(e) {return e.code === 'ENOENT' || e.code === 'ESRCH'}
+let files;
+try {files = fs.readdirSync(dir)} catch(e) {if(e.code!=='ENOENT')throw e; files=[]}
+for (const f of files.filter(f=>f.endsWith('.json'))) {
+  let r;
+  try { r = JSON.parse(fs.readFileSync(path.join(dir,f),'utf8')) } catch(e) { if(vanished(e))continue; throw e }
+  if (Number.isInteger(r.pid) && r.procStart && r.sessionId) {
+    const k = r.pid+':'+r.procStart;
+    const sid = String(r.sessionId).toLowerCase();
+    registered.set(k,[...(registered.get(k)||[]), sid]);
+    const prev = metaByProc.get(k);
+    if (!prev || (typeof r.updatedAt === 'number' && r.updatedAt >= (prev.updatedAt || 0))) {
+      metaByProc.set(k, {
+        status: typeof r.status === 'string' ? r.status : null,
+        updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
+      });
+    }
+  }
+}
+for(const n of fs.readdirSync('/proc').filter(n=>/^\d+$/.test(n))) {
+  const base='/proc/'+n;
+  try {
+    if(fs.statSync(base).uid!==process.getuid() || +n === process.pid) continue;
+    const stat=fs.readFileSync(base+'/stat','utf8'), fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
+    if(fields[0]==='Z')continue;
+    const procKey = n+':'+fields[19];
+    const regs=registered.get(procKey)||[];
+    const args=fs.readFileSync(base+'/cmdline','utf8').split('\0').filter(Boolean);
+    const comm=fs.readFileSync(base+'/comm','utf8').trim();
+    if(!regs.length && comm!=='claude' && !/^(claude|claude\.exe)$/.test(path.basename(args[0]||'')) &&
+       !(comm==='node' && /(?:@anthropic-ai\/claude-code\/cli\.js|\/bin\/claude)$/.test(args[1]||'')))continue;
+    const ids=new Set(regs);
+    for(let i=1;i<args.length;i++) {
+      const m=args[i].match(/^(--session-id|--resume|-r)(?:=(.*))?$/);
+      if(m) {const v=(m[2]||args[i+1]||'').toLowerCase();if(/^[0-9a-f-]{36}$/.test(v))ids.add(v)}
+    }
+    if(!ids.size){unknown.push(+n);continue}
+    if(!id){live.push({pid:+n,start:fields[19],ids:[...ids]});continue}
+    if(!ids.has(id))continue;
+    const env=fs.readFileSync(base+'/environ','utf8').split('\0');
+    const val=k=>(env.find(e=>e.startsWith(k+'='))||'').slice(k.length+1);
+    const meta = metaByProc.get(procKey) || {};
+    live.push({
+      pid:+n,
+      start:fields[19],
+      sid:val('SERVERSYNC_TMUX')||val('TMUX'),
+      pane:val('SERVERSYNC_PANE')||val('TMUX_PANE'),
+      ambiguous:ids.size!==1,
+      status:meta.status||null,
+      updatedAt:meta.updatedAt||null,
+    });
+  } catch(e){if(!vanished(e))throw e}
+}
+console.log(JSON.stringify({live,unknown,ns:fs.readlinkSync('/proc/self/ns/pid')}));
+"""
+
+TERMINATE_VERIFIED = r"""
+const fs = require('fs'), path = require('path');
+const targetPid = Number(process.argv[1]);
+const expectedStart = String(process.argv[2]);
+const expectedSid = String(process.argv[3]).toLowerCase();
+const requireIdle = process.argv[4] === '1';
+if (!Number.isInteger(targetPid) || targetPid <= 1) { console.error('invalid pid'); process.exit(2); }
+const base = '/proc/' + targetPid;
+let stat;
+try { stat = fs.readFileSync(base + '/stat', 'utf8'); } catch (e) {
+  if (e.code === 'ENOENT' || e.code === 'ESRCH') { console.log('gone'); process.exit(0); }
+  throw e;
+}
+const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+if (fields[0] === 'Z') { console.log('gone'); process.exit(0); }
+if (fields[19] !== expectedStart) { console.error('proc start mismatch'); process.exit(3); }
+const args = fs.readFileSync(base + '/cmdline', 'utf8').split('\0').filter(Boolean);
+const ids = new Set();
+for (let i = 1; i < args.length; i++) {
+  const m = args[i].match(/^(--session-id|--resume|-r)(?:=(.*))?$/);
+  if (m) { const v = (m[2] || args[i + 1] || '').toLowerCase(); if (/^[0-9a-f-]{36}$/.test(v)) ids.add(v); }
+}
+const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME, '.claude'), 'sessions');
+let matchedStatus = null;
+try {
+  for (const f of fs.readdirSync(dir).filter(x => x.endsWith('.json'))) {
+    try {
+      const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (r.pid === targetPid && String(r.procStart) === expectedStart && r.sessionId) {
+        const sid = String(r.sessionId).toLowerCase();
+        ids.add(sid);
+        if (sid === expectedSid && typeof r.status === 'string') matchedStatus = r.status;
+      }
+    } catch {}
+  }
+} catch (e) { if (e.code !== 'ENOENT') throw e; }
+if (!ids.has(expectedSid)) { console.error('session id mismatch'); process.exit(4); }
+if (requireIdle && matchedStatus !== 'idle') { console.error('session not idle: ' + String(matchedStatus)); process.exit(5); }
+try { process.kill(targetPid, 'SIGTERM'); } catch (e) {
+  if (e.code === 'ESRCH') { console.log('gone'); process.exit(0); }
+  throw e;
+}
+console.log('terminated');
+"""
+
+
+def run(args):
+    return subprocess.run(args, text=True, capture_output=True, timeout=15)
+
+
+def panes():
+    fmt = "#{socket_path}\t#{pid}\t#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_dead}\t#{session_name}\t#{pane_pid}"
+    r = run(TMUX + ["list-panes", "-a", "-F", fmt])
+    if r.returncode:
+        if "no server running" in r.stderr or "No such file or directory" in r.stderr or "no sessions" in r.stderr:
+            return []
+        raise ValueError("Cannot inspect tmux: " + r.stderr.strip())
+    result = []
+    for line in r.stdout.splitlines():
+        parts = line.split("\t", 7)
+        if len(parts) < 7:
+            continue
+        sock, server, sid, win, pane, dead, name = parts[:7]
+        pane_pid = parts[7] if len(parts) > 7 else ""
+        result.append(dict(
+            key=f"{sock},{server},{sid[1:]}",
+            sid=sid,
+            win=win,
+            pane=pane,
+            dead=dead,
+            name=name,
+            panePid=pane_pid,
+        ))
+    return result
+
+
+def public_target(pane):
+    if not pane:
+        return None
+    return {k: pane[k] for k in ("key", "sid", "win", "pane", "dead", "name")}
+
+
+def has_unmapped_host_docker_exec(items, proc_root=Path("/proc")):
+    """Return True if any live host `docker exec` client runs outside current user's live tmux panes."""
+    live_pane_pids = {str(p.get("panePid") or "") for p in items if p.get("dead") == "0" and p.get("panePid")}
+    self_pid = str(os.getpid())
+
+    def ancestor_in_panes(pid_str):
+        cur = pid_str
+        seen = set()
+        for _ in range(16):
+            if not cur or cur == "0" or cur == "1" or cur in seen:
+                return False
+            if cur in live_pane_pids:
+                return True
+            seen.add(cur)
+            try:
+                stat = (proc_root / cur / "stat").read_text()
+                cur = stat.rsplit(") ", 1)[1].split()[1]
+            except (OSError, IndexError):
+                return False
+        return False
+
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return True  # Fail safe: cannot inspect host /proc, assume external client may exist.
+
+    for entry in entries:
+        pid_str = entry.name
+        if not pid_str.isdigit() or pid_str == self_pid:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
+        if len(args) < 3 or os.path.basename(args[0]) != "docker":
+            continue
+        # Find the `exec` subcommand before any container reference.
+        exec_idx = None
+        for idx in range(1, min(len(args), 6)):
+            if args[idx] == "exec":
+                exec_idx = idx
+                break
+        if exec_idx is None:
+            continue
+        tail = args[exec_idx + 1:]
+        # Ignore non-TTY short-lived `node -e` inspection probes (like our own SCAN / TERMINATE_VERIFIED).
+        has_tty = any(a in ("-t", "--tty", "-it", "-ti") or (a.startswith("-") and not a.startswith("--") and "t" in a[1:]) for a in tail[:8])
+        if not has_tty:
+            # Keep caution if a non-TTY docker exec runs claude directly; only skip obvious node -e probes.
+            if "node" in tail and "-e" in tail and "claude" not in tail:
+                continue
+        if not ancestor_in_panes(pid_str):
+            return True
+    return False
+
+
+def attested_pane(runtime, ident, proc, ns, items):
+    # An administrator can attest a pre-v1 Docker exec that did not inherit TMUX.
+    base = Path("/run/serversync-session")
+    folder = base / str(os.getuid())
+    receipt = folder / (runtime + "-" + ident + ".json")
+    try:
+        for path in (base, folder, receipt):
+            st = path.lstat()
+            if st.st_uid or st.st_mode & 0o022 or path.is_symlink():
+                return None
+        a = json.loads(receipt.read_text())
+        if (a["boot"] != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                or (a["ns"], a["pid"], a["start"]) != (ns, proc["pid"], proc["start"])):
+            return None
+        for pid, start in a["hostProcesses"]:
+            fields = Path("/proc", str(pid), "stat").read_text().rsplit(") ", 1)[1].split()
+            if fields[0] == "Z" or fields[19] != start:
+                return None
+        return next((p for p in items if p["key"] == a["key"] and p["pane"] == a["pane"] and p["dead"] == "0"), None)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def probe(runtime, ident):
+    r = run((RUNNER if runtime == "managed" else []) + ["node", "-e", SCAN, ident])
+    if r.returncode:
+        raise ValueError("Cannot verify live Claude processes; no launch allowed: " + r.stderr.strip()[-400:])
+    return json.loads(r.stdout)
+
+
+def snapshot(runtime, ident):
+    data = probe(runtime, ident)
+    items = panes()
+    external_exec = None
+    instances = []
+    for proc in data["live"]:
+        candidates = [p for p in items if p["key"] == proc["sid"] and
+                      (not proc["pane"] or p["pane"] == proc["pane"])]
+        # A bare TMUX environment identifies a session, not one pane among many.
+        target = candidates[0] if len(candidates) == 1 and candidates[0]["dead"] == "0" and not proc["ambiguous"] else None
+        if not target and not proc["ambiguous"]:
+            target = attested_pane(runtime, ident, proc, data["ns"], items)
+        entry = dict(pid=proc["pid"], start=proc["start"], target=public_target(target))
+        if proc.get("status"):
+            entry["status"] = proc["status"]
+        if proc.get("ambiguous"):
+            entry["ambiguous"] = True
+        if not target and runtime == "managed" and not proc.get("ambiguous"):
+            if external_exec is None:
+                external_exec = has_unmapped_host_docker_exec(items)
+            if not external_exec:
+                entry["orphan"] = True
+        instances.append(entry)
+    state = ("conflict" if len(instances) > 1 else "uncertain" if data["unknown"] else
+             "absent" if not instances else "active" if instances[0]["target"] else "unmapped")
+    return dict(state=state, instances=instances, unidentified=data["unknown"]), items
+
+
+def terminate_verified_instance(runtime, ident, pid, start, require_idle=True):
+    cmd = (RUNNER if runtime == "managed" else []) + [
+        "node", "-e", TERMINATE_VERIFIED, str(pid), str(start), ident, "1" if require_idle else "0"
+    ]
+    r = run(cmd)
+    if r.returncode != 0:
+        return False, (r.stderr.strip() or r.stdout.strip() or "termination refused")
+    for _ in range(24):
+        time.sleep(0.25)
+        rep, _ = snapshot(runtime, ident)
+        if rep["state"] == "absent":
+            return True, "absent"
+        if not any(i["pid"] == pid and i["start"] == str(start) for i in rep["instances"]):
+            return True, rep["state"]
+    return False, "process did not exit within 6s after SIGTERM"
+
+
+def require_active(report):
+    if report["state"] != "active":
+        pids = [i["pid"] for i in report["instances"]] + report["unidentified"]
+        raise ValueError(f'Session {report["state"]}; PIDs {pids}. No second Claude was started. Inspect existing terminals.')
+    return report["instances"][0]["target"]
+
+
+def create(runtime, ident, directory, fresh=False, name_title=None):
+    host = Path(directory)
+    if not host.is_absolute() or ".." in host.parts:
+        raise ValueError("Expected an absolute workspace directory.")
+    cwd = str(Path("/workspace") / host.relative_to(ROOT)) if runtime == "managed" else str(host)
+    if fresh:
+        host.mkdir(parents=True, exist_ok=True)
+    if not host.is_dir():
+        raise ValueError("The configured workspace directory does not exist.")
+    if name_title is not None:
+        if not fresh or not 0 < len(name_title.strip()) <= 120 or not name_title.isprintable():
+            raise ValueError("Invalid session name.")
+    # Carry tmux's own identity across docker exec; do not infer ownership from cwd or names.
+    prefix = shlex.join(RUNNER + ["env"]) if runtime == "managed" else "env"
+    flag = "--session-id" if fresh else "--resume"
+    if fresh and name_title is not None:
+        shell = 'cd -- "$1" && exec claude --session-id "$2" --name="$3"'
+        tail = ["sh", "-c", shell, "session", cwd, ident, name_title]
+    else:
+        shell = 'cd -- "$1" && exec claude ' + flag + ' "$2"'
+        tail = ["sh", "-c", shell, "session", cwd, ident]
+    cmd = ('exec ' + prefix + ' "SERVERSYNC_TMUX=$TMUX" "SERVERSYNC_PANE=$TMUX_PANE" ' + shlex.join(tail))
+    name = "ttmux-claude--" + ident
+    r = run(TMUX + ["new-session", "-d", "-s", name, "-c", str(host), cmd])
+    if r.returncode:
+        raise ValueError("Could not create canonical tmux: " + r.stderr.strip())
+    run(TMUX + ["set-option", "-t", "=" + name, "status", "off"])
+    run(TMUX + ["set-option", "-w", "-t", "=" + name + ":", "allow-passthrough", "on"])
+
+
+def ensure(runtime, ident, directory, fresh=False, name_title=None):
+    state = Path.home() / ".local/state/serversync/session-locks"
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / ident).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        report, items = snapshot(runtime, ident)
+        if report["state"] == "active":
+            return report
+        # Auto-reclaim ONLY physically unreachable idle orphans (zero unmapped host docker exec clients).
+        if (not fresh and runtime == "managed" and report["state"] == "unmapped"
+                and not report["unidentified"] and len(report["instances"]) == 1):
+            inst = report["instances"][0]
+            if inst.get("orphan") and inst.get("status") == "idle" and not inst.get("ambiguous"):
+                reclaimed, _ = terminate_verified_instance(runtime, ident, inst["pid"], inst["start"], require_idle=True)
+                if reclaimed:
+                    report, items = snapshot(runtime, ident)
+        if report["state"] != "absent":
+            require_active(report)
+        name = "ttmux-claude--" + ident
+        for p in items:
+            start = run(TMUX + ["display-message", "-p", "-t", p["pane"], "#{pane_start_command}"])
+            if start.returncode or ident in start.stdout.lower():
+                raise ValueError("An existing terminal may still be starting this UUID; not starting again.")
+        if any(p["name"] == name for p in items):
+            raise ValueError("Canonical terminal exists but its Claude identity is unverified; not starting again.")
+        create(runtime, ident, directory, fresh, name_title=name_title)
+        for _ in range(24):
+            time.sleep(.25)
+            report, items = snapshot(runtime, ident)
+            if report["state"] == "active":
+                return report
+            if report["state"] == "conflict" or not any(p["name"] == name for p in items):
+                break
+        raise ValueError("Resume did not produce a verified live pane. Check the existing terminal; no retry was started.")
+
+
+def reclaim(runtime, ident, pid_str, start_str):
+    if not pid_str.isdigit() or not start_str.isdigit():
+        raise ValueError("Invalid pid or process start timestamp.")
+    target_pid = int(pid_str)
+    state = Path.home() / ".local/state/serversync/session-locks"
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / ident).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        report, _ = snapshot(runtime, ident)
+        if report["state"] == "absent":
+            return report
+        if report["state"] == "active":
+            raise ValueError("Session is already active in a live tmux terminal; refusing to reclaim.")
+        matched = next((i for i in report["instances"]
+                        if i["pid"] == target_pid and str(i["start"]) == start_str and not i.get("target")), None)
+        if not matched:
+            raise ValueError(f"Unmapped process PID {target_pid} ({start_str}) not found for session {ident}.")
+        ok, detail = terminate_verified_instance(runtime, ident, target_pid, start_str, require_idle=False)
+        if not ok:
+            raise ValueError(f"Could not reclaim PID {target_pid}: {detail}")
+        after, _ = snapshot(runtime, ident)
+        return after
+
+
+def is_verified_client_args(args, runtime, ident, token, script_path=None):
+    idx = next((i for i, a in enumerate(args) if os.path.basename(a) == "serversync-session"), -1)
+    if idx < 0:
+        return False
+    if script_path is not None and script_path not in args[:idx + 1]:
+        return False
+    tail = args[idx + 1:]
+    if len(tail) == 4 and tail == ["attach", runtime, ident, token]:
+        return True
+    if len(tail) in (5, 6) and tail[:4] == ["launch", runtime, ident, token]:
+        return True
+    return False
+
+
+def launch(runtime, ident, directory, name_title=None):
+    """Fast path for brand-new sessions: create canonical tmux + Claude and attach PTY directly without recovery polling."""
+    state = Path.home() / ".local/state/serversync/session-locks"
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    name = "ttmux-claude--" + ident
+    with (state / ident).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        items = panes()
+        for p in items:
+            if p["name"] == name:
+                raise ValueError("Canonical terminal already exists for this UUID; not launching again.")
+            start = run(TMUX + ["display-message", "-p", "-t", p["pane"], "#{pane_start_command}"])
+            if start.returncode or ident in start.stdout.lower():
+                raise ValueError("An existing terminal may already own this UUID; not launching again.")
+        create(runtime, ident, directory, fresh=True, name_title=name_title)
+    return subprocess.call(TMUX + ["attach-session", "-t", "=" + name + ":"])
+
+
+def confirmed(runtime, ident, token):
+    r = run(TMUX + ["list-clients", "-F", "#{client_pid}"])
+    if r.returncode:
+        return False
+    script_path = os.path.realpath(__file__)
+    for pid in r.stdout.splitlines():
+        try:
+            parent = (Path("/proc") / pid / "stat").read_text().rsplit(") ", 1)[1].split()[1]
+            args = (Path("/proc") / parent / "cmdline").read_bytes().decode().strip("\0").split("\0")
+            if is_verified_client_args(args, runtime, ident, token, script_path):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def main(args):
+    if args == ["version"]:
+        print(1)
+        return 0
+    if len(args) == 2 and args[0] == "inventory" and args[1] in ("managed", "native"):
+        data = probe(args[1], "")
+        print(json.dumps(dict(live=data["live"], unidentified=data["unknown"])))
+        return 0
+    if len(args) == 2 and args[0] == "legacy-id":
+        # Old cmux checkpoints hold only a tmux name. Never guess a Claude ID.
+        matches = [p for p in panes() if p["name"] == args[1]]
+        if len(matches) != 1:
+            raise ValueError("Saved terminal missing or ambiguous. Reopen the bound session in ServerSync.")
+        start = run(TMUX + ["display-message", "-p", "-t", matches[0]["pane"], "#{pane_start_command}"])
+        if start.returncode:
+            raise ValueError("Could not inspect saved terminal.")
+        ids = set(re.findall(r"--(?:resume|session-id)[^\w-]{1,16}([0-9a-fA-F-]{36})(?![\w-])", start.stdout))
+        canonical = re.fullmatch(r"ttmux-claude--([0-9a-f-]{36})", args[1])
+        if canonical:
+            ids.add(canonical.group(1))
+        if len(ids) != 1:
+            raise ValueError("Cannot verify the old checkpoint. Reopen the bound session in ServerSync.")
+        runtime = "managed" if "run-managed-claude" in start.stdout or "claude-managed" in start.stdout else "native"
+        ident = str(uuid.UUID(ids.pop()))
+        target = require_active(snapshot(runtime, ident)[0])
+        if (target["key"], target["pane"]) != (matches[0]["key"], matches[0]["pane"]):
+            raise ValueError("The saved terminal no longer owns this UUID. Reopen the bound workspace.")
+        print(runtime + " " + ident)
+        return 0
+    if len(args) < 3:
+        raise ValueError("Expected inspect|ensure|new|attach|confirmed|reclaim managed|native UUID [argument].")
+    action, runtime, ident, *extra = args
+    if runtime not in ("managed", "native") or str(uuid.UUID(ident)) != ident:
+        raise ValueError("Invalid runtime or session UUID.")
+    if action == "inspect" and not extra:
+        print(json.dumps(snapshot(runtime, ident)[0]))
+    elif action == "ensure" and len(extra) == 1:
+        print(json.dumps(ensure(runtime, ident, extra[0], fresh=False)))
+    elif action == "new" and len(extra) in (1, 2):
+        name_title = None
+        if len(extra) == 2:
+            if not extra[1].startswith("--name="):
+                raise ValueError("Invalid session command.")
+            name_title = extra[1][len("--name="):]
+        print(json.dumps(ensure(runtime, ident, extra[0], fresh=True, name_title=name_title)))
+    elif action == "launch" and len(extra) in (2, 3) and str(uuid.UUID(extra[0])) == extra[0]:
+        name_title = None
+        if len(extra) == 3:
+            if not extra[2].startswith("--name="):
+                raise ValueError("Invalid session command.")
+            name_title = extra[2][len("--name="):]
+        return launch(runtime, ident, extra[1], name_title=name_title)
+    elif action == "reclaim" and len(extra) == 2:
+        print(json.dumps(reclaim(runtime, ident, extra[0], extra[1])))
+    elif action in ("attach", "confirmed") and len(extra) == 1 and str(uuid.UUID(extra[0])) == extra[0]:
+        if action == "confirmed":
+            return 0 if confirmed(runtime, ident, extra[0]) else 1
+        target = require_active(snapshot(runtime, ident)[0])
+        run(TMUX + ["set-option", "-w", "-t", target["win"], "allow-passthrough", "on"])
+        # Target immutable tmux IDs; never detach another client and never create on restore.
+        return subprocess.call(TMUX + ["attach-session", "-t", target["sid"] + ":" + target["win"] + "." + target["pane"]])
+    else:
+        raise ValueError("Invalid session command.")
+    return 0
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        sys.exit("ServerSync: " + str(exc))

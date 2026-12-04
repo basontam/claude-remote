@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# 同步引擎的中间文件
+/engine/**/bin/
+/engine/**/obj/
+
+# Build output
+dist/
+release/
+target/
+
+# OS files
+.DS_Store
+Thumbs.db
+$null
+
+# IDE
+.vscode/
+.idea/
+
+# Local assistant instructions (not part of the application)
+/AGENTS.md
+/CLAUDE.md
+
+# Logs
+*.log
+dev_log.txt
+pkg_log.txt
+package_log.txt
+
+# Environment
+.env
+.env.local
+
+# Temporary files
+*.tmp
+~$*
+
+# electron-vite 构建时生成的临时配置（每次 build 都会新增，不应入库）
+electron.vite.config.*.mjs
+
+__pycache__/

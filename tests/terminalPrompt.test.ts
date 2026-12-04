@@ -1,0 +1,290 @@
+import { describe, expect, it } from 'vitest'
+import {
+  buildPromptKeystrokes,
+  dispatchPromptKeystrokes,
+  parseTerminalPromptLines,
+  readTerminalPrompt,
+} from '../src/renderer/utils/terminalPrompt'
+import { detectAgent } from '../src/renderer/utils/agentDetect'
+
+function mockTerminal(rows: Array<string | { text: string; wrapped?: boolean }>, cols = 80, opts?: { cursorX?: number; cursorY?: number; viewportY?: number; baseY?: number }) {
+  const baseY = opts?.baseY ?? 0
+  const viewportY = opts?.viewportY ?? baseY
+  const padded = rows.map(r => (typeof r === 'string' ? { text: r, wrapped: false } : { text: r.text, wrapped: Boolean(r.wrapped) }))
+  return {
+    cols,
+    rows: padded.length,
+    buffer: {
+      active: {
+        baseY,
+        viewportY,
+        cursorX: opts?.cursorX ?? 0,
+        cursorY: opts?.cursorY ?? Math.max(0, padded.length - 1),
+        getLine(idx: number) {
+          const item = padded[idx - baseY]
+          if (!item) return undefined
+          return {
+            isWrapped: item.wrapped,
+            length: cols,
+            translateToString(trimRight?: boolean) {
+              return trimRight ? item.text.trimEnd() : item.text
+            },
+            getCell() {
+              return {
+                isDim: () => false,
+                isInvisible: () => false,
+                isInverse: () => false,
+                isBold: () => false,
+                isItalic: () => false,
+                isUnderline: () => false,
+                isBlink: () => false,
+                isStrikethrough: () => false,
+                isOverline: () => false,
+                getWidth: () => 1,
+                getChars: () => ' ',
+                getFgColorMode: () => 0,
+                getFgColor: () => 0,
+                getBgColorMode: () => 0,
+                getBgColor: () => 0,
+              }
+            },
+          }
+        },
+      },
+    },
+  } as unknown as Parameters<typeof readTerminalPrompt>[0]
+}
+
+describe('终端交互询问解析器 (terminalPrompt)', () => {
+  it('识别 Bash 工具授权确认与自由说明选项', () => {
+    const prompt = parseTerminalPromptLines([
+      '────────────────────────────────────────────────────────────────',
+      ' Bash command',
+      '',
+      '   npm run test',
+      '   Run unit test suite',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      "   2. Yes, and don't ask again for: npm run test",
+      '   3. No, and tell Claude what to do differently',
+      '',
+      ' Esc to cancel · Tab to amend · ctrl+e to explain',
+    ])
+    expect(prompt).toBeDefined()
+    expect(prompt!.kind).toBe('approval')
+    expect(prompt!.badge).toBe('Bash')
+    expect(prompt!.title).toBe('Do you want to proceed?')
+    expect(prompt!.contextLines).toEqual(['Bash command', 'npm run test', 'Run unit test suite'])
+    expect(prompt!.selectedIndex).toBe(0)
+    expect(prompt!.canCancel).toBe(true)
+    expect(prompt!.options).toHaveLength(3)
+    expect(prompt!.options[0].freeText).toBe(false)
+    expect(prompt!.options[2].freeText).toBe(true)
+  })
+
+  it('识别 ExitPlanMode 计划确认弹层', () => {
+    const prompt = parseTerminalPromptLines([
+      '────────────────────────────────────────────────────────────────',
+      ' Ready to code?',
+      ' Would you like to proceed?',
+      '',
+      ' ❯ 1. Yes, clear context and auto-accept edits (shift+tab)',
+      '   2. Yes, auto-accept edits',
+      '   3. Yes, manually approve edits',
+      '   4. Type here to tell Claude what to change',
+      '',
+      ' ctrl-g to edit in Vim · Esc to cancel',
+    ])
+    expect(prompt).toBeDefined()
+    expect(prompt!.kind).toBe('plan')
+    expect(prompt!.badge).toBe('计划确认')
+    expect(prompt!.options).toHaveLength(4)
+    expect(prompt!.options[3].freeText).toBe(true)
+  })
+
+  it('识别 AskUserQuestion 单选问题、多题进度页签、选项说明和自定义输入', () => {
+    const prompt = parseTerminalPromptLines([
+      '────────────────────────────────────────────────────────────────',
+      ' ← ☐ Auth  ☐ Storage  ✔ Submit →',
+      '',
+      ' Which authentication method should we use?',
+      '',
+      ' ❯ 1. JWT (Recommended)',
+      '      Stateless tokens with refresh rotation',
+      '   2. Session cookies',
+      '      Server-side session store',
+      '   3. Type something.',
+      '',
+      ' Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ])
+    expect(prompt).toBeDefined()
+    expect(prompt!.kind).toBe('question')
+    expect(prompt!.badge).toBe('请选择')
+    expect(prompt!.multiSelect).toBe(false)
+    expect(prompt!.tabs).toEqual([
+      { label: 'Auth', done: false, active: true },
+      { label: 'Storage', done: false, active: false },
+      { label: 'Submit', done: true, active: false },
+    ])
+    expect(prompt!.title).toBe('Which authentication method should we use?')
+    expect(prompt!.options).toHaveLength(3)
+    expect(prompt!.options[0]).toMatchObject({
+      index: 0,
+      number: 1,
+      label: 'JWT (Recommended)',
+      description: 'Stateless tokens with refresh rotation',
+      selected: true,
+      freeText: false,
+    })
+    expect(prompt!.options[1].description).toBe('Server-side session store')
+    expect(prompt!.options[2].freeText).toBe(true)
+  })
+
+  it('识别 AskUserQuestion 多选复选框并在勾选切换时保持 id 稳定、signature 变化', () => {
+    const before = parseTerminalPromptLines([
+      '────────────────────────────────────────────────────────────────',
+      ' ← ☐ Features  ✔ Submit →',
+      ' Which features should we enable?',
+      ' ❯ 1. [ ] Dark mode',
+      '      Support light and dark themes',
+      '   2. [ ] Auto-save',
+      '   3. [ ] Type something.',
+      '   4. Next',
+      '',
+      ' Space to toggle · Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ])
+    const after = parseTerminalPromptLines([
+      '────────────────────────────────────────────────────────────────',
+      ' ← ☐ Features  ✔ Submit →',
+      ' Which features should we enable?',
+      '   1. [ ] Dark mode',
+      '      Support light and dark themes',
+      ' ❯ 2. [x] Auto-save',
+      '   3. [ ] Type something.',
+      '   4. Next',
+      '',
+      ' Space to toggle · Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ])
+    expect(before).toBeDefined()
+    expect(after).toBeDefined()
+    expect(before!.kind).toBe('question')
+    expect(before!.multiSelect).toBe(true)
+    expect(before!.options[3].isSubmit).toBe(true)
+    expect(before!.options[1].checked).toBe(false)
+    expect(after!.options[1].checked).toBe(true)
+    expect(after!.selectedIndex).toBe(1)
+    expect(after!.id).toBe(before!.id)
+    expect(after!.signature).not.toBe(before!.signature)
+  })
+
+  it('支持带框线与 [Y/n] 终端确认提示', () => {
+    const boxed = parseTerminalPromptLines([
+      '╭──────────────────────────────────────────────╮',
+      '│ Do you trust the files in this folder?       │',
+      '│ ❯ 1. Yes, proceed                            │',
+      '│   2. No, exit                                │',
+      '│ Enter to confirm · Esc to cancel             │',
+      '╰──────────────────────────────────────────────╯',
+    ])
+    expect(boxed).toBeDefined()
+    expect(boxed!.title).toBe('Do you trust the files in this folder?')
+    expect(boxed!.options).toHaveLength(2)
+
+    const yn = parseTerminalPromptLines([
+      'Target file config.json already exists.',
+      'Overwrite existing config.json? [Y/n]',
+    ])
+    expect(yn).toBeDefined()
+    expect(yn!.kind).toBe('confirm')
+    expect(yn!.confirmDefault).toBe('yes')
+    expect(yn!.options).toHaveLength(2)
+  })
+
+  it('严格防误触发：排除普通聊天输出、运行中状态、内部 /model 和 /effort 菜单', () => {
+    // 1. 正常空闲聊天屏（正文含 1. / 2. 列表）
+    const idleTerm = mockTerminal([
+      '● 建议按以下两步排查：',
+      '  1. 检查配置文件',
+      '  2. 重新运行测试',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '❯',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '⏵⏵ bypass permissions on · ? for shortcuts',
+    ], 80, { cursorX: 2, cursorY: 4 })
+    expect(readTerminalPrompt(idleTerm)).toBeUndefined()
+
+    // 2. 运行中状态（esc to interrupt）
+    expect(parseTerminalPromptLines([
+      ' ❯ 1. Option A',
+      '   2. Option B',
+      ' esc to interrupt',
+    ])).toBeUndefined()
+
+    // 3. 内部 /model 选择菜单
+    expect(parseTerminalPromptLines([
+      ' Select model',
+      ' ❯ 1. Default (recommended)',
+      '   2. Sonnet 4.5',
+      '   3. Opus 4.1',
+      ' Enter to confirm · Esc to cancel',
+    ])).toBeUndefined()
+
+    // 4. 内部 /effort 菜单
+    expect(parseTerminalPromptLines([
+      ' Reasoning effort',
+      ' ❯ 1. Medium',
+      '   2. High',
+      ' ←/→ to adjust effort · Enter to confirm · Esc to cancel',
+    ])).toBeUndefined()
+  })
+
+  it('在底层终端曾向上回滚 (viewportY !== baseY) 时仍能读取活跃屏并合并软换行', () => {
+    const term = mockTerminal([
+      '────────────────────────────────────────────────────────────',
+      ' Which strategy should we use?',
+      ' ❯ 1. Keep backward compatibility',
+      { text: '      Preserves existing API contract ', wrapped: false },
+      { text: 'for older clients', wrapped: true },
+      '   2. Type something.',
+      ' Enter to select · Esc to cancel',
+    ], 60, { baseY: 20, viewportY: 5 })
+    const prompt = readTerminalPrompt(term)
+    expect(prompt).toBeDefined()
+    expect(prompt!.options[0].description).toBe('Preserves existing API contract for older clients')
+  })
+
+  it('生成正确的单选、多选、自定义输入与取消按键序列并顺序派发', async () => {
+    const prompt = parseTerminalPromptLines([
+      ' Which features should we enable?',
+      ' ❯ 1. [ ] Dark mode',
+      '   2. [ ] Auto-save',
+      '   3. [ ] Type something.',
+      '   4. Submit',
+      ' Space to toggle · Enter to select · Esc to cancel',
+    ])!
+
+    expect(buildPromptKeystrokes(prompt, { type: 'select', index: 0 }).map(s => s.data)).toEqual(['\r'])
+    expect(buildPromptKeystrokes(prompt, { type: 'toggle', index: 1 }).map(s => s.data)).toEqual(['\x1b[B', ' '])
+    expect(buildPromptKeystrokes(prompt, { type: 'text', index: 2, text: '  使用 Redis\n缓存 ' }).map(s => s.data)).toEqual([
+      '\x1b[B',
+      '\x1b[B',
+      '使用 Redis 缓存',
+      '\r',
+    ])
+    expect(buildPromptKeystrokes(prompt, { type: 'submit' }).map(s => s.data)).toEqual(['\x1b[B', '\x1b[B', '\x1b[B', '\r'])
+    expect(buildPromptKeystrokes(prompt, { type: 'cancel' }).map(s => s.data)).toEqual(['\x1b'])
+
+    const written: string[] = []
+    await dispatchPromptKeystrokes(
+      [{ data: '\x1b[B', delayMs: 0 }, { data: '\r', delayMs: 1 }],
+      chunk => { written.push(chunk) },
+    )
+    expect(written).toEqual(['\x1b[B', '\r'])
+  })
+
+  it('detectAgent 剥离 ANSI 且不会因路径含 /workspace/claude 与 waiting 而误报等待输入', () => {
+    expect(detectAgent('\x1b[34m/workspace/claude/sp&c\x1b[0m still waiting for subagents', 9901)).toBeNull()
+    expect(detectAgent('Claude Code is waiting for your input', 9902)).toBe('Claude Code')
+  })
+})

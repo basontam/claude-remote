@@ -1,0 +1,36 @@
+import {afterEach,expect,it,vi} from 'vitest'
+import {EventEmitter} from 'node:events'
+
+const {tracker}=vi.hoisted(()=>({tracker:{tray:null as any}}))
+vi.mock('electron',async()=>{
+  const {EventEmitter}=await import('node:events')
+  class Tray extends EventEmitter{
+    setToolTip=vi.fn()
+    setContextMenu=vi.fn()
+    popUpContextMenu=vi.fn()
+    destroy=vi.fn()
+    constructor(){super();tracker.tray=this}
+  }
+  return {Tray,Menu:{buildFromTemplate:(items:unknown)=>items},app:{isPackaged:false,getName:()=> 'Claude Remote'},nativeImage:{createFromPath:()=>({isEmpty:()=>false})}}
+})
+vi.mock('../src/main/config',()=>({loadConfig:()=>({}),saveConfig:vi.fn()}))
+import {createTray,destroyTray} from '../src/main/tray'
+
+afterEach(()=>destroyTray())
+it('托盘左键恢复并聚焦主窗，右键单独打开菜单',()=>{
+  const win={isDestroyed:()=>false,isMinimized:()=>true,restore:vi.fn(),isAlwaysOnTop:()=>false,setAlwaysOnTop:vi.fn(),show:vi.fn(),focus:vi.fn(),moveTop:vi.fn()}
+  createTray(()=>win as any)
+  const tray=tracker.tray
+  expect(tray).toBeInstanceOf(EventEmitter)
+  expect(tray.setToolTip).toHaveBeenCalledWith('Claude Remote')
+  expect(tray.setContextMenu.mock.lastCall[0][0].label).toBe('显示 Claude Remote')
+  tray.emit('click')
+  expect(win.restore).toHaveBeenCalledOnce()
+  expect(win.show).toHaveBeenCalledOnce()
+  expect(win.focus).toHaveBeenCalledOnce()
+  expect(tray.popUpContextMenu).not.toHaveBeenCalled()
+  tray.emit('right-click')
+  expect(tray.popUpContextMenu).toHaveBeenCalledOnce()
+  expect(win.show).toHaveBeenCalledOnce()
+})
+

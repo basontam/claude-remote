@@ -1,0 +1,150 @@
+import { execFile } from 'child_process'
+import { promisify } from 'util'
+import source from '../../resources/remote/conversation.py?raw'
+import { quote, sshArgs, sshExecutable, type RemoteAttach } from './remoteAttach'
+import { loadConfig } from './config'
+import { projectPath } from '../shared/remoteWorkspace'
+import {compareFiles,terminalAgentPhase,type AgentPhase,type ConversationEvent,type TranscriptPage} from '../shared/conversation'
+import {readLivePage} from './transcriptReader'
+import {linkAgentPage,type AgentHistory} from './agentHistory'
+
+type Sample={edge:'start'|'end';event:string;root:string;directory:string;files:Record<string,string>}
+type Capture=AgentHistory & {key:string;offset:number;pending?:Sample;completed:Map<string,ConversationEvent>;agentPhases:Map<string,{phase:AgentPhase;time?:number}>;lastCwd?:string}
+let activeSubagentsListener:((client:RemoteAttach,count:number)=>void)|undefined
+export function onActiveSubagentsChanged(fn:(client:RemoteAttach,count:number)=>void){activeSubagentsListener=fn}
+let sessionCwdListener:((client:RemoteAttach,cwd:string)=>void)|undefined
+export function onSessionCwdObserved(fn:(client:RemoteAttach,cwd:string)=>void){sessionCwdListener=fn}
+
+function latestObservedCwd(events:ConversationEvent[]):string|undefined {
+  for(let i=events.length-1;i>=0;i--){
+    const cwd=events[i]?.cwd
+    if(projectPath(cwd) && !/^\/[A-Z]:\//i.test(cwd))return cwd
+  }
+  return undefined
+}
+
+function trackActiveSubagents(client:RemoteAttach, state:Capture, events:ConversationEvent[]) {
+  for (const event of events) {
+    const update=event.agent
+    if (event.kind!=='agent' || !update?.key || update.record==='link') continue
+    const prev=state.agentPhases.get(update.key)
+    const stamp=Date.parse(event.time)
+    const terminal=prev ? terminalAgentPhase(prev.phase) : false
+    if (!terminal || (terminalAgentPhase(update.phase) && (prev?.time==null || (Number.isFinite(stamp) && stamp>=prev.time)))) {
+      state.agentPhases.set(update.key,{phase:update.phase,time:Number.isFinite(stamp)?stamp:undefined})
+    }
+  }
+  let active=0
+  for (const item of state.agentPhases.values()) {
+    if (item.phase==='running' || item.phase==='queued') active++
+  }
+  activeSubagentsListener?.(client, active)
+}
+const captures=new WeakMap<RemoteAttach,Capture>()
+const activeReads=new WeakMap<RemoteAttach,{key:string;promise:Promise<TranscriptPage>}>()
+
+function readPage(client:RemoteAttach,host:string,req:Record<string,unknown>) {
+  const request=Buffer.from(JSON.stringify(req)).toString('base64')
+  const reading=promisify(execFile)(sshExecutable,[...sshArgs(host,false),'python3 -I -B - '+quote(request)],
+    {timeout:18000,windowsHide:true,maxBuffer:8*1024*1024,signal:client.lifetime.signal})
+  reading.child.stdin?.on('error',()=>{}).end(source)
+  return reading
+}
+
+function transcriptBinding(client:RemoteAttach|undefined) {
+  if(!client?.target.claudeSessionId || client.status.phase!=='connected')throw Error('远端会话未连接')
+  const {host,claudeSessionId:sid,root}=client.target
+  const {identity,clientToken}=client.status
+  const config=loadConfig().claudeConfigDirs?.[host] || '/opt/claude-code/home/.claude'
+  const key=JSON.stringify([host,sid,config,root,identity])+'|'
+  const current=()=>client.status.phase==='connected' && !client.lifetime.signal.aborted &&
+    client.status.identity===identity && client.status.clientToken===clientToken &&
+    client.target.host===host && client.target.root===root && client.target.claudeSessionId===sid
+  return {client,host,sid,config,root,key,current}
+}
+
+export async function readSubagentTranscript(client:RemoteAttach|undefined,tool:string,childId:string,identity:string,offset:number):Promise<TranscriptPage> {
+  const {client:remote,host,sid,config,root,key,current}=transcriptBinding(client)
+  if (typeof childId!=='string' || !/^[\w-]{1,96}$/.test(childId) || typeof identity!=='string' ||
+      identity.length>80 || !Number.isSafeInteger(offset) || offset<0) throw Error('无效的子智能体记录')
+  const state=captures.get(remote)
+  const belongs=()=>current() && state?.key.startsWith(key) && captures.get(remote)===state && state.agents.get(tool)===childId
+  if (!belongs()) throw Error('尚未在当前主会话中确认此子智能体')
+  try{
+    const {stdout}=await readPage(remote,host,{sid,config,root,identity,offset,childId,tool})
+    if (belongs()) return JSON.parse(stdout) as TranscriptPage
+  }catch{throw Error('子智能体会话记录暂不可读')}
+  throw Error('远端会话已切换')
+}
+
+export async function readEarlierTranscript(client:RemoteAttach|undefined,identity:string,before:number):Promise<TranscriptPage>{
+  const {client:remote,host,sid,config,root,key,current}=transcriptBinding(client)
+  if(typeof identity!=='string'||!identity||identity.length>80||!Number.isSafeInteger(before)||before<=0)
+    throw Error('无效的历史会话游标')
+  const state=captures.get(remote)
+  if(!state||state.key!==key+identity||before>state.offset)throw Error('会话记录已更换，请刷新后重试')
+  let page:TranscriptPage
+  try{
+    const {stdout}=await readPage(remote,host,{sid,config,root,identity,before})
+    const {sample:_,...history}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
+    page=history
+  }catch(error){throw Error(String((error as {stderr?:string}).stderr || '早期会话记录读取失败').trim().slice(-250))}
+  if(!current()||captures.get(remote)!==state||page.identity!==identity||page.reset)
+    throw Error('会话记录已更换，请刷新后重试')
+  if(typeof page.before!=='number'||!Number.isSafeInteger(page.before)||page.before<0||page.before>=before||page.offset!==before)
+    throw Error('早期会话记录返回了无效游标')
+  // 前翻只补全子任务归属，实时游标和快照基线继续由追尾维护。
+  page.events=linkAgentPage(state,page.events)
+  trackActiveSubagents(remote,state,page.events)
+  return page
+}
+
+export async function readTranscript(client:RemoteAttach|undefined,identity:string,offset:number):Promise<TranscriptPage>{
+  const {client:remote,host,sid,config,root,key,current}=transcriptBinding(client)
+  if(typeof identity!=='string'||identity.length>80||!Number.isSafeInteger(offset)||offset<0)throw Error('无效的会话游标')
+  const connection=remote.status.clientToken
+  const requestKey=JSON.stringify([key,connection,identity,offset])
+  const active=activeReads.get(remote)
+  if(active?.key===requestKey)return active.promise
+  const promise=readTail()
+  const reading={key:requestKey,promise}
+  activeReads.set(remote,reading)
+  try{return await promise}
+  finally{if(activeReads.get(remote)===reading)activeReads.delete(remote)}
+
+  async function readTail():Promise<TranscriptPage>{
+    const prior=captures.get(remote)
+    const pending=prior?.key===key+identity&&prior.offset===offset?prior.pending:undefined
+    const pendingAgents=prior?.key===key+identity?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[]
+    try{
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
+      const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
+      if(!current())throw Error('会话目录或连接已切换')
+      const captureKey=key+page.identity
+      const latest=captures.get(remote)
+      const same=latest?.key===captureKey&&!page.reset
+      const state:Capture=same?latest:{key:captureKey,offset:0,completed:new Map(),agents:new Map(),pendingAgentNotices:new Map(),pendingAgentUpdates:new Map(),agentStops:new Set(),agentPhases:new Map()}
+      page.events=linkAgentPage(state,page.events)
+      trackActiveSubagents(remote,state,page.events)
+      const observedCwd=latestObservedCwd(page.events)
+      if(observedCwd)state.lastCwd=observedCwd
+      if(state.lastCwd)sessionCwdListener?.(remote,state.lastCwd)
+      const start=!page.reset&&same&&state.offset===offset?pending:undefined
+      const hasUser=page.events.some(e=>(e.kind==='user'&&e.history!=='queued_command')||e.kind==='notice')
+      if(sample?.edge==='end'&&start&&!hasUser&&start.root===sample.root&&start.directory===sample.directory){
+        const change:ConversationEvent={kind:'net',id:'net:'+start.event,snapshotMessage:start.event,text:'',cwd:sample.root,time:'',
+          changes:compareFiles(new Map(Object.entries(start.files)),new Map(Object.entries(sample.files)),true)}
+        state.completed.set(start.event,change)
+        page.events.push(change)
+      }
+      for(const e of page.events.filter(e=>e.kind==='user')){
+        const known=state.completed.get(e.id)
+        if(known)page.events.push(known)
+      }
+      state.pending=sample?.edge==='start'?sample:hasUser||page.events.some(e=>e.kind==='end')?undefined:start
+      state.offset=page.offset
+      captures.set(remote,state)
+      return page
+    }catch(error){throw Error(String((error as {stderr?:string}).stderr || '会话记录读取失败').trim().slice(-250))}
+  }
+}

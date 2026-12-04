@@ -1,0 +1,76 @@
+.settings-dialog::backdrop { background:#0003; backdrop-filter:blur(4px); }
+.settings-dialog {
+  --surface:#fff; --rail:#f7f7f6; --ink:#222321; --muted:#626460; --edge:#e3e4e1; --select:#e9eae7; --link:#076ac3;
+  --inset:38px; --scrollbar:6px;
+  width:min(960px,96vw); height:min(540px,94vh); max-width:none; max-height:none; margin:auto; padding:0;
+  grid-template-columns:213px minmax(0,1fr); grid-template-rows:minmax(0,1fr);
+  color-scheme:light; color:var(--ink); background:var(--surface); border:1px solid var(--edge);
+  border-radius:18px; overflow:hidden; box-shadow:0 16px 62px #0002; font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;
+}
+.settings-dialog[open] { display:grid; }
+.settings-dialog[data-dark=true] { color-scheme:dark; --surface:#1c1d1e; --rail:#171819; --ink:#ececea; --muted:#b0b1ae; --edge:#383a39; --select:#303231; --link:#8cbfee; }
+.settings-rail { display:flex; flex-direction:column; overflow:auto; padding:22px 12px 18px; background:var(--rail); border-right:1px solid var(--edge); }
+.settings-brand { display:flex; align-items:center; gap:10px; font-size:15px; padding:0 10px; font-weight:650; }
+.settings-brand img { width:30px; height:30px; }
+.settings-rail h1 { font-size:18px; font-weight:650; margin:30px 10px 13px; }
+.settings-rail nav { display:grid; gap:3px; }
+.settings-rail nav button { border-radius:8px; padding:9px 11px; display:flex; align-items:center; gap:11px; text-align:left; }
+.settings-rail nav button:hover,.settings-rail nav button[aria-current=page] { background:var(--select); }
+.settings-rail nav button[aria-current=page] { font-weight:600; }
+.settings-rail svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; }
+.settings-content { min-width:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; }
+/* 三行共用卡片的左右留白和滚动条预留宽度，长短页面使用同一条右边线。 */
+.settings-content > * { min-width:0; padding-inline:var(--inset) calc(var(--inset) - var(--scrollbar)); overflow-y:hidden; scrollbar-gutter:stable; }
+.settings-content > *::-webkit-scrollbar { width:var(--scrollbar); }
+.settings-heading { display:flex; align-items:center; gap:10px; padding-top:34px; }
+.settings-heading .settings-theme { margin-left:auto; }
+.sync-workbench-surface,.settings-sync-view { display:flex; flex:1; min-width:0; min-height:0; }
+.settings-content > .settings-sync-view { padding:0; scrollbar-gutter:auto; }
+.settings-back { display:grid; place-items:center; width:30px; height:30px; border-radius:7px; color:var(--muted); font-size:24px; line-height:1; }
+.settings-back:hover { color:var(--ink); background:var(--select); }
+.settings-close { display:grid; place-items:center; flex:none; width:30px; height:30px; border-radius:7px; color:var(--muted); font:22px/1 "Segoe UI",sans-serif; }
+.settings-close:hover { background:var(--select); color:var(--ink); }
+.settings-dialog :focus-visible { outline:2px solid var(--link); outline-offset:1px; }
+.settings-fields { margin:0; border:0; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding-block:0 2px; }
+.settings-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding-block:6px 12px; font-size:13px; }
+.settings-actions button { flex:none; height:32px; min-width:64px; padding-inline:12px; border:1px solid var(--edge); border-radius:7px; }
+.settings-actions button:hover { background:var(--select); }
+.settings-actions button:last-child { background:var(--link); border-color:var(--link); color:var(--surface); }
+.settings-actions button:last-child:hover { filter:brightness(.94); }
+.settings-actions [role=alert] { margin-right:auto; color:var(--ink); }
+.settings-heading h2 { font-size:27px; font-weight:650; letter-spacing:-.8px; margin:0; }
+.settings-theme { padding:3px; display:flex; border:1px solid var(--edge); border-radius:8px; }
+.settings-theme button { font-size:12px; border-radius:5px; padding:2px 8px; color:var(--muted); }
+.settings-theme button[aria-pressed=true] { background:var(--select); color:var(--ink); }
+.settings-fields section h3 { font-size:12px; color:var(--muted); margin:25px 0 8px; font-weight:550; }
+.settings-group { border:1px solid var(--edge); border-radius:12px; padding:0 16px; }
+.settings-line { display:flex; min-height:56px; align-items:center; gap:18px; justify-content:space-between; }
+.settings-line+.settings-line { border-top:1px solid var(--edge); }
+.settings-line small { display:block; color:var(--muted); font-size:12px; }
+.settings-control { min-width:0; color:var(--muted); font-size:12px; text-align:right; }
+.settings-control:has(>.settings-switch) { flex:none; }
+.settings-control button:not(.settings-switch),.settings-fields select,.settings-fields input,.settings-extra button:not(.settings-switch) {
+  width:auto; max-width:100%; background:var(--surface); color:var(--ink); border:1px solid var(--edge); border-radius:7px; padding:4px 10px; font:inherit; font-size:12px;
+}
+.settings-dialog button:disabled { opacity:.55; cursor:default; }
+.settings-control button.settings-destination { width:8em; }
+.settings-fields input[type=number] { width:66px; }
+.settings-switch { position:relative; vertical-align:middle; width:34px; height:20px; border-radius:15px; background:var(--edge); }
+.settings-switch::after { content:""; position:absolute; top:3px; left:3px; border-radius:50%; width:14px; height:14px; background:white; box-shadow:0 1px 3px #0002; }
+.settings-switch[aria-checked=true] { background:#308558; }
+.settings-switch[aria-checked=true]::after { left:17px; }
+.settings-extra { margin-top:6px; font-size:12px; color:var(--muted); }
+.settings-extra summary { cursor:pointer; }
+.settings-extra .settings-group { padding:10px 16px; }
+.settings-times { display:flex; align-items:center; gap:6px; }
+.settings-fields p[role=status] { font-size:12px; color:var(--muted); margin-top:12px; }
+.settings-update-progress { display:block; width:100%; height:6px; margin-top:12px; accent-color:var(--link); }
+@media(max-width:680px) {
+  .settings-dialog { --inset:12px; grid-template-columns:135px minmax(0,1fr); }
+  .settings-rail { padding:15px 5px; }
+  .settings-heading { gap:6px; padding-top:19px; }
+  .settings-line { gap:6px; }
+  .settings-theme button { padding:1px 3px; }
+  .settings-times { flex-wrap:wrap; justify-content:flex-end; }
+}
+
