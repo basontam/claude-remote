@@ -17,6 +17,8 @@
 #include <array>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 namespace {
 using Session = std::unique_ptr<ssh_session_struct, decltype(&ssh_free)>;
@@ -56,6 +58,24 @@ Session dial(const std::vector<std::string>& a) {
     check(ssh_options_set(s.get(), SSH_OPTIONS_USER, a[2].c_str()), s.get());
     check(ssh_options_set(s.get(), SSH_OPTIONS_TIMEOUT, &timeout), s.get());
     check(ssh_connect(s.get()), s.get());
+    socket_t fd = ssh_get_fd(s.get());
+    if (fd != SSH_INVALID_SOCKET) {
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+        int idle = 15;
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+        int intvl = 10;
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+        int cnt = 4;
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+    }
     return s;
 }
 std::string fingerprint(ssh_session s) {
@@ -113,7 +133,7 @@ std::string readReply(ssh_channel channel,FILE* file) {
             }
         }
         require(out.size()+err.size()<=12*1024*1024,"远端响应过大");
-        if(got && file)deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        if(got)deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
         if(!got && ssh_channel_is_eof(channel))break;
         require(std::chrono::steady_clock::now()<deadline,"远端命令超时");
         if(!got)usleep(12000);
@@ -194,6 +214,11 @@ std::string perform(const std::string& op,const std::vector<std::string>& a) {
             char byte;
             if((info.revents & POLLIN) && recv(info.fd,&byte,1,MSG_PEEK|MSG_DONTWAIT)==0)return "";
         }
+        return "online";
+    }
+    if(op=="keepalive"){
+        if(!ssh_is_connected(live.get()) || (ssh_get_status(live.get()) & (SSH_CLOSED|SSH_CLOSED_ERROR)))return "";
+        if(ssh_send_ignore(live.get(),"")!=SSH_OK)return "";
         return "online";
     }
     require(ssh_is_connected(live.get()),"SSH 已断开");

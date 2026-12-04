@@ -18,11 +18,15 @@ assert.equal(held[0].guide,'accepted')
 const consumed={...ack,history:'queued_command'}
 assert.equal(reconcileGuides(held,[{...consumed,nativeQueue:{commandId:'other'}}],'ledger','pane'),held)
 assert.deepEqual(reconcileGuides(held,[consumed],'ledger','pane'),[])
-const {messageFiles,markdownBlocks}=await load('entry/src/main/ets/desktop/references.js')
+const {messageFiles,attachmentFiles,markdownBlocks}=await load('entry/src/main/ets/desktop/references.js')
 const root='/opt/claude-code/workspace/mobile-test'
 const refs=messageFiles('[打开](docs/guide.md#L42)\n\n```\nsecret.txt\n```',root,root)
 assert.deepEqual(refs.map(({path,line})=>[path,line]),[['docs/guide.md',42]])
 assert.deepEqual(markdownBlocks('[代码](details.ts#L2)',root+'/docs',root)[0].refs.map(({path,line})=>[path,line]),[['docs/details.ts',2]])
+const mixedReply='产物：out/report_v1.pptx、out/report_v1.pdf，工程在 `project/pages/` 与 `src/`，运行 `./build.sh v2` 或 `./editor`，临界线 Re(s)=1/2 与 1/pˢ。'
+const mixedRefs=messageFiles(mixedReply,root,root)
+assert.deepEqual(attachmentFiles(mixedRefs).map(r=>r.path),['out/report_v1.pptx','out/report_v1.pdf'])
+assert.ok(!mixedRefs.some(r=>r.path.includes('pˢ') || r.path.endsWith('/2') || r.path.includes('build.sh v2')))
 const {conversationRows}=await load('entry/src/main/ets/desktop/interactions.js')
 const records=[{kind:'user',id:'u',text:'question'},{kind:'thinking',id:'t',text:'process'},{kind:'assistant',id:'a',text:'answer'},{kind:'end',id:'e',text:''}]
 assert.deepEqual(conversationRows(records,false,true,{}).map(x=>x.kind),['user','process','assistant'])
@@ -189,6 +193,20 @@ steps.push({kind:'assistant',id:'final',text:'总计 40 个文件。'},{kind:'en
 assert.deepEqual(conversationRows(steps,true,true,{}).map(r=>r.kind),['user','process','assistant'])
 assert.equal(conversationRows(steps,false,true,{})[2].text,'总计 40 个文件。')
 assert.equal(conversationRows(steps,false,true,{'run:0':true}).filter(r=>r.kind==='result').length,40)
+const failedNoFinal=[{kind:'user',id:'f1:0',text:'运行脚本'},{kind:'thinking',id:'f1:1',text:'检查'},
+  {kind:'start',id:'f1:2',tool:'t-fail',name:'Bash',text:'false'},{kind:'result',id:'f1:3',tool:'t-fail',failed:true,text:'exit 1'}]
+assert.deepEqual(conversationRows(failedNoFinal,false,true,{}).map(r=>r.kind),['user','process'])
+assert.equal(conversationRows(failedNoFinal,false,true,{})[1].expanded,false)
+assert.match(conversationRows(failedNoFinal,false,true,{})[1].text,/1 项失败/)
+assert.ok(conversationRows(failedNoFinal,false,true,{'f1:0':true}).some(r=>r.kind==='result'))
+const singleHistoryWork=[{kind:'start',id:'h1:0',tool:'t-h1',name:'Read',text:'a.ts'},{kind:'result',id:'h1:1',tool:'t-h1',text:'ok'}]
+assert.deepEqual(conversationRows(singleHistoryWork,false,true,{}).map(r=>r.kind),['process'])
+assert.equal(conversationRows(singleHistoryWork,false,true,{})[0].expanded,false)
+const unendedIdle=[{kind:'user',id:'u2:0',text:'分析'},{kind:'thinking',id:'u2:1',text:'思考中'},
+  {kind:'start',id:'u2:2',tool:'t2',name:'Read',text:'b.ts'},{kind:'result',id:'u2:3',tool:'t2',text:'content'},
+  {kind:'assistant',id:'u2:4',text:'正式回答'}]
+assert.deepEqual(conversationRows(unendedIdle,false,true,{}).map(r=>r.kind),['user','process','assistant'])
+assert.equal(conversationRows(unendedIdle,false,true,{})[1].expanded,false)
 console.log('PASS fixed-size live work row, final answer and full expandable tool history')
 
 const {readFileSync,appendFileSync,unlinkSync}=await import('node:fs')
@@ -248,6 +266,12 @@ const firstDone = agent('notice-a','','completed',{record:'notice',taskId:'child
 const background = conversationRows([...mainFinished,firstDone],false,true,{})
 assert.equal(background.at(-1).text,'子 Agent 工作中 · 检查文件')
 assert.equal(background.at(-2).text,'结果已就绪')
+const bgShell = conversationRows(mainFinished,false,true,{},'1 个后台命令运行中')
+assert.equal(bgShell.at(-1).kind,'live-agents')
+assert.match(bgShell.at(-1).text,/后台命令运行中/)
+const pendingToolRows = conversationRows([prompt,{kind:'start',id:'sh1',tool:'sh1',name:'Bash',text:'npm run build'}],false,true,{})
+assert.equal(pendingToolRows.at(-1).kind,'live-work')
+assert.match(pendingToolRows.at(-1).detail,/Bash/)
 for (const ending of [
   agent('notice-b','','completed',{record:'notice',taskId:'child-b'}),
   {kind:'result',id:'failed',tool:'b',failed:true,text:''},

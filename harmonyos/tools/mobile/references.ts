@@ -18,6 +18,28 @@ export function messageFiles(text:string, cwd:string, root:string, toolPath?:str
   const body = (toolPath ? '[文件](<'+encodeURI(toolPath)+'>)\n' : '') + text
   return deliveryMessage(body.replace(/(^|\s)@(?=[\w.\u0080-\uffff])/g,'$1'),cwd || root,root).refs.filter(ref=>!!ref.path)
 }
+const ATTACHMENT_EXTS = new Set([
+  'pdf','ppt','pptx','pptm','key','odp',
+  'doc','docx','docm','odt','rtf','pages',
+  'xls','xlsx','xlsm','xlsb','csv','ods','numbers',
+  'epub','html','htm',
+  'png','jpg','jpeg','gif','webp','bmp','heic','heif','svg',
+  'mp4','mov','webm','mp3','wav','m4a',
+  'zip','tar','gz','tgz','7z','rar',
+  'hap','apk','dmg','exe','msi','ipa',
+])
+export function isDeliverableAttachment(ref:DeliveryReference):boolean {
+  const raw = (ref.spelling || ref.path || '').trim()
+  if (!raw || raw.endsWith('/')) return false
+  const name = fileLabel(ref.path)
+  if (!name || name.startsWith('.') || /\s--?[a-z0-9]/i.test(name)) return false
+  const dot = name.lastIndexOf('.')
+  if (dot <= 0 || dot >= name.length - 1) return false
+  return ATTACHMENT_EXTS.has(name.slice(dot + 1).toLowerCase())
+}
+export function attachmentFiles(refs:DeliveryReference[]):DeliveryReference[] {
+  return refs.filter(isDeliverableAttachment)
+}
 
 import {unified} from 'unified'
 import remarkParse from 'remark-parse'
@@ -41,7 +63,7 @@ export function markdownBlocks(text:string,cwd:string,root:string) {
 
 import { highlightCode } from '../../../src/renderer/utils/codeHighlight'
 import { managedSiblingProjectRoot, referencePattern, resolveReference, resolveSiblingReference } from '../../../src/shared/conversation'
-import { implicitValue } from '../../../src/renderer/utils/implicitPath'
+import { implicitValue, isCommandWithArgs } from '../../../src/renderer/utils/implicitPath'
 // Native text spans share the same Markdown and GFM parser as the document reader.
 type Style = {bold?:boolean; italic?:boolean; strike?:boolean; code?:boolean; href?:string; token?:string}
 type Run = Style & {text:string}
@@ -88,7 +110,7 @@ export function chatMarkdown(text:string,cwd='',root=''):Block[] {
   function inline(n:any,style:Style={},autoFiles=true):Run[] {
     if(n.type==='html') return []
     if(autoFiles && n.type==='text' && !style.href) return linked(n.value,style)
-    if(autoFiles && n.type==='inlineCode' && !style.href && !implicitValue(n.value) && /[./]/.test(n.value) && local(n.value)) return [{...style,text:fileLabel(n.value),code:true,href:n.value}]
+    if(autoFiles && n.type==='inlineCode' && !style.href && !implicitValue(n.value) && !isCommandWithArgs(n.value) && !/^\.\/[^/.\s]+$/.test(n.value.trim()) && /[./]/.test(n.value) && local(n.value)) return [{...style,text:fileLabel(n.value),code:true,href:n.value}]
     if(n.type==='break') return [{...style,text:'\n'}]
     if(n.type==='image' || n.type==='imageReference') return [{...style,text:n.alt || '图片',href:local(n.url || definitions.get(n.identifier) || '') ? n.url || definitions.get(n.identifier) : undefined}]
     if(typeof n.value==='string') {

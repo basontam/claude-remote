@@ -6,7 +6,11 @@ export function activeAgentLabel(records: ConversationEvent[]): string {
   if (!records.some(e => e.kind === 'agent')) return ''
   const agents = new Map<string, string>()
   for (const {agent} of records) {
-    if (agent?.key && agent.record === 'update' && agent.childId) agents.set(agent.key, agent.childId)
+    if (!agent?.key) continue
+    if (agent.record === 'update') {
+      if (agent.childId) agents.set(agent.key, agent.childId)
+      else if (!agents.has(agent.key)) agents.set(agent.key, '')
+    }
   }
   const events = linkAgentPage({agents, pendingAgentNotices:new Map(), pendingAgentUpdates:new Map(), agentStops:new Set()}, records)
   const phases = new Map<string, AgentPhase>()

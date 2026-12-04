@@ -20,6 +20,7 @@ import { request } from 'libremote.so';
 
 const CONFIG = '/opt/claude-code/home/.claude';
 export const WORKSPACE = '/opt/claude-code/workspace';
+export const CLAUDE_WORKSPACE = WORKSPACE + '/claude';
 const PACKED_PYTHON = "python3 -I -B -c " + quote("import sys,zlib,base64;exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())))");
 const ENTRY = '/usr/local/bin/serversync-session';
 const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -54,7 +55,7 @@ interface Meter { used_pct?: number }
 interface Limits { five_hour?: Meter; seven_day?: Meter }
 interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
 interface Hook { kind?: string }
-export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number }
+export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string }
 export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
 export interface Menu { choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
 interface Envelope { ok: boolean; data: ControlData }
@@ -186,10 +187,19 @@ export class Remote {
   }
   async probe(h: Host): Promise<string> { return request('probe', this.endpoint(h)); }
   async authorize(h: Host, key: Identity, password: string): Promise<void> { await request('authorize', this.endpoint(h).concat([h.pin, password, key.publicKey])); }
-  async connect(h: Host, key: Identity): Promise<void> {
+  async connect(h: Host, key: Identity, preserveCursor: boolean = false): Promise<void> {
+    const prevSid = preserveCursor ? this.sid : '';
+    const prevPeek = preserveCursor ? this.peekSid : '';
+    const prevTranscript = preserveCursor ? this.transcript : '';
+    const prevCursor = preserveCursor ? this.cursor : 0;
+    const prevAtTail = preserveCursor ? this.atTail : false;
     const next = util.generateRandomUUID();
     await request('login', this.endpoint(h).concat([h.pin, this.context.filesDir + '/' + key.id, await this.keySecret(key.id, false), next]));
     this.catalogRows.clear(); this.owner = next; this.resetSession();
+    if (preserveCursor) {
+      this.sid = prevSid; this.peekSid = prevPeek; this.transcript = prevTranscript;
+      this.cursor = prevCursor; this.atTail = prevAtTail;
+    }
   }
   resetSession(): void { this.sid = ''; this.identity = ''; this.session = ''; this.token = ''; this.cursor = 0; this.transcript = ''; this.peekSid = ''; this.atTail=false; }
   boundTo(sid:string):boolean {
@@ -202,6 +212,11 @@ export class Remote {
   async online():Promise<boolean> {
     if (!this.owner) return false;
     return (await request('online',[this.owner])) === 'online';
+  }
+  async keepalive():Promise<boolean> {
+    if (!this.owner) return false;
+    try { return (await request('keepalive',[this.owner])) === 'online'; }
+    catch { return false; }
   }
   async close(): Promise<void> {
     const old = this.owner;
@@ -335,8 +350,12 @@ export class Remote {
     }
     this.lastConflict = undefined;
   }
-  async open(s: Session, create: boolean): Promise<void> {
+  async open(s: Session, create: boolean, preserveTranscript: boolean = false): Promise<void> {
     if (!uuid.test(s.id)) throw Error('会话 UUID 无效');
+    const keepCursor = preserveTranscript && !!this.transcript && (this.sid === s.id || this.peekSid === s.id);
+    const savedTranscript = keepCursor ? this.transcript : '';
+    const savedCursor = keepCursor ? this.cursor : 0;
+    const savedAtTail = keepCursor ? this.atTail : false;
     this.lastConflict = undefined;
     const root = directory(s.cwd || WORKSPACE);
     const version = (await this.exec(ENTRY + ' version')).trim();
@@ -382,6 +401,11 @@ export class Remote {
     // The native channel is replaced only after attach succeeds.
     this.resetSession();
     this.root=root; this.sid=s.id; this.token=token;
+    if (keepCursor) {
+      this.transcript = savedTranscript;
+      this.cursor = savedCursor;
+      this.atTail = savedAtTail;
+    }
     try {
       for (let i = 0; i < 8; i++) {
         const proof = await this.control('host-confirm');
@@ -423,7 +447,8 @@ export class Remote {
       'root': resolvedRoot,
       'identity': this.transcript,
       'offset': this.cursor,
-      'recent': true
+      'recent': true,
+      'skipSnapshots': true
     });
     this.transcript = page.identity;
     this.cursor = page.offset;
@@ -442,14 +467,14 @@ export class Remote {
       if (token===this.token && (e as Error).message.includes('远端会话已结束或已切换')) await this.detach();
       throw e as Error;
     }
-    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true});
+    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'skipSnapshots':true});
     this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more; return page;
   }
   async earlier(before:number,historyTurns:number):Promise<Page> {
-    const log=this.transcript, session=this.sid, token=this.token;
-    if (!log || before<=0 || before>this.cursor) throw Error('历史位置已变化，请重新读取');
-    const page=await this.transcriptPage({'sid':session,'config':CONFIG,'root':this.root,'identity':log,'before':before,'historyTurns':historyTurns});
-    if (this.sid!==session || this.token!==token || this.transcript!==log || page.identity!==log || page.reset ||
+    const log=this.transcript, session=this.sid || this.peekSid, token=this.token;
+    if (!session || !log || before<=0 || before>this.cursor) throw Error('历史位置已变化，请重新读取');
+    const page=await this.transcriptPage({'sid':session,'config':CONFIG,'root':this.root,'identity':log,'before':before,'historyTurns':historyTurns,'skipSnapshots':true});
+    if ((this.sid || this.peekSid)!==session || this.token!==token || this.transcript!==log || page.identity!==log || page.reset ||
         page.before===undefined || !Number.isSafeInteger(page.before) || page.before<0 || page.before>=before || page.offset!==before) {
       throw Error('会话记录已变化，请重新读取');
     }

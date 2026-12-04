@@ -9,6 +9,8 @@ const transport = vi.hoisted(() => vi.fn<(request: Request) => Promise<Reply>>()
 vi.mock('../src/main/transcriptReader', () => ({
   readLivePage: async (_client: unknown, _host: string, _key: string, request: Request) =>
     ({ stdout: JSON.stringify(await transport(request)) }),
+  readHistoryPage: async (_client: unknown, _host: string, _key: string, request: Request) =>
+    ({ stdout: JSON.stringify(await transport(request)) }),
 }))
 vi.mock('child_process', async () => {
   const { promisify } = await import('node:util')

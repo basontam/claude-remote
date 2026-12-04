@@ -8,6 +8,8 @@ export interface Matches {matches:string[];complete:boolean}
 export interface Info {kind:string;size:number}
 export interface Located {path?:string;root?:string;info?:Info;choices?:string[];choiceItems?:Choice[];complete?:boolean}
 export function messageFiles(text:string,cwd:string,root:string,toolPath?:string): FileRef[];
+export function isDeliverableAttachment(ref:FileRef): boolean;
+export function attachmentFiles(refs:FileRef[]): FileRef[];
 export function findDelivery(ref:FileRef,inspect:(path:string,root?:string)=>Promise<Info>,find?:(name:string,root?:string)=>Promise<Matches>):Promise<Located>;
 export function projectQueryPath(root:string,path:string,name:string):string;
 export interface ReadBlock {kind:string;depth:number;text:string;refs:FileRef[]}

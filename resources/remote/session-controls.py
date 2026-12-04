@@ -1108,15 +1108,34 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
               for line in controls)
           or (wrapped_control_tail and re.search(r"(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)", wrapped_control_tail, re.I))):
         state = "menu"
-    elif any(INTERRUPT_HINT.search(line.strip()) or
-             re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
-             for line in controls):
+    elif (any(INTERRUPT_HINT.search(line.strip()) or
+              re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
+              for line in controls)
+          or (wrapped_control_tail and INTERRUPT_HINT.search(wrapped_control_tail))):
         state = "busy"
     elif fenced:
         state = "idle" if x == 2 and prompt == "❯" else "draft"
     elif lines and ("Esc to " in lines[-1] or "Enter to " in lines[-1] or "Esc to " in wrapped_control_tail):
         state = "menu"
     result = {"phase": state}
+    bg_scan = list(controls) + (lines[max(0, y - 3):max(0, y - 1)] if fenced else [])
+    for row in bg_scan:
+        m = re.search(
+            r"\b(\d+)\s+(background\s+tasks?|local\s+agents?|agents?\s+running|shells?\s+running|tasks?\s+running|background\s+shells?)\b",
+            row,
+            re.I,
+        )
+        if m:
+            count = int(m[1])
+            kind = m[2].lower()
+            if count > 0:
+                if "agent" in kind:
+                    result["backgroundTasks"] = f"{count} 个后台子 Agent 运行中"
+                elif "shell" in kind:
+                    result["backgroundTasks"] = f"{count} 个后台命令运行中"
+                else:
+                    result["backgroundTasks"] = f"{count} 个后台任务运行中"
+                break
     busy_empty = x == 2 and (prompt == "❯" or (
         styled is not None and y < len(styled) and dim_prompt_suggestion(styled[y], prompt)))
     if (state == "busy" and fenced and re.fullmatch("─{5,}", lines[y-1].strip()) and busy_empty

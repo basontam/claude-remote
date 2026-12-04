@@ -66,3 +66,10 @@
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   :root[data-platform=mac] { --mac-material: var(--desk-side); }
 }
+/* Full Screen Space lacks behind-window wallpaper; keep the sidebar and topbar identical to windowed light/dark chrome. */
+:root[data-platform=mac][data-fullscreen=true] {
+  --mac-material: var(--desk-side);
+}
+[data-platform=mac][data-fullscreen=true] .desk-chrome {
+  padding-left: 18px;
+}

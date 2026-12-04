@@ -107,7 +107,11 @@ function activeAgentLabel(records) {
   if (!records.some((e) => e.kind === "agent")) return "";
   const agents = /* @__PURE__ */ new Map();
   for (const { agent } of records) {
-    if (agent?.key && agent.record === "update" && agent.childId) agents.set(agent.key, agent.childId);
+    if (!agent?.key) continue;
+    if (agent.record === "update") {
+      if (agent.childId) agents.set(agent.key, agent.childId);
+      else if (!agents.has(agent.key)) agents.set(agent.key, "");
+    }
   }
   const events = linkAgentPage({ agents, pendingAgentNotices: /* @__PURE__ */ new Map(), pendingAgentUpdates: /* @__PURE__ */ new Map(), agentStops: /* @__PURE__ */ new Set() }, records);
   const phases = /* @__PURE__ */ new Map();
