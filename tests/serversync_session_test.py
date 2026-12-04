@@ -46,12 +46,17 @@ class ServerSyncSessionHostTest(unittest.TestCase):
             make_proc_entry(proc, 300, 1, ['docker', 'exec', 'cid123', 'node', '-e', 'console.log(1)'])
 
             items = [{'key': '/tmp/tmux-1000/default,100,0', 'pane': '%0', 'dead': '0', 'panePid': '200'}]
-            self.assertFalse(mod.has_unmapped_host_docker_exec(items, proc_root=proc))
+            self.assertTrue(mod.has_unmapped_host_docker_exec(items, SID, proc_root=proc))
+            other = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+            items[0]['name'] = 'ttmux-claude--' + other
+            make_proc_entry(proc, 202, 201, ['docker', 'exec', '-it', 'cid123', 'sh', '-c',
+                            'cd -- "$1" && exec claude --resume "$2"', 'session', '/workspace', other])
+            self.assertFalse(mod.has_unmapped_host_docker_exec(items, SID, proc_root=proc))
 
             # Add an external live interactive docker exec (parent is sshd/bash pid=400, NOT any live tmux pane)
             make_proc_entry(proc, 400, 1, ['bash'])
             make_proc_entry(proc, 401, 400, ['docker', 'exec', '-it', 'cid123', 'claude'])
-            self.assertTrue(mod.has_unmapped_host_docker_exec(items, proc_root=proc))
+            self.assertTrue(mod.has_unmapped_host_docker_exec(items, SID, proc_root=proc))
 
     def test_ensure_auto_reclaims_physically_unreachable_idle_orphan_and_recreates(self):
         orphan_report = {
@@ -125,6 +130,14 @@ class ServerSyncSessionHostTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'not found'):
                         mod.reclaim('managed', SID, '209104', '99999999')
 
+                for report in (dict(unmapped_report, state='conflict'), dict(unmapped_report, unidentified=[42]),
+                               dict(unmapped_report, instances=[dict(unmapped_report['instances'][0], ambiguous=True)])):
+                    with self.subTest(report=report), patch.object(mod, 'snapshot', return_value=(report, [])), \
+                         patch.object(mod, 'terminate_verified_instance') as term:
+                        with self.assertRaisesRegex(ValueError, 'refusing to reclaim'):
+                            mod.reclaim('managed', SID, '209104', '15998286')
+                        term.assert_not_called()
+
                 snaps = iter([(unmapped_report, []), (absent_report, [])])
                 with patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
                      patch.object(mod, 'terminate_verified_instance', return_value=(True, 'absent')) as term:
@@ -178,6 +191,206 @@ class ServerSyncSessionHostTest(unittest.TestCase):
         mock_create.assert_called_once()
         self.assertEqual(called[1][0], 'attach')
         self.assertEqual(called[1][1][-1], '=ttmux-claude--' + SID + ':')
+
+    def test_ensure_auto_converges_canonical_primary_plus_detached_switched_idle_duplicate(self):
+        canonical_target = {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}
+        conflict_report = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'canonical': True, 'status': 'idle', 'updatedAt': 2000, 'attachedClients': 1, 'quietClients': True},
+                {'pid': 2002, 'start': '200', 'target': None, 'switched': True, 'detachedTmux': True, 'status': 'idle', 'updatedAt': 1500, 'attachedClients': 0},
+            ],
+            'unidentified': [],
+        }
+        active_report = {
+            'state': 'active',
+            'instances': [conflict_report['instances'][0]],
+            'unidentified': [],
+        }
+        snaps = iter([(conflict_report, []), (active_report, [])])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'active')) as term, \
+                 patch.object(mod, 'create') as create:
+                result = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(result['state'], 'active')
+                term.assert_called_once_with('managed', SID, 2002, '200', require_idle=True)
+                create.assert_not_called()
+
+    def test_ensure_restarts_clean_canonical_when_switched_idle_is_newer_than_stale_canonical(self):
+        canonical_target = {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}
+        conflict_report = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'canonical': True, 'status': 'idle', 'updatedAt': 1000, 'attachedClients': 1, 'quietClients': True},
+                {'pid': 2002, 'start': '200', 'target': None, 'switched': True, 'detachedTmux': True, 'status': 'idle', 'updatedAt': 5000, 'attachedClients': 0},
+            ],
+            'unidentified': [],
+        }
+        absent_report = {'state': 'absent', 'instances': [], 'unidentified': []}
+        active_report = {
+            'state': 'active',
+            'instances': [{'pid': 3003, 'start': '300', 'target': canonical_target, 'canonical': True, 'status': 'idle', 'updatedAt': 5000}],
+            'unidentified': [],
+        }
+        snaps = iter([(conflict_report, []), (absent_report, []), (active_report, [])])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'absent')) as term, \
+                 patch.object(mod, 'create') as create, \
+                 patch.object(mod.time, 'sleep'):
+                result = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(result['state'], 'active')
+                self.assertEqual(term.call_count, 2)
+                term.assert_any_call('managed', SID, 1001, '100', require_idle=True)
+                term.assert_any_call('managed', SID, 2002, '200', require_idle=True)
+                create.assert_called_once_with('managed', SID, '/opt/claude-code/workspace', False, name_title=None)
+
+    def test_ensure_preserves_sole_busy_instance_and_refuses_dual_busy_conflict(self):
+        canonical_target = {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}
+        one_busy = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'canonical': True, 'status': 'busy', 'updatedAt': 1000},
+                {'pid': 2002, 'start': '200', 'target': None, 'switched': True, 'detachedTmux': True, 'status': 'idle', 'updatedAt': 2000},
+            ],
+            'unidentified': [],
+        }
+        after_one_busy = {'state': 'active', 'instances': [one_busy['instances'][0]], 'unidentified': []}
+        snaps = iter([(one_busy, []), (after_one_busy, [])])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'active')) as term, \
+                 patch.object(mod, 'create') as create:
+                res = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(res['state'], 'active')
+                term.assert_called_once_with('managed', SID, 2002, '200', require_idle=True)
+                create.assert_not_called()
+
+        dual_busy = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'status': 'busy'},
+                {'pid': 2002, 'start': '200', 'target': None, 'status': 'busy'},
+            ],
+            'unidentified': [],
+        }
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', return_value=(dual_busy, [])), \
+                 patch.object(mod, 'terminate_verified_instance') as term:
+                with self.assertRaisesRegex(ValueError, 'Session conflict'):
+                    mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                term.assert_not_called()
+
+    def test_ensure_auto_reclaims_single_detached_switched_idle_session(self):
+        switched_report = {
+            'state': 'unmapped',
+            'instances': [{'pid': 4040, 'start': '999', 'target': None, 'switched': True, 'detachedTmux': True, 'status': 'idle'}],
+            'unidentified': [],
+        }
+        absent_report = {'state': 'absent', 'instances': [], 'unidentified': []}
+        active_report = {
+            'state': 'active',
+            'instances': [{'pid': 5050, 'start': '1000', 'target': {'key': 'k', 'sid': '$1', 'win': '@1', 'pane': '%1', 'dead': '0', 'name': 'ttmux-claude--' + SID}}],
+            'unidentified': [],
+        }
+        snaps = iter([(switched_report, []), (absent_report, []), (active_report, [])])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'absent')) as term, \
+                 patch.object(mod, 'create') as create, \
+                 patch.object(mod.time, 'sleep'):
+                res = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(res['state'], 'active')
+                term.assert_called_once_with('managed', SID, 4040, '999', require_idle=True)
+                create.assert_called_once()
+
+    def test_resolve_subcommand_protects_keep_pid_and_verifies_targets(self):
+        canonical_target = {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}
+        conflict_report = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'status': 'idle'},
+                {'pid': 2002, 'start': '200', 'target': None, 'status': 'idle'},
+            ],
+            'unidentified': [],
+        }
+        active_report = {'state': 'active', 'instances': [conflict_report['instances'][0]], 'unidentified': []}
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)):
+                with self.assertRaisesRegex(ValueError, 'Invalid or duplicate target PID'):
+                    mod.resolve('managed', SID, '1001', ['1001:100'])
+
+                with patch.object(mod, 'snapshot', return_value=(conflict_report, [])):
+                    with self.assertRaisesRegex(ValueError, 'changed or not found'):
+                        mod.resolve('managed', SID, '1001', ['2002:999'])
+
+                snaps = iter([(conflict_report, []), (active_report, [])])
+                with patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                     patch.object(mod, 'terminate_verified_instance', return_value=(True, 'active')) as term:
+                    after = mod.resolve('managed', SID, '1001', ['2002:200'])
+                    self.assertEqual(after['state'], 'active')
+                    term.assert_called_once_with('managed', SID, 2002, '200', require_idle=False)
+
+    def test_attach_target_cleans_safe_idle_duplicates_without_spawning(self):
+        canonical_target = {'key': 'k', 'sid': '$9', 'win': '@9', 'pane': '%9', 'dead': '0', 'name': 'ttmux-claude--' + SID}
+        conflict_report = {
+            'state': 'conflict',
+            'instances': [
+                {'pid': 1001, 'start': '100', 'target': canonical_target, 'status': 'idle', 'updatedAt': 3000},
+                {'pid': 2002, 'start': '200', 'target': None, 'orphan': True, 'status': 'idle', 'updatedAt': 1000},
+            ],
+            'unidentified': [],
+        }
+        active_report = {'state': 'active', 'instances': [conflict_report['instances'][0]], 'unidentified': []}
+        snaps = iter([(conflict_report, []), (conflict_report, []), (active_report, [])])
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'terminate_verified_instance', return_value=(True, 'active')) as term, \
+                 patch.object(mod, 'create') as create:
+                target = mod.attach_target('managed', SID)
+                self.assertEqual(target['pane'], '%9')
+                term.assert_called_once_with('managed', SID, 2002, '200', require_idle=True)
+                create.assert_not_called()
+
+    def test_ensure_renames_switched_away_canonical_tmux_without_killing_other_session(self):
+        other_sid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+        absent_report = {'state': 'absent', 'instances': [], 'unidentified': []}
+        switched_pane = {'key': 'k', 'sid': '$28', 'win': '@28', 'pane': '%28', 'dead': '0', 'name': 'ttmux-claude--' + SID, 'panePid': '900'}
+        active_report = {
+            'state': 'active',
+            'instances': [{'pid': 6001, 'start': '600', 'target': {'key': 'k', 'sid': '$29', 'win': '@29', 'pane': '%29', 'dead': '0', 'name': 'ttmux-claude--' + SID}}],
+            'unidentified': [],
+        }
+        active_items = [
+            {'key': 'k', 'sid': '$28', 'win': '@28', 'pane': '%28', 'dead': '0', 'name': 'ttmux-claude-switched-40123', 'panePid': '900'},
+            {'key': 'k', 'sid': '$29', 'win': '@29', 'pane': '%29', 'dead': '0', 'name': 'ttmux-claude--' + SID, 'panePid': '901'},
+        ]
+        snaps = iter([(absent_report, [switched_pane]), (active_report, active_items)])
+        inv = {'live': [{'pid': 40123, 'start': '317', 'ids': [other_sid], 'sid': 'k', 'pane': '%28'}], 'unknown': []}
+        tmux_calls = []
+
+        def fake_run(args):
+            tmux_calls.append(args)
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        with TemporaryDirectory() as home:
+            with patch.object(mod.Path, 'home', return_value=Path(home)), \
+                 patch.object(mod, 'snapshot', side_effect=lambda *_a: next(snaps)), \
+                 patch.object(mod, 'probe', return_value=inv), \
+                 patch.object(mod, 'run', side_effect=fake_run), \
+                 patch.object(mod, 'create') as create, \
+                 patch.object(mod.time, 'sleep'):
+                res = mod.ensure('managed', SID, '/opt/claude-code/workspace', fresh=False)
+                self.assertEqual(res['state'], 'active')
+                create.assert_called_once_with('managed', SID, '/opt/claude-code/workspace', False, name_title=None)
+                self.assertTrue(any('rename-session' in c and 'ttmux-claude-switched-40123' in c for c in tmux_calls))
 
 
 if __name__ == '__main__':

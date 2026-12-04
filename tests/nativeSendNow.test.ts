@@ -105,6 +105,7 @@ it('同一用户数据目录复用同一个目录 Promise，不同目录分别�
 it('首次只读使用已保存的目录，冷目录经原生菜单取得，无 scope 仍可按 revision 切换',async()=>{
   const directory=await mkdtemp(join(tmpdir(),'ttmux-control-catalog-'))
   fixture.userData=directory
+  const saves=vi.spyOn(SessionCatalog.prototype,'save')
   fixture.handle.mockClear()
   fixture.exec.mockReset()
   try {
@@ -155,6 +156,8 @@ it('首次只读使用已保存的目录，冷目录经原生菜单取得，无 
     expect(await invoke({},target,{op:'apply',field:'model',index:0,revision:menu.revision}))
       .toMatchObject({receipt:'Default (Opus 5.5)',model})
   } finally {
+    await Promise.all(saves.mock.results.map(result=>result.value))
+    saves.mockRestore()
     fixture.userData='.'
     await rm(directory,{recursive:true,force:true})
   }

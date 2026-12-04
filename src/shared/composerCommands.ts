@@ -164,13 +164,13 @@ export function sanitizeRemoteCommandCatalog(raw: unknown): RemoteCommandCatalog
 }
 
 export function buildSlashCatalog(remote?: RemoteCommandCatalog): SlashCommandEntry[] {
-  const seen = new Set<string>()
+  // 保留内置命令的确认、回执和交互方式，即使远端存在同名技能。
+  const seen = new Set(BUILTIN_SLASH_COMMANDS.map(item => item.command.toLowerCase()))
   const result: SlashCommandEntry[] = []
 
   // 1. 内置常用放最前
   for (const item of BUILTIN_SLASH_COMMANDS) {
     if (item.category === 'common') {
-      seen.add(item.command.toLowerCase())
       result.push(item)
     }
   }
@@ -210,8 +210,7 @@ export function buildSlashCatalog(remote?: RemoteCommandCatalog): SlashCommandEn
   }
   // 4. 其余内置会话诊断与终端交互命令
   for (const item of BUILTIN_SLASH_COMMANDS) {
-    if (item.category !== 'common' && !seen.has(item.command.toLowerCase())) {
-      seen.add(item.command.toLowerCase())
+    if (item.category !== 'common') {
       result.push(item)
     }
   }
@@ -352,13 +351,11 @@ export function extractCommandReceiptFromLines(
   if (afterIndices.length > beforeIndices.length) {
     startIdx = lastAfterIdx
   } else if (beforeIndices.length > 0) {
-    // 固定高度 tmux 视口下旧命令可能已被顶出顶部，对比命令位置、上方上下文或正文变化来识别新一轮执行
+    // 缓冲区滚动也会移动旧回显。没有新增回显时，仅接受内容已变化的回执。
     const lastBeforeIdx = beforeIndices[beforeIndices.length - 1]
-    const beforeAbove = normBefore.slice(Math.max(0, lastBeforeIdx - 4), lastBeforeIdx).join('\n')
-    const afterAbove = normAfter.slice(Math.max(0, lastAfterIdx - 4), lastAfterIdx).join('\n')
     const beforeBody = extractBodyFrom(normBefore, lastBeforeIdx)
     const afterBody = extractBodyFrom(normAfter, lastAfterIdx)
-    if (afterBody && (lastAfterIdx !== lastBeforeIdx || afterAbove !== beforeAbove || afterBody !== beforeBody)) {
+    if (afterBody && afterBody !== beforeBody) {
       startIdx = lastAfterIdx
     }
   }

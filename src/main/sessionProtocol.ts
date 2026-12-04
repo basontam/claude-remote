@@ -139,6 +139,29 @@ export function reclaimCommand(runtime: SessionRuntime, sid: string, pid: number
   return `${SESSION_ENTRY} reclaim ${shellQuote(runtime)} ${shellQuote(id)} ${shellQuote(String(pid))} ${shellQuote(start)}`
 }
 
+export function resolveCommand(
+  runtime: SessionRuntime,
+  sid: string,
+  keepPid: number,
+  targets: Array<{ pid: number; start: string }>,
+): string {
+  const id = sid.toLowerCase()
+  if (!isLowercaseUuid(id)) throw Error('无效的 Claude 会话 UUID')
+  if (!Number.isInteger(keepPid) || keepPid < 0 || keepPid === 1) throw Error('无效的主进程 PID')
+  if (!targets.length) throw Error('缺少待清理的目标进程')
+  const pairs: string[] = []
+  const seen = new Set<number>()
+  for (const t of targets) {
+    if (!Number.isInteger(t.pid) || t.pid <= 1 || (keepPid > 0 && t.pid === keepPid) || seen.has(t.pid)) {
+      throw Error('无效或重复的目标进程 PID')
+    }
+    if (!/^\d+$/.test(t.start)) throw Error('无效的远端进程启动标识')
+    seen.add(t.pid)
+    pairs.push(shellQuote(`${t.pid}:${t.start}`))
+  }
+  return `${SESSION_ENTRY} resolve ${shellQuote(runtime)} ${shellQuote(id)} ${shellQuote(String(keepPid))} ${pairs.join(' ')}`
+}
+
 /**
  * 纯只读查询已由 `serversync-session confirmed` 证实的客户端所附着的 tmux 身份与会话名，
  * 仅供会话控制面（session-controls.py）和文件浏览绑定使用，绝不创建或修改任何会话。
@@ -179,16 +202,77 @@ export function parseClientMetadata(output: string): { identity: string; session
   return { identity, session }
 }
 
+export interface EnsureReportInstance {
+  pid: number
+  start?: string
+  status?: string | null
+  updatedAt?: number | null
+  ambiguous?: boolean
+  switched?: boolean
+  canonical?: boolean
+  orphan?: boolean
+  detachedTmux?: boolean
+  quietClients?: boolean
+  attachedClients?: number
+  clientIdleSec?: number
+  target?: { key: string; sid: string; win: string; pane: string; dead: string; name: string } | null
+}
+
 export interface EnsureReport {
   state: 'active' | 'absent' | 'conflict' | 'unmapped' | 'uncertain'
-  instances: Array<{
-    pid: number
-    start?: string
-    status?: string | null
-    orphan?: boolean
-    target?: { key: string; sid: string; win: string; pane: string; dead: string; name: string } | null
-  }>
+  instances: EnsureReportInstance[]
   unidentified?: number[]
+}
+
+/**
+ * 为多 PID 冲突/未映射状态推荐主进程与待清理列表：
+ * - 优先保护唯一 busy 且可附着的主进程；
+ * - 全部 idle 时，若规范终端就是最新活跃态则保留它并清理其余冗余 PID；
+ * - 若非规范/切换进程更新（说明磁盘 JSONL 已有更新回合），keepPid=0 清理所有可回收进程后由 ensure 重新 --resume 加载最新记录。
+ */
+export function recommendConflictResolution(instances: EnsureReportInstance[]): {
+  keepPid: number
+  terminatePids: number[]
+  reason: string
+} {
+  if (!instances.length) return { keepPid: 0, terminatePids: [], reason: '' }
+  const busy = instances.filter(i => i.status === 'busy')
+  const mapped = instances.filter(i => i.target != null && !i.switched && !i.ambiguous)
+  const ts = (i: EnsureReportInstance) => (typeof i.updatedAt === 'number' && Number.isFinite(i.updatedAt) ? i.updatedAt : 0)
+  if (busy.length === 1) {
+    const primary = busy[0]
+    const others = instances.filter(i => i.pid !== primary.pid).map(i => i.pid)
+    return {
+      keepPid: primary.pid,
+      terminatePids: others,
+      reason: `保留正在运行中的主进程（PID ${primary.pid}）并清理其余闲置进程`,
+    }
+  }
+  const maxTs = Math.max(...instances.map(ts))
+  if (mapped.length === 1 && ts(mapped[0]) >= maxTs && busy.length === 0) {
+    const primary = mapped[0]
+    const others = instances.filter(i => i.pid !== primary.pid).map(i => i.pid)
+    return {
+      keepPid: primary.pid,
+      terminatePids: others,
+      reason: `保留受管活跃主进程（PID ${primary.pid}）并清理其余冗余进程`,
+    }
+  }
+  if (busy.length === 0) {
+    return {
+      keepPid: 0,
+      terminatePids: instances.map(i => i.pid),
+      reason: '优雅结束闲置冲突进程并从最新会话记录干净接回',
+    }
+  }
+  // 多个都在 busy：优先保留最新 updatedAt（或规范终端），由用户二次确认。
+  const sorted = [...busy].sort((a, b) => (ts(b) - ts(a)) || ((b.target ? 1 : 0) - (a.target ? 1 : 0)))
+  const keep = sorted[0]
+  return {
+    keepPid: keep.pid,
+    terminatePids: instances.filter(i => i.pid !== keep.pid).map(i => i.pid),
+    reason: `保留最新活跃进程（PID ${keep.pid}）并优雅结束其余进程`,
+  }
 }
 
 export function parseEnsureReport(stdout: string): EnsureReport {

@@ -15,31 +15,34 @@
 .ball-region { position: absolute; display: flex; align-items: center; pointer-events: none; }
 .ball-region>* { pointer-events: auto; }
 .ball-anchor { position: absolute; touch-action: none; }
+.ball-root[data-mac-free=true] { pointer-events: none; }
+.ball-root[data-mac-free=true] .ball-anchor, .ball-root[data-mac-free=true] .ball-region:not(:empty) { pointer-events: auto; }
+.ball-root[data-mac-free=true] .ball-region:not(:empty)::before { content: ''; position: absolute; top: 0; bottom: 0; right: 100%; width: 8px; }
+.ball-root[data-mac-free=true] .ball-region[data-left=true]:not(:empty)::before { left: 100%; right: auto; }
 .ball-control { width: 100%; height: 100%; display: block; cursor: pointer; border: 0; background: transparent; touch-action: none; }
 .ball-control:focus-visible { outline-offset: -2px; border-radius: 8px; }
 .ball-control canvas { display: block; }
 .ball-badge { position: absolute; right: 0; top: 0; min-width: 19px; height: 19px; padding: 0 4px; border-radius: 10px; border: 1px solid #f6f6f6; background: #343537; color: #fff; font: 600 11px/1 "Segoe UI",sans-serif; cursor: pointer; }
 [data-dark=true] .ball-badge { border-color: #ababaf; background: #424246; }
-.edge-track { --axis: 90deg; position: absolute; border-radius: 7px; overflow: hidden; pointer-events:none;
+.edge-track { --axis: 90deg; position: absolute; max-width:100%; max-height:100%; border-radius: 7px; overflow: hidden; pointer-events:none;
   background: linear-gradient(var(--axis),color-mix(in srgb,var(--accent) 4%,transparent),color-mix(in srgb,var(--accent) 20%,transparent) 58%,color-mix(in srgb,var(--accent) 6%,transparent)); }
-.edge-track[data-pending=true] { background: repeating-linear-gradient(135deg,transparent 0 4px,color-mix(in srgb,var(--muted) 36%,transparent) 4px 5px); }
+.edge-track[data-pending=true] { background:var(--track-solid); }
 .edge-track[data-tone=green] { --accent:#34c759; }
 .edge-track[data-tone=orange] { --accent:#ff9f0a; }
 .edge-track[data-tone=red] { --accent:#ff453a; }
 .edge-track[data-tone=pending] { --accent:#92959a; }
-.edge-track i { position:absolute; border-radius:5px; background:linear-gradient(var(--axis),var(--accent),color-mix(in srgb,var(--accent) 78%,white) 24%,var(--accent) 51%,var(--accent)); }
+.edge-track i { position:absolute; inset:var(--edge-inset,2px); border-radius:5px; background:linear-gradient(var(--axis),var(--accent),color-mix(in srgb,var(--accent) 78%,white) 24%,var(--accent) 51%,var(--accent)); }
 .ball-root:not([data-material=glass]) .edge-track { background:var(--track-solid); }
 .ball-root:not([data-material=glass]) .edge-track i { background:var(--accent); }
 .ball-root[data-material=contrast] .edge-track { forced-color-adjust:none; background:Canvas; border:1px solid CanvasText; }
 .ball-root[data-material=contrast] .edge-track i { background:Highlight; }
-.ball-root:not([data-material=glass]) .edge-track[data-pending=true] { border:1px dashed var(--muted); }
 [data-edge=left] .edge-track,[data-edge=right] .edge-track { top:0; bottom:0; width:12px; }
 [data-edge=left] .edge-track { left:0; } [data-edge=right] .edge-track { right:0; }
-[data-edge=left] .edge-track i,[data-edge=right] .edge-track i { bottom:2px; left:2px; right:2px; height:var(--level); max-height:calc(100% - 4px); }
+[data-edge=left] .edge-track i,[data-edge=right] .edge-track i { transform:scaleY(var(--fill)); transform-origin:bottom; }
 [data-edge=top] .edge-track,[data-edge=bottom] .edge-track { --axis:0deg; left:0; right:0; height:12px; }
 [data-edge=top] .edge-track { top:0; } [data-edge=bottom] .edge-track { bottom:0; }
-[data-edge=top] .edge-track i,[data-edge=bottom] .edge-track i { left:2px; top:2px; bottom:2px; width:var(--level); max-width:calc(100% - 4px); }
-.ball-anchor[data-open=false] .edge-track { visibility:hidden; }
+[data-edge=top] .edge-track i,[data-edge=bottom] .edge-track i { transform:scaleX(var(--fill)); transform-origin:left; }
+.ball-anchor[data-open=false] .edge-track { --edge-inset:0px; }
 .ball-card { background:var(--glass); border:1px solid var(--line); border-radius:14px; box-shadow:0 4px 14px #00000013; }
 .ball-card button { color:inherit; cursor:pointer; font:inherit; background:transparent; border:0; }
 .ball-card button:disabled { opacity:.33; cursor:default; }

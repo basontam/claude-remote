@@ -55,7 +55,7 @@ export interface McpServer {
 }
 
 const DEFAULT_CONFIG: Config = {
-  fontFamily: '"Cascadia Code", "Microsoft YaHei", Consolas, monospace',
+  fontFamily: process.platform === 'darwin' ? 'Menlo, Monaco, monospace' : '"Cascadia Code", "Microsoft YaHei", Consolas, monospace',
   fontSize: 14,
   lineHeight: 1.2,
   cursorBlink: true,
@@ -82,8 +82,9 @@ export function loadConfig(): Config {
   try {
     ensureConfigDir()
     if (!existsSync(CONFIG_FILE)) {
-      writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2), 'utf-8')
-      return DEFAULT_CONFIG
+      const initial = process.platform === 'darwin' ? { ...DEFAULT_CONFIG, theme: nativeTheme.shouldUseDarkColors ? 'dark' : 'light' } : DEFAULT_CONFIG
+      writeFileSync(CONFIG_FILE, JSON.stringify(initial, null, 2), 'utf-8')
+      return initial
     }
     const raw = readFileSync(CONFIG_FILE, 'utf-8')
     return { ...DEFAULT_CONFIG, ...JSON.parse(raw) }
@@ -104,26 +105,22 @@ export function saveConfig(config: Partial<Config>): void {
   }
 }
 
-export function setupConfigIPC() {
+export function setupConfigIPC(applyBallSettings: () => void) {
   ipcMain.handle('config:load', () => loadConfig())
   ipcMain.handle('config:save', (_event, config: Partial<Config>) => {
     saveConfig(config)
     if(config.theme==='dark' || config.theme==='light'){
       nativeTheme.themeSource=config.theme
-      BrowserWindow.fromWebContents(_event.sender)?.setBackgroundColor(config.theme==='dark'?'#19191a':'#ffffff')
+      if (process.platform !== 'darwin') BrowserWindow.fromWebContents(_event.sender)?.setBackgroundColor(config.theme==='dark'?'#19191a':'#ffffff')
     }
     // MCP 联动：同步写入 Claude Code settings.json
     if (config.mcpServers) {
       syncMcpToClaudeSettings(config.mcpServers)
     }
     // B4：悬浮球设置联动 —— 穿透/尺寸需立即作用于窗口，否则要重启才生效。
-    // 用 require 延迟加载，避免与 floatingBall.ts 形成模块级循环依赖。
     if ('theme' in config || 'ballVisible' in config || 'ballShape' in config || 'ballClickThrough' in config || 'ballSize' in config ||
         'ballDoNotDisturb' in config || 'ballDndStart' in config || 'ballDndEnd' in config) {
-      try {
-        const fb = require('./floatingBall')
-        fb.applyBallSettingsFromConfig?.()
-      } catch {}
+      applyBallSettings()
     }
     return loadConfig()
   })

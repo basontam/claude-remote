@@ -12,20 +12,14 @@ import { freeBallLayout } from '../shared/ballLayout'
 
 const APPROVAL_PIPE = '\\\\.\\pipe\\ttmux-approval'
 
+let userHiddenBall = false
 let floatingBallWin: BrowserWindow | null = null
 let approvalServer: Server | null = null
 // B3：位置落盘 debounce 计时器 + 强制 flush 钩子（供 destroy 时调用）
 let posSaveTimer: NodeJS.Timeout | null = null
 let flushBallPosition: (() => void) | null = null
-/**
- * 用户主动隐藏的意图。
- *
- * pushBallEvent 会在收到 error/done 时把隐藏的球自动弹回（showInactive），
- * 但用户刚刚明确隐藏过就不该被打扰 —— 否则表现为"隐藏了又自己冒出来，
- * 根本藏不住"。所有隐藏入口（右键菜单 / 托盘 / IPC）都走 hideFloatingBall()
- * 置位，显示入口清位。
- */
-let userHiddenBall = false
+let applyClickThrough: ((on: boolean) => void) | undefined
+let restoreFreeBall: (() => void) | undefined
 // 待处理审批队列：{ id, tool, toolInput, timestamp, socket?, remoteKey?, ptyId?, onRespond?, paneId?, wsName? }
 const pendingApprovals: Array<{
   id: number
@@ -72,29 +66,23 @@ export function pushBallEvent(evt: NewNotification): number {
   const cfg = loadConfig()
   if (settings.dndActiveNow || !cfg.enableNotifications) return event.id
   const openMain = () => {
-    const target = noticeHost?.()
-    if (!target || target.isDestroyed()) return false
+    const main = noticeHost?.()
+    if (!main || main.isDestroyed()) return
     markNotificationRead(event.id)
-    if (target.isMinimized()) target.restore()
-    target.show()
-    target.focus()
-    target.webContents.send('notify:open', event)
-    return true
+    if (main.isMinimized()) main.restore()
+    main.show()
+    main.focus()
+    main.webContents.send('notify:open', event)
   }
   const open = () => {
-    if (userHiddenBall && openMain()) return
-    if (!floatingBallWin || floatingBallWin.isDestroyed()) return
-    showFloatingBall()
+    if (!floatingBallWin?.isVisible()) { openMain(); return }
     floatingBallWin.focus()
     floatingBallWin.webContents.send('ball:detail', event)
   }
   const main = noticeHost?.()
   if (main?.isVisible() && !main.isMinimized()) showAppNotice(main, { event, dark: settings.dark }, open)
   if (!main?.isVisible() || main.isMinimized() || (!main.isFocused() && !floatingBallWin?.isFocused())) {
-    showToast(event.title, event.detail || '', () => {
-      if (event.approvalId && !userHiddenBall) { open(); return }
-      if (!openMain()) open()
-    }, !cfg.notificationSound)
+    showToast(event.title, event.detail || '', event.approvalId ? open : openMain, !cfg.notificationSound)
   }
   return event.id
 }
@@ -116,21 +104,16 @@ function broadcastBallVisibility(visible: boolean): void {
 }
 
 function applyBallVisibility(visible: boolean, persist: boolean): void {
+  if (persist) {
+    saveConfig({ ballVisible: visible })
+    visible = loadConfig().ballVisible !== false
+  }
   const changed = userHiddenBall === visible
   userHiddenBall = !visible
-  if (persist) {
-    try {
-      const cfg = loadConfig()
-      if ((cfg.ballVisible !== false) !== visible) {
-        saveConfig({ ballVisible: visible })
-      }
-    } catch (e) {
-      console.warn('[FloatingBall] failed to persist visibility:', e)
-    }
-  }
   if (floatingBallWin && !floatingBallWin.isDestroyed()) {
     try {
       if (visible) {
+        if (changed) restoreFreeBall?.()
         if (!floatingBallWin.isVisible()) floatingBallWin.showInactive()
         floatingBallWin.setAlwaysOnTop(true)
         floatingBallWin.webContents.send('ball:settings', readBallSettings())
@@ -140,6 +123,11 @@ function applyBallVisibility(visible: boolean, persist: boolean): void {
     } catch {}
   }
   if (changed || persist) broadcastBallVisibility(visible)
+}
+
+export function setFloatingBallVisible(visible: boolean): boolean {
+  applyBallVisibility(visible, true)
+  return !userHiddenBall
 }
 
 export function isFloatingBallVisible(): boolean {
@@ -156,7 +144,7 @@ export function showFloatingBall(): void {
   applyBallVisibility(true, true)
 }
 
-export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
+export function createFloatingBall(getMainWindow: () => BrowserWindow | null, isQuitting = () => false) {
   if (floatingBallWin) return floatingBallWin
 
   noticeHost = getMainWindow
@@ -165,12 +153,12 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
   const visible = cfg.ballVisible !== false
   userHiddenBall = !visible
   const display = screen.getPrimaryDisplay()
-  const defaultX = display.bounds.width - 80
-  const defaultY = display.bounds.height - 200
-  const savedPos = cfg.floatingBallPosition || { x: display.bounds.x + defaultX, y: display.bounds.y + defaultY }
   let ballPx = readBallSettings().size
+  const isMac = process.platform === 'darwin'
+  const defaultX = isMac ? display.workArea.x + display.workArea.width - ballPx - 16 : display.bounds.x + display.bounds.width - 80
+  const savedPos = cfg.floatingBallPosition || { x: defaultX, y: display.bounds.y + display.bounds.height - 200 }
   let anchor = { ...savedPos }
-  const reservePanel = process.platform === 'win32'
+  const reservePanel = isMac || process.platform === 'win32'
   const workArea = () => screen.getDisplayMatching({ ...anchor, width: ballPx, height: ballPx }).workArea
   let freeBounds = freeBallLayout(anchor, ballPx, workArea(), null, reservePanel).bounds
 
@@ -183,6 +171,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
     resizable: false,
     skipTaskbar: true,
     hasShadow: false,
+    acceptFirstMouse: isMac,
     webPreferences: {
       preload: join(__dirname, '../preload/floatingBall.cjs'),
       nodeIntegration: false,
@@ -224,8 +213,48 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
   let panel: { w: number; h: number } | null = null
   let drag: { x: number; y: number; left: number; top: number; moved: boolean } | null = null
   const win = floatingBallWin
+  if (isMac) {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true })
+    win.on('close', event => {
+      if (isQuitting()) return
+      event.preventDefault()
+      hideFloatingBall()
+    })
+    restoreFreeBall = () => {
+      const wasDocked = !!dock
+      if (wasDocked) {
+        dock = null
+        dockOpen = false
+        win.webContents.send('ball:dock', null, false)
+      }
+      layoutFree(wasDocked)
+    }
+  }
   const fit = (n: number, min: number, max: number) => Math.round(Math.max(min, Math.min(n, max)))
   let freeShape = ''
+  let hitRects: Electron.Rectangle[] = []
+  let clickThrough = !!cfg.ballClickThrough
+  let ignored: boolean | undefined
+
+  function updateMousePolicy(local?: Electron.Point) {
+    let ignore = clickThrough
+    if (isMac && !ignore && !dock && !drag) {
+      if (!local) {
+        const cursor = screen.getCursorScreenPoint()
+        local = { x: cursor.x - freeBounds.x, y: cursor.y - freeBounds.y }
+      }
+      const { x, y } = local
+      ignore = !hitRects.some(r => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+    }
+    if (ignored === ignore) return
+    win.setIgnoreMouseEvents(ignore, { forward: true })
+    ignored = ignore
+  }
+  applyClickThrough = on => { clickThrough = on; updateMousePolicy() }
+  if (isMac) win.webContents.on('before-mouse-event', (_event, mouse) => {
+    if (mouse.type === 'mouseMove') updateMousePolicy(mouse)
+    else if (mouse.type === 'mouseLeave') updateMousePolicy()
+  })
 
   function shapeDock(open: boolean) {
     if (!dock) return
@@ -247,6 +276,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
       y: !vertical ? (edge === 'bottom' ? bounds.height - thickness : 0) : along,
       width: vertical ? thickness : length, height: vertical ? length : thickness,
     }])
+    updateMousePolicy()
     win.webContents.send('ball:layout', { along })
     win.webContents.send('ball:dock', edge, open)
   }
@@ -262,14 +292,17 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
     if (reservePanel) {
       // 包含球和卡片之间的间隔，允许鼠标移入卡片；其余透明区域仍可操作桌面。
       const card = { ...region, x: region.x - (panelLeft ? 0 : 8), width: region.width + 8 }
-      const rects = panel && region.width > 0 ? [ball, card] : [ball]
-      const key = JSON.stringify(rects)
-      if (key !== freeShape) {
-        win.setShape(rects)
-        freeShape = key
+      hitRects = panel && region.width > 0 ? [ball, card] : [ball]
+      if (isMac) updateMousePolicy()
+      else {
+        const key = JSON.stringify(hitRects)
+        if (key !== freeShape) {
+          win.setShape(hitRects)
+          freeShape = key
+        }
       }
     }
-    win.webContents.send('ball:layout', { x: ball.x, y: ball.y, region })
+    win.webContents.send('ball:layout', { x: ball.x, y: ball.y, size: ballPx, region, macFree: isMac, panelLeft })
   }
 
   function snap(cursor?: Electron.Point) {
@@ -289,7 +322,8 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
   }
   // 在页面首次绘制前裁出球体，以免预留空间遮挡其他窗口。
   layoutFree()
-  let firstLayout = true
+  // macOS 恢复旧坐标时先显示完整球体，用户拖动到边缘时才收起。
+  let snapOnFirstLayout = !isMac
   win.on('move', () => {
     if (dock || drag) return
     const actual = win.getBounds()
@@ -299,7 +333,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
     anchor = { x: anchor.x + dx, y: anchor.y + dy }
     freeBounds = actual
     layoutFree()
-    snap()
+    if (!isMac) snap()
   })
   ipcMain.on('ball:drag', (e, action, point?: Electron.Point) => {
     if (e.sender !== win.webContents) return
@@ -316,6 +350,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
       drag = null
       if (moved && dock) shapeDock(false)
       else if (moved) snap()
+      if (isMac) updateMousePolicy()
       return
     }
     if (action !== 'move') return
@@ -368,16 +403,19 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
     }
   })
 
-  // 隐藏悬浮球（渲染端右键菜单外的 IPC 入口，如设置面板）
-  ipcMain.handle('floatingBall:hide', () => {
-    hideFloatingBall()
+  ipcMain.handle('floatingBall:setVisible', (event, visible: boolean) => {
+    if (event.sender !== getMainWindow()?.webContents || typeof visible !== 'boolean') return
+    return setFloatingBallVisible(visible)
+  })
+  ipcMain.handle('floatingBall:hide', event => {
+    if (event.sender === win.webContents) setFloatingBallVisible(false)
   })
 
   ipcMain.handle('floatingBall:resize', (e, expanded: boolean, size?: { w: number; h: number }) => {
     if (e.sender !== win.webContents || drag?.moved) return
     ballPx = readBallSettings().size
     panel = expanded && size ? size : null
-    if (firstLayout) { firstLayout = false; snap() }
+    if (snapOnFirstLayout) { snapOnFirstLayout = false; snap() }
     if (dock) shapeDock(!!panel || dockOpen)
     else layoutFree()
   })
@@ -521,7 +559,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
 
   ipcMain.handle('ball:showSources', e => {
     if (e.sender !== win.webContents) return
-    showFloatingBall()
+    if (!win.isVisible()) return
     win.focus()
   })
   ipcMain.handle('ball:getSettings', () => readBallSettings())
@@ -537,7 +575,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
       console.warn('[FloatingBall] failed to save setting:', e)
     }
     if (key === 'ballVisible') applyBallVisibility(value !== false, false)
-    if (key === 'ballClickThrough') applyClickThrough(!!value)
+    if (key === 'ballClickThrough') applyClickThrough?.(!!value)
     if (key === 'ballSize') applyBallSize(Number(value) || 64)
     const next = readBallSettings()
     try { floatingBallWin?.webContents.send('ball:settings', next) } catch {}
@@ -575,7 +613,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
           const cfg = loadConfig()
           cfg.ballClickThrough = item.checked
           saveConfig(cfg)
-          applyClickThrough(item.checked)
+          applyClickThrough?.(item.checked)
           try { floatingBallWin?.webContents.send('ball:settings', readBallSettings()) } catch {}
         },
       },
@@ -597,7 +635,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
       { type: 'separator' },
       {
         label: '隐藏悬浮球',
-        click: () => hideFloatingBall(),
+        click: () => setFloatingBallVisible(false),
       },
     ]
     Menu.buildFromTemplate(template).popup({ window: floatingBallWin })
@@ -668,16 +706,6 @@ function isWithinDndWindow(start?: string, end?: string): boolean {
   return s < e ? (cur >= s && cur < e) : (cur >= s || cur < e)
 }
 
-function applyClickThrough(on: boolean): void {
-  if (!floatingBallWin || floatingBallWin.isDestroyed()) return
-  try {
-    // forward:true 让窗口仍能收到 mousemove（用于 hover 效果），但点击穿透到下层
-    floatingBallWin.setIgnoreMouseEvents(on, { forward: true })
-  } catch (e) {
-    console.warn('[FloatingBall] setIgnoreMouseEvents failed:', e)
-  }
-}
-
 function applyBallSize(size: number): void {
   if (!floatingBallWin || floatingBallWin.isDestroyed()) return
   try {
@@ -694,7 +722,7 @@ export function applyBallSettingsFromConfig(): void {
   if (s.dndActiveNow) closeAppNotice()
   applyBallVisibility(s.visible, false)
   if (!floatingBallWin || floatingBallWin.isDestroyed()) return
-  applyClickThrough(s.clickThrough)
+  applyClickThrough?.(s.clickThrough)
   applyBallSize(s.size)
   try { floatingBallWin.webContents.send('ball:settings', s) } catch {}
 }
@@ -868,6 +896,8 @@ export function destroyFloatingBall() {
   // B3：退出前把未落盘的位置写掉，否则最后一次拖动会丢
   try { flushBallPosition?.() } catch {}
   flushBallPosition = null
+  applyClickThrough = undefined
+  restoreFreeBall = undefined
   if (posSaveTimer) { clearTimeout(posSaveTimer); posSaveTimer = null }
   if (approvalServer) {
     approvalServer.close()
@@ -875,6 +905,7 @@ export function destroyFloatingBall() {
   }
   // 先移除 IPC handlers 防止退出时 renderer 还在调用
   ipcMain.removeHandler('floatingBall:focusMain')
+  ipcMain.removeHandler('floatingBall:setVisible')
   ipcMain.removeHandler('floatingBall:hide')
   ipcMain.removeHandler('floatingBall:resize')
   ipcMain.removeHandler('floatingBall:dismissToMain')
@@ -894,7 +925,7 @@ export function destroyFloatingBall() {
   ipcMain.removeHandler('ball:setSetting')
   ipcMain.removeHandler('ball:showMenu')
   if (floatingBallWin && !floatingBallWin.isDestroyed()) {
-    floatingBallWin.close()
+    floatingBallWin.destroy()
   }
   floatingBallWin = null
 }

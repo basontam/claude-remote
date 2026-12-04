@@ -289,7 +289,8 @@ export default function SyncWorkbench({onResume,onResumeFailure,navigation,sideb
         onClick={()=>switchTo({host,session:s.id,...saved.pairs[pairKey(host,s.id)]||blank},s.id===session?bookmark?.id:undefined)}><span className="sspicktitle"><b>{s.titleText||s.displayName}</b><small>{s.activityText}</small></span><small>{sessionPreviewLine(s)}</small><code>{saved.pairs[pairKey(host,s.id)]?.remote || s.workingDirectory}</code><code>{s.id}</code></button>)}</div></Sheet>}
     {editor && <Sheet title="编辑同步目录" close={()=>{if(!busy)edit(null)}} footer={<><button disabled={!!busy} onClick={()=>edit(null)}>取消</button><button className="ssprimary" disabled={!!busy || !editor.local.trim() || !editor.remote.trim()} onClick={()=>{
       const a={host,session,local:editor.local.trim(),remote:editor.remote.trim()}
-      if(!/^(?:[a-z]:[\\/]|\\\\[^\\]+\\)/i.test(a.local)||!a.remote.startsWith('/')){setStatus('请输入完整的本机和远端绝对路径');return}
+      const localAbsolute = /Mac/.test(navigator.platform) ? a.local.startsWith('/') : /^(?:[a-z]:[\\/]|\\\\[^\\]+\\)/i.test(a.local)
+      if(!localAbsolute||!a.remote.startsWith('/')){setStatus('请输入完整的本机和远端绝对路径');return}
       save(s=>({...activate(s,a,bookmark?.id),workspaces:s.workspaces.map(w=>w.id===bookmark?.id?{...w,...a}:w)}));edit(null);setStatus('')
     }}>保存目录</button></>}>
       <label>本机<input value={editor.local} onChange={e=>edit({...editor,local:e.target.value})}/></label><button disabled={!!busy} onClick={()=>void run('选择本机目录',async()=>{const p=await window.ttmux.workbench.folder();if(p)edit({...editor,local:p})})}>选择文件夹…</button>

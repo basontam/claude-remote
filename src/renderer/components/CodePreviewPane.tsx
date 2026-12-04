@@ -126,6 +126,16 @@ export default function CodePreviewPane({
   const searchInputRef = useRef<HTMLInputElement>(null)
   const jumpInputRef = useRef<HTMLInputElement>(null)
   const rowRefs = useRef(new Map<number, HTMLDivElement>())
+  const shortcutModifier = document.documentElement.dataset.platform === 'mac' ? '⌘' : 'Ctrl+'
+
+  // The macOS Edit menu can consume ⌘F before the renderer receives keydown.
+  useEffect(() => window.ttmux?.menu?.on('menu:find', () => {
+    const editor = rootRef.current
+    const owner = editor?.closest('.chat-asset') ?? editor
+    if (!owner?.contains(document.activeElement)) return
+    searchInputRef.current?.focus()
+    searchInputRef.current?.select()
+  }), [])
 
   useEffect(() => {
     if (targetLine && targetLine > 0) setActiveLine(targetLine)
@@ -318,7 +328,7 @@ export default function CodePreviewPane({
               ref={searchInputRef}
               type="text"
               aria-label="在代码中搜索"
-              placeholder="搜索 (Ctrl+F)"
+              placeholder={`搜索 (${shortcutModifier}F)`}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               onKeyDown={e => {
@@ -497,7 +507,7 @@ export default function CodePreviewPane({
             <button
               type="button"
               className="fp-status-btn"
-              title="点击或按 Ctrl+G 跳转到指定行"
+              title={`点击或按 ${shortcutModifier}G 跳转到指定行`}
               onClick={() => {
                 setJumpValue(String(activeLine))
                 setJumpOpen(true)

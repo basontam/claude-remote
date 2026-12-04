@@ -28,6 +28,7 @@ function resource(path: string) {
 
 function mutagenData(){
   if(process.env.MUTAGEN_DATA_DIRECTORY)return process.env.MUTAGEN_DATA_DIRECTORY
+  if (process.platform === 'darwin') return join(app.getPath('userData'),'mutagen')
   const legacy=join(homedir(),'.mutagen')
   return existsSync(join(legacy,'sessions'))?legacy:join(app.getPath('userData'),'mutagen')
 }
@@ -48,7 +49,7 @@ function run(file: string, args: string[], input: string, line?: (s: string) => 
 }
 
 export async function textHashPolicy(host:string,path:string):Promise<boolean>{
-  const raw=await run(resource('engine/Workbench.Engine.exe'),[],JSON.stringify({host,path,op:'file-hash-policy'}))
+  const raw=await run(resource(process.platform === 'darwin' ? 'engine/Workbench.Engine' : 'engine/Workbench.Engine.exe'),[],JSON.stringify({host,path,op:'file-hash-policy'}))
   const result=raw.trim().split('\n').map(line=>JSON.parse(line)).find(row=>row.type==='result')
   if(typeof result?.data!=='boolean')throw Error('无法确认当前同步规则')
   return result.data
@@ -62,8 +63,8 @@ export const syncInProgress = () => activeTargets.active
 async function engineRequest<T>(request:Record<string,unknown>, progress?:(data:unknown)=>void):Promise<T>{
   let result:T|undefined, failure=''
   try{
-    await run(resource('engine/Workbench.Engine.exe'),[],JSON.stringify({
-      ...request,mutagen:existsSync(join(mutagenData(),'sessions'))?resource('mutagen/mutagen.exe'):undefined,
+    await run(resource(process.platform === 'darwin' ? 'engine/Workbench.Engine' : 'engine/Workbench.Engine.exe'),[],JSON.stringify({
+      ...request,mutagen:existsSync(join(mutagenData(),'sessions'))?resource(process.platform === 'darwin' ? 'mutagen/mutagen' : 'mutagen/mutagen.exe'):undefined,
       database:join(app.getPath('userData'),'sync-state.db')
     }),line=>{
       try{
@@ -155,6 +156,7 @@ export function registerWorkbench(guard:(e:IpcMainInvokeEvent)=>void) {
   })
   ipcMain.handle('workbench:legacy',e=>{
     guard(e)
+    if (process.platform === 'darwin') return null
     return readPreviousWorkspace(process.env.APPDATA || app.getPath('appData'),process.env.LOCALAPPDATA || app.getPath('appData'))
   })
   ipcMain.handle('workbench:cancel',(e,key:string)=>{
@@ -252,8 +254,8 @@ export function registerWorkbench(guard:(e:IpcMainInvokeEvent)=>void) {
         mkdirSync(cancelDir,{recursive:true})
         cancellations.set(request.key,cancelPath)
       }
-      const executable=loadConfig().ttmuxExecutable || process.execPath
-      if(op==='resume' && (!existsSync(executable) || !/\.exe$/i.test(executable)))throw Error('请在设置中重新选择 Claude Remote 程序')
+      const executable=process.platform === 'darwin' ? process.execPath : loadConfig().ttmuxExecutable || process.execPath
+      if(op==='resume' && (!existsSync(executable) || (process.platform === 'win32' && !/\.exe$/i.test(executable))))throw Error('请在设置中重新选择 Claude Remote 程序')
       return await engineRequest({
         ...request,configDir:loadConfig().claudeConfigDirs?.[host],cancelPath,
         pipe:executable===process.execPath?workbenchPipe:'ttmux',executable

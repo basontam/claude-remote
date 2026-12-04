@@ -1,0 +1,68 @@
+:root[data-platform=mac] {
+  --desk-titlebar-height: 52px;
+  --mac-font: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --mac-material: color-mix(in srgb, var(--desk-side) 35%, transparent);
+  --mac-selection: color-mix(in srgb, #087afa 12%, var(--desk-side));
+  --mac-outline: color-mix(in srgb, var(--desk-ink) 11%, transparent);
+}
+/* One tint covers the chrome, sidebar and the exposed area outside the rounded pane. */
+[data-platform=mac] #root { background: var(--mac-material); }
+[data-platform=mac] body, [data-platform=mac] #root > .bg-term-bg,
+[data-platform=mac] .terminal-shell, [data-platform=mac] .wb {
+  background: transparent;
+  font-family: var(--mac-font);
+}
+[data-platform=mac] .desk-chrome {
+  padding: 0 17px 0 90px; gap: 8px;
+  background: transparent; border: none; font-family: var(--mac-font);
+}
+[data-platform=mac] .desk-mark { width: 22px; height: 22px; }
+[data-platform=mac] .desk-chrome strong { font-size: 14px; font-weight: 600; }
+[data-platform=mac] .mac-connect {
+  display: inline-flex; align-items: center; gap: 3px; padding: 4px 12px;
+  border-radius: 20px; border: 1px solid var(--mac-outline);
+  background: color-mix(in srgb, var(--desk-plane) 63%, transparent); font-size: 12px;
+}
+[data-platform=mac] .mac-connect:hover { background: var(--desk-selected); }
+[data-platform=mac] :is(.terminal-nav, .workbench-rail, .wb > aside) {
+  background: transparent; border: none;
+}
+[data-platform=mac] :is(.terminal-main, .wbbody) {
+  background: var(--desk-plane); border-radius: 13px 0 0 0;
+  border: 1px solid var(--mac-outline); border-right: none; border-bottom: none; overflow: hidden;
+}
+[data-platform=mac] .wbbody { overflow: auto; }
+[data-platform=mac] :is(.terminal-nav, .wb > aside) { width: clamp(212px, 19vw, 252px); --nav-inset: 12px; }
+[data-platform=mac] :is(.terminal-nav .nav-scroll, .wbnav-scroll) { padding-inline: var(--nav-inset, 12px); scrollbar-gutter: stable; }
+[data-platform=mac] .wb > aside { gap: 0; }
+[data-platform=mac] .wbnav-scroll { padding-top: 17px; }
+[data-platform=mac] .wbnav-scroll .workspace-heading { margin-bottom: 3px; }
+[data-platform=mac] .wbnav-scroll .workspace-heading small { font-size: 11px; line-height: 18px; }
+[data-platform=mac] .wb .ssworkspace { min-height: 0; padding-block: 5px 0; gap: 9px; }
+[data-platform=mac] .wb .ssworkspace > svg:first-child { align-self: flex-start; margin: 0; }
+[data-platform=mac] .workbench-rail { padding-bottom: 0; }
+[data-platform=mac] .workbench-rail-theme {
+  height: var(--workbench-foot-height); padding-top: 1px; align-content: center;
+}
+[data-platform=mac] .terminal-page .composer-tools.session-control-tools { font-family: var(--mac-font); }
+[data-platform=mac] .terminal-actions { gap: 3px; }
+[data-platform=mac] .workbench-product-row { border: none; padding-inline: 10px var(--nav-inset, 10px); }
+[data-platform=mac] .workbench-products {
+  display: inline-flex; padding: 2px; border-radius: 9px;
+  background: color-mix(in srgb, var(--desk-ink) 7%, transparent);
+}
+[data-platform=mac] .workbench-products button { border-radius: 7px; padding: 3px 9px; font-size: 12px; }
+[data-platform=mac] .workbench-products button[aria-pressed=true] { background: var(--desk-plane); box-shadow: 0 1px 3px #0002; }
+[data-platform=mac] .workbench-products button::after { display: none; }
+[data-platform=mac] :is(.session-row[data-active=true], .wb aside button.active) {
+  background: var(--mac-selection); border-radius: 8px;
+}
+[data-platform=mac] :is(.nav-tool, .session-row, .terminal-actions button) { border-radius: 8px; }
+[data-platform=mac] .nav-scroll h2 { font-size: 11px; }
+@container terminal-sidebar (max-width: 190px) {
+  [data-platform=mac] .terminal-nav > .workbench-product-row { padding-inline-start: 4px; }
+  [data-platform=mac] .terminal-nav .workbench-products button { padding-inline: 2px; font-size: 11px; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root[data-platform=mac] { --mac-material: var(--desk-side); }
+}

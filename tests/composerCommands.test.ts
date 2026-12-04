@@ -91,6 +91,19 @@ describe('composerCommands catalog & classification', () => {
     expect(matchedSlash[0]?.command).toBe('/superpowers:brainstorming')
   })
 
+  it('preserves built-in confirmation and receipts when remote entries share their names', () => {
+    const remote = sanitizeRemoteCommandCatalog({
+      skills: [{ name: 'EXIT' }, { name: 'status' }],
+      commands: [{ name: 'quit' }, { name: 'RESUME' }],
+    })
+    const catalog = buildSlashCatalog(remote)
+    for (const command of ['/exit', '/quit', '/resume']) {
+      expect(catalog.filter(entry => entry.command.toLowerCase() === command)).toHaveLength(1)
+      expect(classifySubmittedSlash(command, remote)).toMatchObject({ behavior: 'guarded' })
+    }
+    expect(classifySubmittedSlash('/status', remote)).toMatchObject({ behavior: 'receipt' })
+  })
+
   it('classifies A/B/C/D/Guarded slash commands accurately and ignores file paths', () => {
     expect(classifySubmittedSlash('/model', SAMPLE_REMOTE)).toMatchObject({ behavior: 'control', controlTarget: 'model' })
     expect(classifySubmittedSlash('/model sonnet', SAMPLE_REMOTE)).toMatchObject({ behavior: 'exec', command: '/model', args: 'sonnet' })
@@ -186,6 +199,8 @@ describe('extractCommandReceiptFromLines', () => {
       '  opus-4-6 · ctx 11%',
     ]
     expect(extractCommandReceiptFromLines(screen1, footerOnlyChange, '/cost')).toBeNull()
+    const scrolled = [...screen1.slice(1), 'unrelated output']
+    expect(extractCommandReceiptFromLines(screen1, scrolled, '/cost')).toBeNull()
 
     const screen2Updated = [
       'newer output',

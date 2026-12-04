@@ -3,7 +3,8 @@ import brandIcon from '../../../resources/icon-64.png?url'
 import { useAppUpdater } from '../utils/useAppUpdater'
 import './TerminalWorkbench.css'
 
-export default function TitleBar() {
+export default function TitleBar({onConnect}: {onConnect: () => void}) {
+  const mac = /Mac/.test(navigator.platform)
   const updater = useAppUpdater()
   const showUpdatePill = !updater.dismissed && (
     updater.status === 'available' ||
@@ -50,11 +51,13 @@ export default function TitleBar() {
           {updater.status === 'installing' && '正在静默更新…'}
         </button>
       )}
-      <div className="window-actions">
+      {mac ? <button className="mac-connect" onClick={onConnect}>
+        <span aria-hidden="true">＋</span> 连接主机
+      </button> : <div className="window-actions">
         <button aria-label="最小化" onClick={()=>window.ttmux.window.minimize()}>−</button>
         <button aria-label="最大化或还原" onClick={()=>window.ttmux.window.maximize()}>□</button>
         <button aria-label="关闭窗口" onClick={()=>window.ttmux.window.close()}>×</button>
-      </div>
+      </div>}
     </div>
   </header>
 }

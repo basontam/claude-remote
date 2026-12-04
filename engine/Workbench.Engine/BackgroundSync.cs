@@ -13,7 +13,7 @@ internal static partial class Program
 {
     static Guid PairId(string host,string local,string remote) => new(SHA256.HashData(
         Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new[]{host.ToLowerInvariant(),
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(local)).ToUpperInvariant(),remote.TrimEnd('/')})))[..16]);
+            OperatingSystem.IsWindows() ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(local)).ToUpperInvariant() : Path.TrimEndingDirectorySeparator(Path.GetFullPath(local)).Normalize(),remote.TrimEnd('/')})))[..16]);
 
     static string? Stamp(Entry? entry) => entry switch
     {

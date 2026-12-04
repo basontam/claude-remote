@@ -22,7 +22,7 @@ export class ActiveSyncTargets {
   private readonly keys=new Set<string>()
   get active(){return this.keys.size>0}
   take(host:string,local:string,remote:string){
-    const keys=['local:'+win32.resolve(local).toLowerCase(),JSON.stringify([host,posix.resolve('/',remote)])]
+    const keys=['local:'+(process.platform === 'darwin' && local.startsWith('/') ? posix.resolve(local).normalize('NFC').toLowerCase() : win32.resolve(local).toLowerCase()),JSON.stringify([host,posix.resolve('/',remote)])]
     if(keys.some(key=>this.keys.has(key)))return
     for(const key of keys)this.keys.add(key)
     return ()=>{for(const key of keys)this.keys.delete(key)}

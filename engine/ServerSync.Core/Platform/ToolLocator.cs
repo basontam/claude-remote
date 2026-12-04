@@ -132,6 +132,8 @@ public static class ToolLocator
 
     public static string? FindSsh()
     {
+        if (OperatingSystem.IsMacOS()) return MacTool("ssh");
+
         var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var candidates = new List<string>
         {
@@ -174,6 +176,8 @@ public static class ToolLocator
     /// <summary>Git：Git 历史交接需要本地 Git，而不是文件级复制 .git。</summary>
     public static string? FindGit()
     {
+        if (OperatingSystem.IsMacOS()) return MacTool("git");
+
         var candidates = new List<string>();
         candidates.AddRange(FromPath("git.exe"));
         candidates.Add(@"C:\Program Files\Git\cmd\git.exe");
@@ -188,6 +192,8 @@ public static class ToolLocator
     /// <summary>scp：用于传输 Git bundle，保留完整对象库和引用。</summary>
     public static string? FindScp()
     {
+        if (OperatingSystem.IsMacOS()) return MacTool("scp");
+
         var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var candidates = new List<string>
         {
@@ -203,6 +209,8 @@ public static class ToolLocator
     /// <summary>本地 tar：优先系统 bsdtar，回退 Git 自带。</summary>
     public static string? FindTar()
     {
+        if (OperatingSystem.IsMacOS()) return MacTool("tar");
+
         var win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         var candidates = new List<string>
         {
@@ -218,6 +226,8 @@ public static class ToolLocator
     /// <summary>rsync：当前环境通常没有。找到才允许启用，我们不分发它（GPLv3）。</summary>
     public static string? FindRsync()
     {
+        if (OperatingSystem.IsMacOS()) return MacTool("rsync");
+
         var candidates = new List<string>();
         candidates.AddRange(FromPath("rsync.exe"));
 
@@ -228,6 +238,12 @@ public static class ToolLocator
 
         return candidates.FirstOrDefault(IsUsable);
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("macos")]
+    private static string? MacTool(string name) =>
+        FromPath(name).Append("/usr/bin/" + name).FirstOrDefault(path =>
+            Path.IsPathFullyQualified(path) && File.Exists(path) &&
+            (File.GetUnixFileMode(path) & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0);
 
     private static IEnumerable<string> FromPath(string exeName)
     {

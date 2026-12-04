@@ -146,7 +146,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
                     held.Push(HoldDirectory(dir.FullName));
                 }
                 RequireEmptyLocalTarget(target,rules);
-                if (!CreateDirectoryW(stage,IntPtr.Zero)) throw new IOException("无法独占创建本地首包暂存目录");
+                if (!(OperatingSystem.IsMacOS() ? MacDirectory.CreateChild(held.Peek(), stageName) : CreateDirectoryW(stage,IntPtr.Zero))) throw new IOException("无法独占创建本地首包暂存目录");
                 stageLock = HoldDirectory(stage);
                 created = true;
             }
@@ -248,7 +248,8 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
                 {
                     ct.ThrowIfCancellationRequested();
                     var dest = Path.Combine(target,Path.GetFileName(path));
-                    if (Directory.Exists(path)) Directory.Move(path,dest);
+                    if (OperatingSystem.IsMacOS()) MacDirectory.Publish(stageLock!, held.Peek(), Path.GetFileName(path));
+                    else if (Directory.Exists(path)) Directory.Move(path,dest);
                     else File.Move(path,dest,overwrite:false);
                 }
             }
@@ -278,6 +279,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
                 if (created && !upload)
                 {
                     // 固定暂存根直到清空。释放句柄后只移除空目录，不能递归误删同名替换物。
+                    if (OperatingSystem.IsMacOS()) MacDirectory.CheckPath(stageLock!, stage);
                     foreach (var item in Directory.EnumerateFileSystemEntries(stage))
                     {
                         if (Directory.Exists(item)) DeleteDirectory(item);
@@ -347,6 +349,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
     private static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
     private static SafeFileHandle HoldDirectory(string path)
     {
+        if (OperatingSystem.IsMacOS()) return MacDirectory.Open(path);
         var handle=CreateFileW(path,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         if (!handle.IsInvalid && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0) return handle;
         handle.Dispose();

@@ -1,5 +1,6 @@
 import { BrowserWindow, dialog, desktopCapturer, screen, app, clipboard, nativeImage, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createHash,randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createReadStream } from 'node:fs'
@@ -69,8 +70,19 @@ export function registerAttachments(guard:(e:IpcMainInvokeEvent)=>void,origin:(i
       const value=item && await item.getType(type)
       return value && 'arrayBuffer' in value?Buffer.from(await value.arrayBuffer()):Buffer.alloc(0)
     }
-    const drop=await bytes('CF_HDROP')
     let files:string[]=[]
+    if (process.platform === 'darwin') {
+      for (const item of items) {
+        const type = item.types.find(t => t === 'text/uri-list' || t === 'electron application/osclipboard;format="public.file-url"')
+        if (!type) continue
+        const value = await item.getType(type)
+        const text = await value.text()
+        for (const uri of text.split(/\r?\n/)) {
+          try { if (uri.startsWith('file:')) files.push(fileURLToPath(uri)) } catch { /* Ignore non-local file URLs. */ }
+        }
+      }
+    }
+    const drop=await bytes('CF_HDROP')
     if(drop.length>=20 && drop.readUInt32LE(16)!==0){
       const offset=drop.readUInt32LE(0)
       if(offset>=20 && offset<drop.length)files=drop.subarray(offset).toString('utf16le').split('\0').filter(Boolean)

@@ -1,6 +1,7 @@
 // Electron 主进程 — 窗口管理 + PTY 进程池
 import { app, BrowserWindow, nativeTheme, ipcMain, shell, Notification, webContents, nativeImage, dialog, powerMonitor } from 'electron'
 import { requestSessionFlush } from './sessionFlush'
+import { completeMacUpdateStartup } from './macUpdateInstall'
 import { promises as rawFs } from 'original-fs'
 import { configureAppIdentity, WINDOWS_APP_ID } from './appIdentity'
 import { offerFirstRunInstall } from './firstRunInstall'
@@ -31,8 +32,8 @@ import { quotaSample } from '../shared/sessionControls'
 import { setupVaultIPC } from './vault'
 import { setupUrlDetectorIPC } from './urlDetector'
 import { buildAppMenu, loadRecent, addRecent, clearRecent } from './appMenu'
-import { setupAutoUpdater, stopAutoUpdater } from './updater'
-import { createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
+import { macTerminalsIdle, setupAutoUpdater, settleMacUpdate, stopAutoUpdater } from './updater'
+import { applyBallSettingsFromConfig, createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
 import { setupQuakeHotkey, teardownQuakeHotkey } from './hotkey'
 import { mlog, logRendererFailure } from './log'
 import { buildInstallCommand } from './usageRelay'
@@ -57,6 +58,7 @@ app.on('before-quit', event => {
   void (async () => {
     try {
       await installInFlight
+      await settleMacUpdate()
       await requestSessionFlush(win.webContents)
     } catch (error) {
       console.error('[Session] 退出前保存失败:', error)
@@ -91,6 +93,7 @@ app.on('will-quit', () => {
 
 // PTY 实例池
 const ptyProcesses = new Map<number, pty.IPty>()
+const launchedShells = new WeakMap<pty.IPty,string>()
 let nextPtyId = 1
 const remotes = new Map<number, RemoteAttach>()
 const remotePaneIds = new Map<number, number>()
@@ -335,11 +338,16 @@ function createWindow(): BrowserWindow {
     title: app.getName(),
     frame:process.platform!=='win32',
     autoHideMenuBar:process.platform==='win32',
-    width: 1400,
-    height: 900,
+    ...(process.platform === 'darwin' && {
+      titleBarStyle: 'hiddenInset' as const,
+      trafficLightPosition: { x: 18, y: 19 },
+      transparent: true,
+    }),
+    width: process.platform === 'darwin' ? 1180 : 1400,
+    height: process.platform === 'darwin' ? 760 : 900,
     minWidth: 800,
     minHeight: 500,
-    backgroundColor: dark?'#19191a':'#ffffff',
+    backgroundColor: process.platform === 'darwin' ? '#00000000' : dark?'#19191a':'#ffffff',
     icon: windowIcon,
     // 首帧绘制完成后再显示，避免启动期间先弹出纯白窗口。
     show: false,
@@ -350,6 +358,18 @@ function createWindow(): BrowserWindow {
       webviewTag: true,
     },
   })
+
+  if (process.platform === 'darwin') {
+    win.setWindowButtonVisibility(true)
+    try {
+      const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist')
+      const glass = require(join(resources, 'macos', 'glass.node'))
+      if (!glass(win.getNativeWindowHandle())) throw Error('AppKit window unavailable')
+    } catch (error) {
+      console.warn('Native glass unavailable', error)
+      win.setVibrancy('sidebar')
+    }
+  }
 
   win.webContents.on('did-navigate', () => win.webContents.setIgnoreMenuShortcuts(false))
   win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
@@ -451,12 +471,12 @@ ipcMain.handle('completion:getCommands', async () => {
 ipcMain.handle('recent:list', () => loadRecent())
 ipcMain.handle('recent:add', (_e, folderPath: string) => {
   const list = addRecent(folderPath)
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
   return list
 })
 ipcMain.handle('recent:clear', () => {
   clearRecent()
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
   return []
 })
 
@@ -534,6 +554,7 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
     })
 
     ptyProcesses.set(id, proc)
+    if (process.platform === 'darwin') launchedShells.set(proc, shellPath)
     mlog('PTY', `#${id} spawned, PID: ${proc.pid}`)
 
     const report = directoryReporter(path => {
@@ -560,7 +581,7 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
       ptyProcesses.delete(id)
     })
 
-    return { id, pid: proc.pid, cwd: effectiveCwd, cwdFallback }
+    return { id, pid: proc.pid, cwd: effectiveCwd, cwdFallback, shellName: process.platform === 'darwin' ? parse(shellPath).base : undefined }
   } catch (err: any) {
     console.error(`[PTY] Failed to create:`, err.message)
     throw err
@@ -714,9 +735,13 @@ setupRemoteFiles(async (id,key) => {
 ipcMain.handle('remote:status', (e,id:number) => {requireWorkspaceWindow(e); return remotes.get(id)?.status})
 ipcMain.handle('remote:retry', (e,id:number) => {requireWorkspaceWindow(e); remotes.get(id)?.request(true)})
 ipcMain.handle('remote:continue', (e,id:number,hostDirectory?:string) => {requireWorkspaceWindow(e); remotes.get(id)?.requestContinue(hostDirectory)})
-ipcMain.handle('remote:reclaim', (e,id:number,hostDirectory?:string) => {
+ipcMain.handle('remote:reclaim', (e,id:number,expectedPid:number,hostDirectory?:string) => {
   requireWorkspaceWindow(e)
-  return remotes.get(id)?.reclaimAndContinue(hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+  return remotes.get(id)?.reclaimAndContinue(expectedPid,hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+})
+ipcMain.handle('remote:resolve-conflict', (e,id:number,keepPid:number,terminatePids:number[],hostDirectory?:string) => {
+  requireWorkspaceWindow(e)
+  return remotes.get(id)?.resolveConflictAndContinue(keepPid,terminatePids,hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
 })
 ipcMain.handle('remote:warmup', (e, host: string) => {
   requireWorkspaceWindow(e)
@@ -773,7 +798,7 @@ app.once('will-quit', closeAllHostWorkers)
 // V6-2：终端滚动缓冲的落盘/读取 IPC
 setupSessionBufferIPC()
 setupSmartPaste()
-setupConfigIPC()
+setupConfigIPC(applyBallSettingsFromConfig)
 setupCustomCommandsIPC()
 setupClaudeTeamsIPC()
 setupClaudeMonitorIPC()
@@ -848,8 +873,17 @@ ipcMain.handle('notify:setPanes', (e, panes: NotificationPane[]) => {
   // 否则新建 workspace 的文件树/预览会被 H-1 校验拦住
   refreshAllowedRoots()
 })
-ipcMain.handle('session:load', () => {
-  return loadSession()
+ipcMain.handle('session:load', event => {
+  const session = loadSession()
+  const win = getMainWindowSafe()
+  if (process.platform === 'darwin' && win && event.sender === win.webContents) {
+    void completeMacUpdateStartup().then(recovered => {
+      if (recovered && !win.isDestroyed()) void dialog.showMessageBox(win, {
+        type: 'warning', message: '新版未能完成启动，已恢复原版本。', buttons: ['好'],
+      })
+    }).catch(error => console.warn('无法确认更新启动状态', error))
+  }
+  return session
 })
 
 // ─── 应用生命周期 ───
@@ -863,9 +897,10 @@ app.whenReady().then(() => {
   const win = createWindow()
 
   // 构建应用菜单 (File / Edit / View / Window / Help)
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
 
   // ─── 自动更新检测 ───
+  const mac = process.platform === 'darwin'
   setupAutoUpdater(
     getMainWindowSafe,
     async (force?: boolean) => {
@@ -873,13 +908,25 @@ app.whenReady().then(() => {
       if (!host || isQuitting || savingBeforeQuit || installInFlight) return false
       if (!force) {
         if (syncInProgress() || uploadingAttachments()) return false
-        for (const [id, proc] of ptyProcesses) {
-          if (!remotes.has(id) && await hasWindowsDescendant(proc.pid, r => !/^conhost\.exe$/i.test(r.Name || ''))) return false
+        const localShells = [...ptyProcesses].filter(([id]) => !remotes.has(id)).map(([,proc]) => proc)
+        if (mac && localShells.length) {
+          const output = await runProcessCommand('/bin/ps', ['-axww', '-o', 'pid=,ppid=,stat=,comm='], 3000)
+          const expected = new Map(localShells.map(proc => [proc.pid, launchedShells.get(proc)]))
+          if (!macTerminalsIdle(output, expected)) return false
+        } else if (!mac) {
+          for (const proc of localShells) {
+            if (await hasWindowsDescendant(proc.pid,r=>!/^conhost\.exe$/i.test(r.Name || ''))) return false
+          }
         }
       }
       await requestSessionFlush(host.webContents)
       return !isQuitting && !savingBeforeQuit && (!!force || (!syncInProgress() && !uploadingAttachments()))
     },
+    mac ? { arch:process.arch, quit() {
+      // 原生助手已经就绪，上面的最后一次保存已获确认。
+      isQuitting = true
+      app.quit()
+    } } : undefined,
     requireWorkspaceWindow,
   )
 
@@ -956,7 +1003,7 @@ app.whenReady().then(() => {
 
   // 创建悬浮球
   try {
-    createFloatingBall(() => getMainWindowSafe())
+    createFloatingBall(() => getMainWindowSafe(), () => isQuitting)
   } catch (e: any) {
     console.warn('FloatingBall creation failed:', e.message)
   }
@@ -992,5 +1039,7 @@ function getDefaultShell(): string {
     if (pwsh) return pwsh
     return process.env.COMSPEC || 'cmd.exe'
   }
-  return process.env.SHELL || '/bin/bash'
+  const selected = loadConfig().shell
+  if (process.platform === 'darwin' && ['/bin/zsh','/bin/bash'].includes(selected)) return selected
+  return process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash')
 }

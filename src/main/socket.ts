@@ -3,6 +3,9 @@ import { createServer, Server, Socket } from 'net'
 import { BrowserWindow, app } from 'electron'
 import { mlog } from './log'
 import { randomUUID } from 'node:crypto'
+import { mkdtempSync, rmdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { issueLaunchTicket } from './remoteAttach'
 
 const PIPE_NAME = '\\\\.\\pipe\\ttmux'
@@ -19,14 +22,19 @@ export interface SocketResponse {
   error?: { code: number; message: string }
 }
 
-export const workbenchPipe='ttmux-workbench-'+randomUUID()
+let socketDirectory: string | undefined
+export let workbenchPipe = 'ttmux-workbench-'+randomUUID()
 let privateServer:Server|null=null
 let server: Server | null = null
 let nextRequestId = 1
 const pendingRequests = new Map<number, (response: any) => void>()
 
 export function startSocketServer(getMainWindow: () => BrowserWindow | null) {
-  if (server) return
+  if (server || privateServer) return
+  if (process.platform === 'darwin') {
+    socketDirectory = mkdtempSync(join(tmpdir(), 'claude-remote-'))
+    workbenchPipe = join(socketDirectory, 'workbench')
+  }
 
   const accept=(socket:Socket)=>{
     mlog('Socket', 'Client connected')
@@ -64,7 +72,8 @@ export function startSocketServer(getMainWindow: () => BrowserWindow | null) {
   }
   privateServer=createServer(accept)
   privateServer.on('error',err=>console.error('工作台会话通道出错',err.message))
-  privateServer.listen(PIPE_NAME.replace(/ttmux$/,workbenchPipe))
+  privateServer.listen(socketDirectory ? workbenchPipe : PIPE_NAME.replace(/ttmux$/,workbenchPipe))
+  if (socketDirectory) return
   server=createServer(accept)
   server.listen(PIPE_NAME, () => {
     mlog('Socket', `Listening on ${PIPE_NAME}`)
@@ -76,7 +85,8 @@ export function startSocketServer(getMainWindow: () => BrowserWindow | null) {
 }
 
 export function stopSocketServer() {
-  privateServer?.close();privateServer=null
+  privateServer?.close(() => { if (socketDirectory) { try { rmdirSync(socketDirectory) } catch {} } })
+  privateServer=null
   if (server) {
     server.close()
     server = null

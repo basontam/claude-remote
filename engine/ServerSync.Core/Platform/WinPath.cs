@@ -39,7 +39,8 @@ public static partial class WinPath
         var root = NormalizeForCompare(localRoot);
         var full = NormalizeForCompare(localFullPath);
 
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.Equals(root, comparison) && !full.StartsWith(root + "/", comparison))
         {
             throw new ArgumentException(
                 $"路径不在同步根内。root={localRoot}, path={localFullPath}",
@@ -64,6 +65,8 @@ public static partial class WinPath
     public static string ToLocal(string localRoot, string relativePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(localRoot);
+
+        if (OperatingSystem.IsMacOS()) return Path.Combine(localRoot, Normalize(relativePath));
 
         var root = localRoot.Replace('/', '\\').TrimEnd('\\');
         var rel = Normalize(relativePath).TrimStart('/').Replace('/', '\\');
@@ -136,6 +139,12 @@ public static partial class WinPath
             return null;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            if (relativePath.StartsWith('/') || relativePath.Split('/').Contains("..") || relativePath.Any(char.IsControl))
+                return PathIssue.InvalidChar;
+            return null;
+        }
         var normalized = Normalize(relativePath);
         var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
 
@@ -193,6 +202,8 @@ public static partial class WinPath
             return string.Empty;
         }
 
+        if (OperatingSystem.IsMacOS() && path.Contains((char)92))
+            throw new IOException("同步路径含有协议不支持的反斜杠：" + path);
         var unified = path.Replace('\\', '/');
         var parts = unified.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var stack = new List<string>(parts.Length);
@@ -228,6 +239,8 @@ public static partial class WinPath
 
     private static string NormalizeForCompare(string absolutePath)
     {
+        if (OperatingSystem.IsMacOS() && absolutePath.Contains((char)92))
+            throw new IOException("同步路径含有协议不支持的反斜杠：" + absolutePath);
         var p = absolutePath.Replace('\\', '/').TrimEnd('/');
         return p.IsNormalized(NormalizationForm.FormC)
             ? p

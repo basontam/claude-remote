@@ -54,13 +54,7 @@ export function clearRecent() {
   saveRecent([])
 }
 
-function sendToRenderer(channel: string, ...args: any[]) {
-  const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
-  win?.webContents.send(channel, ...args)
-}
-
-async function openFolderDialog(): Promise<string | null> {
-  const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+async function openFolderDialog(win: BrowserWindow | null): Promise<string | null> {
   if (!win) return null
   const result = await dialog.showOpenDialog(win, {
     properties: ['openDirectory'],
@@ -70,7 +64,8 @@ async function openFolderDialog(): Promise<string | null> {
   return result.filePaths[0]
 }
 
-export function buildAppMenu() {
+export function buildAppMenu(getWorkspaceWindow: () => BrowserWindow | null) {
+  const sendToRenderer = (channel: string, ...args: unknown[]) => getWorkspaceWindow()?.webContents.send(channel, ...args)
   const recent = loadRecent()
 
   const recentSubmenu: MenuItemConstructorOptions[] = recent.length
@@ -80,7 +75,7 @@ export function buildAppMenu() {
           click: () => {
             addRecent(r.path)
             sendToRenderer('menu:open-recent', r.path)
-            buildAppMenu() // 重建菜单刷新顺序
+            buildAppMenu(getWorkspaceWindow) // 重建菜单刷新顺序
           },
         })),
         { type: 'separator' as const },
@@ -88,13 +83,23 @@ export function buildAppMenu() {
           label: 'Clear Recent',
           click: () => {
             clearRecent()
-            buildAppMenu()
+            buildAppMenu(getWorkspaceWindow)
           },
         },
       ]
     : [{ label: 'No Recent Folders', enabled: false }]
 
+  const mac = process.platform === 'darwin'
+  const preferences: MenuItemConstructorOptions = {
+    label: mac ? '设置…' : 'Settings', accelerator: 'CmdOrCtrl+,',
+    click: () => sendToRenderer('menu:settings'),
+  }
   const template: MenuItemConstructorOptions[] = [
+    ...(mac ? [{ label: app.getName(), submenu: [
+      { role: 'about' }, { type: 'separator' }, preferences, { type: 'separator' },
+      { role: 'services' }, { type: 'separator' }, { role: 'hide' },
+      { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' },
+    ] } as MenuItemConstructorOptions] : []),
     {
       label: 'File',
       submenu: [
@@ -108,11 +113,11 @@ export function buildAppMenu() {
           label: 'Open Folder...',
           accelerator: 'CmdOrCtrl+O',
           click: async () => {
-            const folder = await openFolderDialog()
+            const folder = await openFolderDialog(getWorkspaceWindow())
             if (folder) {
               addRecent(folder)
               sendToRenderer('menu:open-folder', folder)
-              buildAppMenu()
+              buildAppMenu(getWorkspaceWindow)
             }
           },
         },
@@ -133,17 +138,9 @@ export function buildAppMenu() {
           click: () => sendToRenderer('menu:split-vertical'),
         },
         { type: 'separator' },
-        {
-          label: 'Settings',
-          accelerator: 'CmdOrCtrl+,',
-          click: () => sendToRenderer('menu:settings'),
-        },
-        { type: 'separator' },
-        {
-          label: 'Exit',
-          accelerator: process.platform === 'darwin' ? 'Cmd+Q' : 'Alt+F4',
-          role: 'quit',
-        },
+        ...(mac ? [] : [preferences, {type:'separator'} as const, {
+          label:'Exit', accelerator:'Alt+F4', role:'quit' as const,
+        }]),
       ],
     },
     {
@@ -240,7 +237,7 @@ export function buildAppMenu() {
                 shell.openPath(found)
               }
             } else {
-              const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+              const win = getWorkspaceWindow()
               if (win) {
                 dialog.showMessageBox(win, {
                   type: 'info',
@@ -264,7 +261,7 @@ export function buildAppMenu() {
         {
           label: `关于 ${app.getName()} v${app.getVersion()}`,
           click: () => {
-            const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]
+            const win = getWorkspaceWindow()
             if (win) {
               dialog.showMessageBox(win, {
                 type: 'info',

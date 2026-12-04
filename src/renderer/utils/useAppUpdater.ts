@@ -1,3 +1,4 @@
+import type { UpdaterState } from '../../shared/updater'
 import { useEffect, useState } from 'react'
 
 export type UpdaterStatus = 'idle' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'error'
@@ -10,6 +11,7 @@ export interface AppUpdaterSnapshot {
   releaseDate?: string
   progress: number
   error: string
+  autoCheck?: UpdaterState['autoCheck']
   justUpdated: boolean
   waitingIdle: boolean
   dismissed: boolean
@@ -45,6 +47,7 @@ function applyRemoteState(remote: Partial<AppUpdaterSnapshot> & { status?: Updat
   const status = remote.status ?? current.status
   setState({
     status,
+    autoCheck: remote.autoCheck ?? current.autoCheck,
     currentVersion: remote.currentVersion ?? current.currentVersion,
     version: remote.version,
     releaseNotes: remote.releaseNotes,

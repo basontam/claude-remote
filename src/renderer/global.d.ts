@@ -1,3 +1,4 @@
+import type { UpdaterState } from '../shared/updater'
 // 全局类型声明 — window.ttmux API（由 preload 脚本暴露）
 export {}
 import type { FileDirectory, RemoteBinding, RemoteStatus } from '../shared/remoteWorkspace'
@@ -35,9 +36,10 @@ declare global {
         status(id:number): Promise<RemoteStatus | undefined>
         retry(id:number): Promise<void>
         continueSession(id:number, hostDirectory?:string): Promise<void>
-        reclaim?(id:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        reclaim?(id:number, expectedPid:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        resolveConflict?(id:number, keepPid:number, terminatePids:number[], hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
         warmup?(host:string): Promise<void>
-        prepareNewSession?(host:string): Promise<{ directLaunch?: boolean; initialControls?: import('../shared/remoteWorkspace').InitialControls }>
+        prepareNewSession?(host:string): Promise<{ directLaunch: boolean; initialControls?: import('../shared/remoteWorkspace').InitialControls }>
         commands?(host:string, projectDir?:string, force?:boolean): Promise<import('../shared/composerCommands').RemoteCommandCatalog>
         wake(): Promise<void>
         onStatus(cb:(id:number,s:RemoteStatus)=>void): ()=>void
@@ -49,7 +51,7 @@ declare global {
         submitMessageDetailed:(target:import('../shared/sessionControls').ControlTarget,text:string,mode?:'enter'|'sendNow'|'directSteer',sequence?:string)=>
           Promise<{status:'written'|'unavailable'|'uncertain';reason?:string}>
         clearDraft?:(target:import('../shared/sessionControls').ControlTarget,lines?:number)=>Promise<boolean>
-        create: (opts: { cols: number; rows: number; cwd?: string; paneId?:number; remote?:RemoteBinding; ticket?:string; ensureDirectory?:string; freshLaunch?:{ title?:string; directory?:string } }) => Promise<{ id: number; pid: number; cwd?: string; cwdFallback?: boolean }>
+        create: (opts: { cols: number; rows: number; cwd?: string; paneId?:number; remote?:RemoteBinding; ticket?:string; ensureDirectory?:string; freshLaunch?:{ title?:string; directory?:string } }) => Promise<{ id: number; pid: number; cwd?: string; cwdFallback?: boolean; shellName?: string }>
         write: (id: number, data: string) => Promise<void>
         resize: (id: number, cols: number, rows: number) => Promise<void>
         kill: (id: number) => Promise<void>
@@ -112,6 +114,8 @@ declare global {
       config: {
         load: () => Promise<any>
         save: (config: any) => Promise<any>
+        setBallVisible: (visible: boolean) => Promise<boolean>
+        onBallVisibility: (cb: (visible: boolean) => void) => () => void
         path: () => Promise<string>
       }
       floatingBall?: {
@@ -169,12 +173,12 @@ declare global {
         on: (channel: string, cb: (...args: any[]) => void) => () => void
       }
       updater: {
-        state: () => Promise<{ status: 'idle'|'available'|'downloading'|'downloaded'|'installing'|'error'; currentVersion: string; version?: string; releaseNotes?: string; releaseDate?: string; progress?: number; error?: string; justUpdated?: boolean }>
+        state: () => Promise<UpdaterState>
         dismissUpdated: () => Promise<void>
         check: () => Promise<{ status: string; version?: string; publishedVersion?:string; message?: string }>
         download: () => Promise<{ success: boolean; error?: string }>
         install: (force?: boolean) => Promise<'busy'|'installing'|undefined>
-        onState: (cb: (state: { status: 'idle'|'available'|'downloading'|'downloaded'|'installing'|'error'; currentVersion: string; version?: string; releaseNotes?: string; releaseDate?: string; progress?: number; error?: string; justUpdated?: boolean }) => void) => () => void
+        onState: (cb: (state: UpdaterState) => void) => () => void
         onAvailable: (cb: (info: { version: string; releaseNotes: string; releaseDate: string }) => void) => () => void
         onProgress: (cb: (data: { percent: number }) => void) => () => void
         onDownloaded: (cb: (data: { path: string; version: string }) => void) => () => void

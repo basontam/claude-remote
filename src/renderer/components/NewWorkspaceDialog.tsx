@@ -5,18 +5,20 @@ import { binding, type RemoteBinding } from '../../shared/remoteWorkspace'
 interface Props {
   defaultName: string
   currentHost?: string
+  remoteOnly?: boolean
   onConfirm: (name?: string, remote?: RemoteBinding, freshLaunch?: { title?: string; directory?: string }) => void
   onCancel: () => void
 }
 
 type Preference = 'ask' | 'always' | 'never'
 
-export default function NewWorkspaceDialog({ defaultName, currentHost, onConfirm, onCancel }: Props) {
+export default function NewWorkspaceDialog({ defaultName, currentHost, remoteOnly = false, onConfirm, onCancel }: Props) {
   const [value, setValue] = useState('')
   const [host, setHost] = useState(currentHost || '')
   const [existing, setExisting] = useState(false)
   const [session, setSession] = useState('')
-  const [preference, setPreference] = useState<Preference>('ask')
+  const [savedPreference, setPreference] = useState<Preference>('ask')
+  const preference = remoteOnly ? 'always' : savedPreference
   const [choosing, setChoosing] = useState(false)
   const [remember, setRemember] = useState(false)
   const [ready, setReady] = useState(false)
@@ -81,7 +83,7 @@ export default function NewWorkspaceDialog({ defaultName, currentHost, onConfirm
       className="w-96 p-5 rounded-xl border border-border-subtle shadow-2xl bg-sidebar-bg text-text-primary text-sm"
       onClick={e => e.stopPropagation()} onKeyDown={e => { if (e.key === 'Escape') cancel() }}
       onSubmit={e => { e.preventDefault(); if (ready && !busy) submit() }}>
-      <h3 id="new-session-title" className="font-semibold text-base mb-3">{choosing ? '在远端容器中打开 Claude？' : '新建会话'}</h3>
+      <h3 id="new-session-title" className="font-semibold text-base mb-3">{remoteOnly ? '新建远端会话' : choosing ? '在远端容器中打开 Claude？' : '新建会话'}</h3>
       {choosing ? <p className="text-text-muted mb-3">为「{name}」启动新的 Claude Code 会话。</p> :
         <label>会话名称<input autoFocus value={value} maxLength={120} placeholder={defaultName} className={input} disabled={busy}
           onChange={e => setValue(e.target.value)}/></label>}

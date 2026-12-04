@@ -5,7 +5,7 @@ import AdvisorSettings from './AdvisorSettings'
 import RemoteRelaySettings from './RemoteRelaySettings'
 import StatusQuotas from './StatusQuotas'
 import brandIcon from '../../../resources/icon-64.png?url'
-import { useAppUpdater } from '../utils/useAppUpdater'
+import ClientUpdateCard from './ClientUpdateCard'
 import './SettingsPanel.css'
 
 interface CustomCommand {
@@ -95,13 +95,24 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
   useEffect(() => setPage(pageFor(section)), [section])
   const [advanced, setAdvanced] = useState(false)
   const [initial, setInitial] = useState<Config>()
-  const initialRef = useRef<Config | undefined>(undefined)
-  initialRef.current = initial
-  const [updateStatus, setUpdateStatus] = useState('')
-  const [checking, setChecking] = useState(false)
-  const updater = useAppUpdater()
+  const mac = /Mac/.test(navigator.platform)
   const [config, setConfig] = useState<Config>(DEFAULT_CONFIG)
   const [saving, setSaving] = useState(false)
+  const [ballVisible, setBallVisible] = useState(true)
+  const [changingBall, setChangingBall] = useState(false)
+  useEffect(() => window.ttmux.config.onBallVisibility(setBallVisible), [])
+  async function changeBallVisibility(visible: boolean) {
+    setChangingBall(true)
+    setError('')
+    try {
+      const saved = await window.ttmux.config.setBallVisible(visible)
+      if (saved !== visible) throw new Error()
+    } catch {
+      setError('未能更改悬浮球显示状态，请重试。')
+    } finally {
+      setChangingBall(false)
+    }
+  }
   const [error, setError] = useState('')
   const dialogRef = useRef<HTMLDialogElement>(null)
   const detailRef = useRef<HTMLDivElement>(null)
@@ -130,16 +141,10 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
   const [configuringQuota,setConfiguringQuota]=useState(false)
   useEffect(()=>window.ttmux.workbench.progress((key,p)=>{if(key==='quotaProvider')setQuotaStatus('正在下载 '+Math.round(p.completedBytes/1048576)+' MiB'+(p.totalBytes?' / '+Math.round(p.totalBytes/1048576)+' MiB':''))}),[])
 
-  useEffect(() => window.ttmux?.floatingBall?.onVisibilityChange?.((visible) => {
-    const prevVisible = initialRef.current ? initialRef.current.ballVisible !== false : true
-    setInitial(prev => prev ? { ...prev, ballVisible: visible } : prev)
-    setConfig(cur => (cur.ballVisible !== false) === prevVisible ? { ...cur, ballVisible: visible } : cur)
-  }), [])
-
   useEffect(() => {
     if (window.ttmux?.config?.load) {
       window.ttmux.config.load().then((cfg: any) => {
-        if (cfg) { const saved = { ...DEFAULT_CONFIG, ballShape:localStorage.getItem('ball-shape') === 'B' ? 'B' : 'A', ...cfg }; setInitial(saved); setConfig(saved) }
+        if (cfg) { const saved = { ...DEFAULT_CONFIG, ballShape:localStorage.getItem('ball-shape') === 'B' ? 'B' : 'A', ...cfg }; setInitial(saved); setConfig(saved); setBallVisible(cfg.ballVisible !== false) }
       }).catch(() => setError('读取设置失败，请关闭后重试。'))
     }
     // 读取当前热键状态（configured 是用户配置值，active 表示是否真的注册成功）
@@ -249,9 +254,10 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
                 className="bg-surface text-text-primary px-3 py-1.5 rounded-lg border border-border-subtle outline-none text-sm cursor-pointer"
               >
                 <option value="auto">系统默认</option>
+                {mac ? <><option value="/bin/zsh">Zsh</option><option value="/bin/bash">Bash</option></> : <>
                 <option value="pwsh">PowerShell 7+</option>
                 <option value="powershell">Windows PowerShell</option>
-                <option value="cmd">命令提示符</option>
+                <option value="cmd">命令提示符</option></>}
               </select>
             </Field>
           </Section>
@@ -265,7 +271,7 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
           </Section>
           <Section title="快捷键">
             <Field label="显示或隐藏工作台"><button onClick={()=>setAdvanced(true)}>{hotkeyInput || '未设置'}</button></Field>
-            <Field label="终端专注模式"><span>Alt + Enter</span></Field>
+            <Field label="终端专注模式"><span>{mac ? '⌥ Return' : 'Alt + Enter'}</span></Field>
           </Section>
           {extras(<>
             <Field label="新建会话时">
@@ -354,15 +360,23 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
             <Field label="已绑定目录" description="按 Claude 会话记住本机与远端目录">{link('查看目录','directories')}</Field>
             <Field label="后台同步任务" description="查看各目录的方向、运行状态和最近错误">{link('查看后台同步','background')}</Field>
           </Section>
-          {extras(<>
-          <Section title="Claude Remote 程序路径">
+          {!mac && extras(<Section title="Claude Remote 程序路径">
             <div className="flex items-center gap-3"><code className="flex-1 break-all">{config.ttmuxExecutable || '当前安装的 Claude Remote'}</code>
             <button onClick={async()=>{const path=await window.ttmux.workbench.executable();if(path)setConfig(s=>({...s,ttmuxExecutable:path}))}}>选择程序…</button>
             {config.ttmuxExecutable && <button onClick={()=>setConfig(s=>({...s,ttmuxExecutable:''}))}>恢复默认</button>}</div>
-          </Section>
-          </>)}
+          </Section>)}
         </>}
         {page==='通知与额度' && <>
+          <Section title="悬浮球">
+            <Toggle label="显示悬浮球" description="立即生效，下次启动时沿用" value={ballVisible}
+              disabled={changingBall} onChange={changeBallVisibility}/>
+            <Field label="显示样式"><select aria-label="显示样式" value={config.ballShape || 'A'} onChange={e=>setConfig({...config,ballShape:e.target.value as 'A'|'B'})}>
+              <option value="A">水位玻璃球</option><option value="B">环形</option></select></Field>
+            <Field label="悬停显示额度" description="远端 Claude、Antigravity、ChatGPT / Codex">远端 Claude 显示当前会话回传</Field>
+            <Field label="额度来源" description="查看各来源的登录状态与最近回传"><button disabled={!ballVisible} title={ballVisible ? undefined : '开启悬浮球后可查看来源'} onClick={()=>{
+              const channel=new BroadcastChannel('ttmux-ball-sources');channel.postMessage('open');channel.close()
+            }}>查看来源</button></Field>
+          </Section>
           <TokenActivityPanel key={usageHost+'|'+(usageSession||'')} host={usageHost} sid={usageSession}/>
           <Section title="远端 Claude 账户额度">
             <StatusQuotas {...(remoteQuota??{host:'',pty:null,connected:false})} showReload/>
@@ -375,15 +389,6 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
               <input type="time" aria-label="开始时间" value={config.ballDndStart || ''} onChange={e=>setConfig({...config,ballDndStart:e.target.value})}/>
               至<input type="time" aria-label="结束时间" value={config.ballDndEnd || ''} onChange={e=>setConfig({...config,ballDndEnd:e.target.value})}/>
             </div></Field>}
-          </Section>
-          <Section title="悬浮球">
-            <Toggle label="显示悬浮球" description="在桌面置顶显示上下文与审批悬浮球，关闭后重启仍保持隐藏" value={config.ballVisible !== false} onChange={v=>setConfig({...config,ballVisible:v})}/>
-            <Field label="显示样式"><select aria-label="显示样式" value={config.ballShape || 'A'} onChange={e=>setConfig({...config,ballShape:e.target.value as 'A'|'B'})}>
-              <option value="A">水位玻璃球</option><option value="B">环形</option></select></Field>
-            <Field label="悬停显示额度" description="远端 Claude、Antigravity、ChatGPT / Codex">远端 Claude 显示当前会话回传</Field>
-            <Field label="额度来源" description="查看各来源的登录状态与最近回传"><button onClick={()=>{
-              const channel=new BroadcastChannel('ttmux-ball-sources');channel.postMessage('open');channel.close()
-            }}>查看来源</button></Field>
           </Section>
           {extras(<><Toggle label="通知声音" value={config.notificationSound} onChange={v=>setConfig({...config,notificationSound:v})}/>
             <Toggle label="鼠标穿透" value={!!config.ballClickThrough} onChange={v=>setConfig({...config,ballClickThrough:v})}/>
@@ -399,51 +404,14 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
               </select>
             </Field>
           <Section title="Antigravity 额度">
-            <button disabled={configuringQuota} onClick={async()=>{setConfiguringQuota(true);setQuotaStatus('正在读取 Google 发布清单…');try{await window.ttmux.workbench.installQuotaProvider();setQuotaStatus('已完成配置，可在悬浮球查看已登录账户的额度')}catch(e){setQuotaStatus(String(e))}finally{setConfiguringQuota(false)}}}>配置官方额度客户端…</button>
-            <p role="status">{quotaStatus || '已安装 agy 时会自动读取。此按钮从 Google 下载并校验当前用户使用的客户端。'}</p>
+            {!mac && <button disabled={configuringQuota} onClick={async()=>{setConfiguringQuota(true);setQuotaStatus('正在读取 Google 发布清单…');try{await window.ttmux.workbench.installQuotaProvider();setQuotaStatus('已完成配置，可在悬浮球查看已登录账户的额度')}catch(e){setQuotaStatus(String(e))}finally{setConfiguringQuota(false)}}}>配置官方额度客户端…</button>}
+            <p role="status">{mac ? '可读取已安装且已登录的 agy 客户端。' : quotaStatus || '已安装 agy 时会自动读取。此按钮从 Google 下载并校验当前用户使用的客户端。'}</p>
           </Section>
           </>)}
         </>}
         {page==='更新' && <>
           <Section title="关于 Claude Remote">
-            <Field
-              label={updater.currentVersion ? `客户端更新（当前 v${updater.currentVersion}）` : '客户端更新'}
-              description="自动检查 GitHub 正式版。确认后在后台下载，空闲时保存会话并静默重启更新。"
-            >
-            <div style={{display:'flex',gap:8,alignItems:'center'}}>
-              {updater.version && (updater.status === 'available' || updater.status === 'downloaded' || updater.status === 'error') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (updater.status === 'downloaded') void updater.installNow(true)
-                    else void updater.startUpdate()
-                  }}
-                >
-                  {updater.status === 'downloaded' ? '立即关闭并更新' : `下载并更新至 v${updater.version}`}
-                </button>
-              )}
-              <button disabled={checking || updater.status === 'downloading' || updater.status === 'installing'} onClick={async () => {
-                setChecking(true)
-                try {
-                  const result = await window.ttmux.updater.check()
-                  setUpdateStatus(result?.status === 'up-to-date' ?
-                    result.publishedVersion && result.publishedVersion!==result.version ?
-                      '本机 v'+result.version+'，GitHub 最新正式版 v'+result.publishedVersion :
-                      '已是最新版本 v' + result.version :
-                    result?.status === 'available' ? `发现可更新版本 v${result.version}` : result?.message || '暂时无法检测更新')
-                } catch { setUpdateStatus('检测失败，请重试') }
-                finally { setChecking(false) }
-              }}>{checking ? '检测中…' : '检查更新'}</button>
-            </div>
-            </Field>
-            {updater.status === 'downloading' && <progress className="settings-update-progress" aria-label="安装包下载进度" max={100} value={updater.progress}/>}
-            <p role="status">
-              {updater.status === 'downloading' ? `正在后台下载 v${updater.version}（${updater.progress}%）`
-                : updater.status === 'installing' ? '正在静默安装更新，即将重启…'
-                : updater.status === 'error' ? updater.error
-                : updater.status === 'downloaded' ? (updater.waitingIdle ? '已下载，正在等待任务结束后重启。' : '下载完成，正在准备更新…')
-                : updateStatus}
-            </p>
+            <ClientUpdateCard/>
           </Section>
           <Section title="远端环境">
             <Field label="Claude Code" description="升级前检查活跃任务并备份项目与会话">{link('检查版本','version')}</Field>
@@ -466,6 +434,7 @@ function Section({ title, children }: { title:string; children:React.ReactNode }
 function Field({label,description,children}:{label:string;description?:string;children:React.ReactNode}){
   return <div className="settings-line"><div>{label}{description && <small>{description}</small>}</div><div className="settings-control">{children}</div></div>
 }
-function Toggle({label,description,value,onChange}:{label:string;description?:string;value:boolean;onChange:(v:boolean)=>void}){
-  return <Field label={label} description={description}><button role="switch" className="settings-switch" aria-label={label} aria-checked={value} onClick={()=>onChange(!value)}/></Field>
+function Toggle({label,description,value,disabled,onChange}:{label:string;description?:string;value:boolean;disabled?:boolean;onChange:(v:boolean)=>void}){
+  return <Field label={label} description={description}><button type="button" role="switch" className="settings-switch"
+    aria-label={label} aria-checked={value} disabled={disabled} onClick={()=>onChange(!value)}/></Field>
 }

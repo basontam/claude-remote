@@ -1,12 +1,14 @@
 // 从 GitHub Release 获取并校验安装程序。
 import { BrowserWindow, app, ipcMain } from 'electron'
-import { createReadStream, createWriteStream } from 'fs'
-import { rm } from 'fs/promises'
+import { createReadStream, createWriteStream, rmSync } from 'fs'
+import { mkdir, readdir, rm } from 'fs/promises'
 import { pipeline } from 'stream/promises'
 import { join } from 'path'
 import { spawn } from 'child_process'
 import { createHash, randomUUID } from 'crypto'
+import type { UpdaterState } from '../shared/updater'
 import { mlog } from './log'
+import { prepareMacUpdate } from './macUpdateInstall'
 
 interface UpdateInfo {
   version: string
@@ -23,6 +25,32 @@ const REPO_NAME = 'claude-remote'
 const LATEST_YML_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/latest.yml`
 const API_LATEST_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`
 const RELEASES_DOWNLOAD_BASE = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/`
+const LATEST_MAC_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/latest-mac.json`
+const RELEASES_API = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases`
+
+interface GithubRelease {
+  tag_name: string
+  draft?: boolean
+  prerelease?: boolean
+  assets: { name: string; browser_download_url: string; digest?: string; state?: string; size?: number }[]
+  body?: string
+  published_at?: string
+}
+
+function macAssetName(version: string, arch: string) {
+  return `Claude-Remote-${version}-macOS-${arch}.dmg`
+}
+
+function readMacManifest(raw: string, arch: string): UpdateInfo | null {
+  if (raw.length > 8192) return null
+  const m = JSON.parse(raw)
+  if (!m || typeof m.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(m.version) ||
+      m.arch !== arch || m.file !== macAssetName(m.version, arch) ||
+      typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(m.sha256) ||
+      !Number.isSafeInteger(m.size) || m.size <= 0) return null
+  return { version: m.version, url: `${RELEASES_DOWNLOAD_BASE}v${m.version}/${m.file}`,
+    hash: m.sha256, hashAlgorithm: 'sha256', size: m.size }
+}
 
 export interface ParsedLatestYml {
   version: string
@@ -107,16 +135,6 @@ export function parseLatestYml(raw: string): ParsedLatestYml | null {
   return { version, path, sha512, ...(releaseDate ? { releaseDate } : {}) }
 }
 
-export interface UpdaterState {
-  status: 'idle' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'error'
-  currentVersion: string
-  version?: string
-  releaseNotes?: string
-  releaseDate?: string
-  progress?: number
-  error?: string
-  justUpdated?: boolean
-}
 
 // 简单 semver 比较：返回 true 如果 remote > local
 function isNewerVersion(remote: string, local: string): boolean {
@@ -129,6 +147,24 @@ function isNewerVersion(remote: string, local: string): boolean {
     if (rv < lv) return false
   }
   return false
+}
+
+export function macTerminalsIdle(snapshot: string, shells: ReadonlyMap<number,string | undefined>): boolean {
+  const idle = new Set<number>()
+  for (const line of snapshot.trim().split('\n')) {
+    const row = /^(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/.exec(line.trim())
+    if (!row) return false
+    const [,pid,parent,state,command] = row
+    if (shells.has(Number(parent))) return false
+    if (!shells.has(Number(pid))) continue
+    const expected = shells.get(Number(pid))
+    const shellName = expected?.split('/').pop()
+    // exec 会保留 PTY 的根 PID。仅把仍在前台休眠的已知 Shell 视为空闲。
+    if (!shellName || !/^(?:zsh|bash|sh|dash|fish|ksh|tcsh|csh|nu|elvish|pwsh)$/.test(shellName) ||
+        !/^[SI].*\+/.test(state) || (command !== expected && command !== shellName && command !== '-'+shellName)) return false
+    idle.add(Number(pid))
+  }
+  return idle.size === shells.size
 }
 
 async function downloadFile(info:UpdateInfo,dest:string,onProgress:(percent:number)=>void) {
@@ -168,8 +204,16 @@ function digestKey(info: UpdateInfo | null | undefined): string {
 
 let notifiedVersion: string | null = null
 let checkInterval: ReturnType<typeof setInterval> | null = null
+let retryCheck: ReturnType<typeof setTimeout> | undefined
 let initialCheck:ReturnType<typeof setTimeout>|undefined
 let cleanupFocusListener: (() => void) | undefined
+let cleanupMacDownload: (() => void) | undefined
+let pendingMacInstall: Promise<unknown> | undefined
+
+// 手动退出时让准备中的安装助手完成卸载映像和清理，再由常规退出流程保存会话。
+export async function settleMacUpdate() {
+  await pendingMacInstall?.catch(() => {})
+}
 
 const AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1000
 const FOCUS_CHECK_COOLDOWN_MS = 15 * 60 * 1000
@@ -177,6 +221,7 @@ const FOCUS_CHECK_COOLDOWN_MS = 15 * 60 * 1000
 export function setupAutoUpdater(
   getMainWindow: () => BrowserWindow | null,
   canInstall: (force?: boolean) => Promise<boolean>,
+  mac?: { arch: string; quit: () => void },
   authorize?: (event: Electron.IpcMainInvokeEvent) => void,
 ) {
   const currentVersion = app.getVersion()
@@ -186,6 +231,18 @@ export function setupAutoUpdater(
   let retryAt=0
   let lastAutoCheckAt=0
   const releaseNotesCache = new Map<string, string>()
+  const macCache = mac ? join(app.getPath('userData'), 'update-cache') : undefined
+  // 异常退出后仅清除本应用更新目录里按 UUID 命名的下载。
+  const cacheReady = macCache ? readdir(macCache).then(names => Promise.all(
+    names.filter(name => /^Claude-Remote-setup-\d+\.\d+\.\d+-[0-9a-f-]{36}\.dmg$/.test(name))
+      .map(name => rm(join(macCache, name), {force:true})),
+  )).catch(error => { if (error.code !== 'ENOENT') mlog('Updater', '清理旧下载失败：'+error.message) }) : undefined
+  let partialMacFile: string | undefined
+  if (mac) cleanupMacDownload = () => {
+    for (const file of [partialMacFile, downloadedFilePath]) {
+      if (file) try { rmSync(file, {force:true}) } catch (error) { mlog('Updater', '清理下载失败：'+String(error)) }
+    }
+  }
   let snapshot: UpdaterState = {
     status: 'idle',
     currentVersion,
@@ -266,14 +323,59 @@ export function setupAutoUpdater(
     }
   }
 
-  async function fetchReleaseFromApi(): Promise<UpdateInfo> {
+  async function githubResponse(url: string) {
     if (Date.now()<retryAt) throw Error(rateLimitMessage())
-    const response=await fetch(API_LATEST_URL,{headers:{Accept:'application/vnd.github+json','User-Agent':'ttmux-workbench'},signal:AbortSignal.timeout(20000)})
+    const response=await fetch(url,{headers:{Accept:'application/vnd.github+json','User-Agent':'ttmux-workbench'},signal:AbortSignal.timeout(20000)})
     if (applyApiRateLimit(response)) {
       throw Error(rateLimitMessage())
     }
     if(!response.ok)throw Error('GitHub Release 检查失败（'+response.status+'）')
-    const r=await response.json() as {tag_name:string;draft:boolean;prerelease:boolean;assets:{name:string;browser_download_url:string;digest?:string}[];body?:string;published_at:string}
+    return response
+  }
+
+  function macRelease(r: GithubRelease, arch: string): UpdateInfo | null {
+    if (r.draft || r.prerelease || !/^v\d+\.\d+\.\d+$/.test(r.tag_name)) return null
+    const version = r.tag_name.slice(1)
+    const name = macAssetName(version, arch)
+    const asset = r.assets.find(a => a.name === name && a.state === 'uploaded')
+    if (!asset) return null
+    const url = RELEASES_DOWNLOAD_BASE + r.tag_name + '/' + name
+    if (asset.browser_download_url !== url || !asset.digest?.match(/^sha256:[0-9a-f]{64}$/) ||
+        !asset.size || !Number.isSafeInteger(asset.size) || asset.size < 0) {
+      throw Error('macOS 安装包的发布地址、大小或 SHA-256 校验码无效')
+    }
+    return {version, url, hash:asset.digest.slice(7), hashAlgorithm:'sha256', size:asset.size,
+      releaseNotes:r.body, releaseDate:r.published_at}
+  }
+
+  async function fetchMacRelease(arch: string): Promise<UpdateInfo> {
+    try {
+      const response = await fetch(LATEST_MAC_URL, {headers:{'Cache-Control':'no-cache'}, signal:AbortSignal.timeout(15000)})
+      const manifest = response.ok && readMacManifest(await response.text(), arch)
+      if (manifest) {
+        if (isNewerVersion(manifest.version, currentVersion)) manifest.releaseNotes = await fetchOptionalReleaseNotes(manifest.version)
+        return manifest
+      }
+    } catch { /* 旧版发布只含 DMG，继续用 GitHub 附件记录校验。 */ }
+
+    const latest: GithubRelease = await (await githubResponse(API_LATEST_URL)).json()
+    const matching = macRelease(latest, arch)
+    if (matching) return matching
+    // Windows 可以先发版。检查之前已发布的 Mac 附件，避免向用户推荐只有 EXE 的版本。
+    for (let page = 1; ; page++) {
+      const response = await githubResponse(`${RELEASES_API}?per_page=100&page=${page}`)
+      const releases: GithubRelease[] = await response.json()
+      if (!Array.isArray(releases)) throw Error('GitHub 发布列表无效')
+      for (const release of releases) {
+        const candidate = macRelease(release, arch)
+        if (candidate) return candidate
+      }
+      if (!response.headers.get('link')?.includes('rel="next"')) return {version:currentVersion, url:''}
+    }
+  }
+
+  async function fetchReleaseFromApi(): Promise<UpdateInfo> {
+    const r: GithubRelease = await (await githubResponse(API_LATEST_URL)).json()
     const version=r.tag_name.replace(/^v/,'')
     if(r.draft || r.prerelease || !/^\d+\.\d+\.\d+$/.test(version))throw Error('发布版本无效')
     if(!isNewerVersion(version,currentVersion))return {version,url:'',hash:'',hashAlgorithm:'sha256'}
@@ -284,6 +386,7 @@ export function setupAutoUpdater(
   }
 
   async function fetchRelease():Promise<UpdateInfo> {
+    if (mac) return fetchMacRelease(mac.arch)
     // 优先走 GitHub Release 静态分发通道读取 latest.yml（含 SHA-512，不受 api.github.com 60次/小时匿名限流影响）；
     // 仅当静态清单不可用或解析失败（如历史旧版发布无 latest.yml）时才回退到 GitHub REST API。
     const fromStatic = await fetchReleaseFromLatestYml()
@@ -296,10 +399,16 @@ export function setupAutoUpdater(
     return checking
   }
 
-  async function checkForUpdates() {
+  const updateInProgress = () => downloading || installing || snapshot.status === 'downloaded'
+
+  async function checkForUpdates(allowRetry = true) {
+    if (updateInProgress()) return
+    clearTimeout(retryCheck)
     lastAutoCheckAt = Date.now()
     try {
       const info=await releaseInfo()
+      setSnapshot({autoCheck: {completedAt: Date.now(), failed: false}})
+      if (updateInProgress()) return
       if (!isNewerVersion(info.version, currentVersion)) {
         latestUpdateInfo=null
         notifiedVersion=null
@@ -335,6 +444,10 @@ export function setupAutoUpdater(
         })
       }
     } catch (e: any) {
+      setSnapshot({autoCheck: {completedAt: Date.now(), failed: true}})
+      if (allowRetry) {
+        retryCheck = setTimeout(() => void checkForUpdates(false), Math.max(60_000, retryAt - Date.now()))
+      }
       console.warn('[Updater] Check failed:', e.message)
     }
   }
@@ -398,8 +511,13 @@ export function setupAutoUpdater(
     downloading=true
     setSnapshot({ status: 'downloading', version: info.version, progress: 0, error: undefined })
     const win=getMainWindow()
-    const destPath=join(app.getPath('temp'),`Claude-Remote-setup-${info.version}-${randomUUID()}.exe`)
+    const destPath=join(macCache ?? app.getPath('temp'),`Claude-Remote-setup-${info.version}-${randomUUID()}.${mac?'dmg':'exe'}`)
     try {
+      if (macCache) {
+        await cacheReady
+        await mkdir(macCache, {recursive:true, mode:0o700})
+        partialMacFile = destPath
+      }
       await downloadFile(info,destPath,percent=>{
         snapshot = { ...snapshot, status: 'downloading', progress: percent }
         if(win&&!win.isDestroyed()){
@@ -421,25 +539,30 @@ export function setupAutoUpdater(
         win.webContents.send('updater:error', { message: e.message })
       }
       return { success: false, error: e.message }
-    }finally{downloading=false}
+    }finally{downloading=false;partialMacFile=undefined}
   })
 
   // IPC: 触发安装（免打扰静默 NSIS：退出旧端 → 无弹窗覆盖安装 → 自动启动新版）
-  ipcMain.handle('updater:install', async (event, force?: boolean) => {
-    authorize?.(event)
-    if (force !== undefined && typeof force !== 'boolean') throw Error('更新确认参数无效')
-    if(installing||downloading)return 'busy'
+  async function install(force?: boolean) {
     installing=true
     let launched=false
+    let prepared: Awaited<ReturnType<typeof prepareMacUpdate>> | undefined
     try {
       const info=latestUpdateInfo
       const expectedKey = digestKey(info)
       if(!await canInstall(force))return 'busy'
       if(!downloadedFilePath||!info?.hash||!info.hashAlgorithm||!await verifyFileHash(downloadedFilePath,info.hashAlgorithm,info.hash))
         throw Error('已下载的安装文件需要重新校验')
+      if(mac) prepared = await prepareMacUpdate({dmgPath:downloadedFilePath, version:info.version})
       if(!await canInstall(force))return 'busy'
       if(digestKey(latestUpdateInfo)!==expectedKey)throw Error('发布版本已变更，请重新下载')
       setSnapshot({ status: 'installing', version: info.version, error: undefined })
+      if (mac && prepared) {
+        await prepared.launch()
+        launched = true
+        mac.quit()
+        return 'installing'
+      }
       // /S 静默无弹窗；--updated 优雅等待当前进程退出并保留快捷方式；--force-run 安装完成后自动重新打开新版。
       const child = spawn(downloadedFilePath, ['/S', '--updated', '--force-run'], {
         windowsHide:true,
@@ -456,7 +579,22 @@ export function setupAutoUpdater(
     } catch (e: any) {
       setSnapshot({ status: 'error', error: e.message })
       throw Error('安装程序启动失败：'+e.message)
-    }finally{if(!launched)installing=false}
+    }finally{
+      if(!launched){
+        installing=false
+        await prepared?.dispose()
+      }
+    }
+  }
+
+  ipcMain.handle('updater:install', async (event, force?: boolean) => {
+    authorize?.(event)
+    if (force !== undefined && typeof force !== 'boolean') throw Error('更新确认参数无效')
+    if(installing||downloading)return 'busy'
+    const work = install(force)
+    if (mac) pendingMacInstall = work
+    try { return await work }
+    finally { if (pendingMacInstall === work) pendingMacInstall = undefined }
   })
 
   // 启动时延迟 5 秒开始第一次检测
@@ -483,10 +621,13 @@ export function setupAutoUpdater(
 
 export function stopAutoUpdater() {
   clearTimeout(initialCheck)
+  clearTimeout(retryCheck)
   if (checkInterval) {
     clearInterval(checkInterval)
     checkInterval = null
   }
   cleanupFocusListener?.()
   cleanupFocusListener = undefined
+  cleanupMacDownload?.()
+  cleanupMacDownload = undefined
 }

@@ -80,7 +80,8 @@ contextBridge.exposeInMainWorld('ttmux', {
     status: (id:number) => ipcRenderer.invoke('remote:status',id),
     retry: (id:number) => ipcRenderer.invoke('remote:retry',id),
     continueSession: (id:number, hostDirectory?:string) => ipcRenderer.invoke('remote:continue',id,hostDirectory),
-    reclaim: (id:number, hostDirectory?:string) => ipcRenderer.invoke('remote:reclaim',id,hostDirectory),
+    reclaim: (id:number, expectedPid:number, hostDirectory?:string) => ipcRenderer.invoke('remote:reclaim',id,expectedPid,hostDirectory),
+    resolveConflict: (id:number, keepPid:number, terminatePids:number[], hostDirectory?:string) => ipcRenderer.invoke('remote:resolve-conflict',id,keepPid,terminatePids,hostDirectory),
     warmup: (host:string) => ipcRenderer.invoke('remote:warmup',host),
     prepareNewSession: (host:string) => ipcRenderer.invoke('remote:prepare-new-session',host),
     commands: (host:string, projectDir?:string, force?:boolean) => ipcRenderer.invoke('remote:commands',host,projectDir,force),
@@ -200,6 +201,12 @@ contextBridge.exposeInMainWorld('ttmux', {
     load: () => ipcRenderer.invoke('config:load'),
     save: (config: any) => ipcRenderer.invoke('config:save', config),
     path: () => ipcRenderer.invoke('config:path'),
+    setBallVisible: (visible: boolean) => ipcRenderer.invoke('floatingBall:setVisible', visible),
+    onBallVisibility: (cb: (visible: boolean) => void) => {
+      const handler = (_: Electron.IpcRendererEvent, visible: boolean) => cb(visible)
+      ipcRenderer.on('floatingBall:visibility', handler)
+      return () => ipcRenderer.removeListener('floatingBall:visibility', handler)
+    },
   },
   floatingBall: {
     onVisibilityChange: (cb: (visible: boolean) => void) => {

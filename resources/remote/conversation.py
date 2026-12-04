@@ -420,9 +420,9 @@ def complete_boundary(stream, end):
     return 0
 
 
-def recent_start(stream, end, sid, turn_limit):
+def recent_start(stream, end, sid, turn_limit, window_bytes=128 * 1024):
     """按真实用户输入划轮；工具密集的长轮另以字节数分页，整行只属于一页。"""
-    floor = max(0, end - 128 * 1024)
+    floor = max(0, end - window_bytes)
     stream.seek(max(0, floor - 1))
     if floor and stream.read(1) != b"\n":
         stream.readline(end - floor)
@@ -511,8 +511,13 @@ def page(req):
             end_offset = before
         elif windowed:
             end_offset = complete_boundary(f, end_offset)
-        # 上翻可一次补多几轮，搜索较早消息时也能减少 SSH 往返。
-        f.seek(recent_start(f, end_offset, sid, 24 if before is not None else 6) if windowed else (0 if reset else offset))
+        turn_limit = 6
+        if before is not None:
+            turn_limit = req.get("historyTurns", 24)
+            if type(turn_limit) is not int or not 1 <= turn_limit <= 64:
+                raise ValueError("无效的历史读取轮数")
+        window_bytes = 512 * 1024 if before is not None else 128 * 1024
+        f.seek(recent_start(f, end_offset, sid, turn_limit, window_bytes) if windowed else (0 if reset else offset))
         start, output, chars = f.tell(), [], 0
         child_model = None
         cache, budget, deadline = {}, [64 * 1024 * 1024], time.monotonic() + 2
@@ -546,10 +551,13 @@ def page(req):
                             child_model = model
                     row["isSidechain"] = False
                 values = events(row, sid, pos, req["config"], cache, budget, deadline, root) if isinstance(row, dict) else []
+                if child:
+                    values = [event for event in values if event["kind"] != "thinking"]
             except (ValueError, TypeError, AttributeError):
                 values = [dict(kind="notice", id=str(pos), cwd="", time="", text="一条会话事件无法解析")]
             output.extend(values)
-            chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
+            if not windowed:
+                chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
         cursor = f.tell()
         page_data = dict(identity=identity, offset=cursor,
                          more=not blocked_on_partial and cursor < end_offset,

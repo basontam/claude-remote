@@ -425,6 +425,21 @@ class TranscriptTests(unittest.TestCase):
         twin.write_bytes(b"")
         self.assertRaises(ValueError, history.page, self.req)
 
+    def test_history_turn_budget_is_independent_of_the_live_cursor(self):
+        self.log.write_bytes(b"".join(self.line(str(i), type="user") for i in range(48)))
+        recent = history.page(dict(self.req, recent=True))
+        older = dict(self.req, identity=recent["identity"], before=recent["before"])
+        for limit in [2, 9, 24]:
+            page = history.page(dict(older, historyTurns=limit))
+            prompts = [int(e["text"]) for e in page["events"] if e.get("history") == "user_message"]
+            self.assertEqual(prompts, list(range(42-limit, 42)))
+            self.assertEqual(page["offset"], recent["before"])
+        self.assertEqual(history.page(older), history.page(dict(older, historyTurns=24)))
+        for invalid in [0, 65, True]:
+            with self.assertRaises(ValueError):
+                history.page(dict(older, historyTurns=invalid))
+        self.assertFalse(history.page(dict(self.req, identity=recent["identity"], offset=recent["offset"]))["events"])
+
     def test_local_slash_commands_do_not_consume_recent_turns_or_mark_user_message(self):
         cmd_row = self.line("<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args></command-args>", type="user")
         out_row = self.line("<local-command-stdout>Set effort level to high (this session only)</local-command-stdout>", type="user")

@@ -7,11 +7,123 @@ import {createServer} from 'http'
 import {once,EventEmitter} from 'events'
 import type {AddressInfo} from 'net'
 
-const h=vi.hoisted(()=>({handlers:new Map<string,Function>(),directory:'',version:'0.8.5',spawn:vi.fn(),quit:vi.fn()}))
+const h=vi.hoisted(()=>({handlers:new Map<string,Function>(),directory:'',version:'0.8.5',spawn:vi.fn(),quit:vi.fn(),prepareMacUpdate:vi.fn()}))
 vi.mock('electron',()=>({app:{getVersion:()=>h.version,getPath:()=>h.directory,quit:h.quit},ipcMain:{handle:(k:string,fn:Function)=>h.handlers.set(k,fn)}}))
 vi.mock('child_process',()=>({spawn:h.spawn}))
 vi.mock('../src/main/log',()=>({mlog:()=>{}}))
-import {parseLatestYml,setupAutoUpdater,stopAutoUpdater} from '../src/main/updater'
+vi.mock('../src/main/macUpdateInstall',()=>({prepareMacUpdate:h.prepareMacUpdate}))
+import {macTerminalsIdle,parseLatestYml,setupAutoUpdater,stopAutoUpdater} from '../src/main/updater'
+
+test('Mac 仅把已确认仍在等待输入的原始 PTY Shell 视为空闲',()=>{
+  const shells = new Map([[100,'/bin/zsh'],[200,'/bin/bash']])
+  const idle = '100   50 Ss+  /bin/zsh\n 200 50 S+ -bash\n'
+  expect(macTerminalsIdle(idle,shells)).toBe(true)
+  expect(macTerminalsIdle(idle+' 300 100 S+ sleep',shells)).toBe(false)
+  expect(macTerminalsIdle(idle.replace('/bin/zsh','/usr/bin/vim'),shells)).toBe(false)
+  expect(macTerminalsIdle(idle.replace('Ss+','R+'),shells)).toBe(false)
+  expect(macTerminalsIdle(idle.replace('Ss+','Ss'),shells)).toBe(false)
+  expect(macTerminalsIdle(idle.split('\n')[0],shells)).toBe(false)
+  expect(macTerminalsIdle('',shells)).toBe(false)
+})
+
+test('Mac 流式下载超过清单大小时取消剩余响应并清除未完成文件',async()=>{
+  const dir=h.directory=mkdtempSync(join(tmpdir(),'mac-update-size-'))
+  const version='2.1.0',file=`Claude-Remote-${version}-macOS-arm64.dmg`
+  let pulls=0
+  const cancel=vi.fn()
+  vi.stubGlobal('fetch',vi.fn(async(url:string)=>{
+    if(url.endsWith('latest-mac.json'))return Response.json({version,arch:'arm64',file,sha256:'1'.repeat(64),size:4})
+    if(url.includes('/releases/tags/'))return Response.json({body:''})
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(controller){
+        if(++pulls===20)controller.close()
+        else controller.enqueue(new Uint8Array(3))
+      },
+      cancel,
+    }))
+  }))
+  try{
+    setupAutoUpdater(()=>null,async()=>true,{arch:'arm64',quit:vi.fn()})
+    await h.handlers.get('updater:check')!()
+    expect((await h.handlers.get('updater:download')!()).error).toContain('大小')
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(pulls).toBeLessThan(20)
+    expect(readdirSync(join(dir,'update-cache'))).toEqual([])
+  }finally{stopAutoUpdater();vi.unstubAllGlobals();rmSync(dir,{recursive:true,force:true})}
+})
+
+test('Mac 从已发布的对应架构 DMG 探测更新，用户同意后才下载，繁忙或保存失败时保留旧程序',async()=>{
+  const dir=h.directory=mkdtempSync(join(tmpdir(),'mac-update-feed-'))
+  const sample=Buffer.from('mac dmg fixture'),version='2.1.0',file=`Claude-Remote-${version}-macOS-arm64.dmg`
+  const sha256=createHash('sha256').update(sample).digest('hex')
+  const url='https://github.com/basontam/claude-remote/releases/download/v'+version+'/'+file
+  const asset={name:file,browser_download_url:url,digest:'sha256:'+sha256,size:sample.length,state:'uploaded'}
+  const latest={tag_name:'v2.2.0',assets:[{name:'Claude-Remote-2.2.0-x64-setup.exe'}]}
+  const release={tag_name:'v'+version,assets:[asset],body:'Mac fixes'}
+  const fetch=vi.fn(async (input:string)=>{
+    if(input.endsWith('latest-mac.json'))return new Response(null,{status:404})
+    if(input.endsWith('/releases/latest'))return Response.json(latest)
+    if(input.includes('/releases?'))return Response.json([{...release,prerelease:true},latest,release])
+    if(input===url)return new Response(sample)
+    throw Error('Unexpected URL')
+  })
+  vi.stubGlobal('fetch',fetch)
+  const launch=vi.fn(async()=>{}),dispose=vi.fn(async()=>{}),quit=vi.fn()
+  h.prepareMacUpdate.mockReset().mockResolvedValue({launch,dispose})
+  const canInstall=vi.fn(async()=>true)
+  const sent:Array<[string,any]>=[]
+  const win={isDestroyed:()=>false,webContents:{send:(name:string,p:any)=>sent.push([name,p])}} as any
+  setupAutoUpdater(()=>win,canInstall,{arch:'arm64',quit})
+  const invoke=(k:string,...args:unknown[])=>h.handlers.get('updater:'+k)!(undefined,...args)
+  try{
+    expect(await invoke('check')).toEqual({status:'available',version})
+    expect(fetch.mock.calls.some(([u])=>u===url)).toBe(false)
+    expect(await invoke('download')).toEqual({success:true})
+    expect(sent).toContainEqual(['updater:progress',{percent:100}])
+    const cache=join(dir,'update-cache'),dmgPath=join(cache,readdirSync(cache)[0])
+    expect(dmgPath.endsWith('.dmg')).toBe(true)
+    expect(readFileSync(dmgPath)).toEqual(sample)
+    canInstall.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    expect(await invoke('install')).toBe('busy')
+    expect(dispose).toHaveBeenCalledOnce()
+    canInstall.mockResolvedValueOnce(true).mockRejectedValueOnce(Error('会话保存失败'))
+    await expect(invoke('install',true)).rejects.toThrow('会话保存失败')
+    expect(launch).not.toHaveBeenCalled()
+    expect(quit).not.toHaveBeenCalled()
+    expect(await invoke('install')).toBe('installing')
+    expect(h.prepareMacUpdate).toHaveBeenLastCalledWith({dmgPath,version})
+    expect(launch).toHaveBeenCalledOnce()
+    expect(quit).toHaveBeenCalledOnce()
+    stopAutoUpdater()
+    expect(readdirSync(cache)).toEqual([])
+  }finally{stopAutoUpdater();vi.unstubAllGlobals();rmSync(dir,{recursive:true,force:true})}
+})
+
+test('Mac 静态清单优先使用官方文件，错误架构或越界文件名回退；损坏 DMG 不交给安装助手',async()=>{
+  const dir=h.directory=mkdtempSync(join(tmpdir(),'mac-update-manifest-'))
+  const valid={version:'1.0.9',arch:'arm64',file:'Claude-Remote-1.0.9-macOS-arm64.dmg',size:4,sha256:'c'.repeat(64)}
+  let manifest={...valid}
+  const fetch=vi.fn(async (url:string)=>{
+    if(url.endsWith('latest-mac.json'))return Response.json(manifest)
+    if(url.includes('/releases/tags/'))return Response.json({body:'Mac'})
+    if(url.endsWith('.dmg'))return new Response('abcd')
+    return new Response('',{status:403,headers:{'x-ratelimit-remaining':'0','retry-after':'10'}})
+  })
+  vi.stubGlobal('fetch',fetch)
+  const quit=vi.fn()
+  h.prepareMacUpdate.mockClear()
+  setupAutoUpdater(()=>null,async()=>true,{arch:'arm64',quit})
+  const invoke=(k:string)=>h.handlers.get('updater:'+k)!()
+  try{
+    expect(await invoke('check')).toEqual({status:'available',version:valid.version})
+    expect((await invoke('download')).error).toContain('SHA256')
+    expect(readdirSync(join(dir,'update-cache'))).toEqual([])
+    expect(h.prepareMacUpdate).not.toHaveBeenCalled()
+    manifest={...valid,arch:'x64',file:'../outside.dmg'}
+    expect((await invoke('check')).message).toContain('限流')
+    expect(fetch.mock.calls.some(([url])=>url.includes('outside.dmg'))).toBe(false)
+  }finally{stopAutoUpdater();vi.unstubAllGlobals();rmSync(dir,{recursive:true,force:true})}
+})
 
 test('parseLatestYml 严格校验版本号、官方文件名与 64 字节 base64 SHA-512',()=>{
   const validSha512=createHash('sha512').update('installer-bytes').digest('base64')
@@ -304,6 +416,48 @@ test('主进程维护更新状态快照、支持强制重启参数与 --updated 
   }finally{
     process.argv=origArgv
     stopAutoUpdater();vi.unstubAllGlobals()
+    rmSync(dir,{recursive:true,force:true})
+  }
+})
+
+test('Mac 自动检测失败后重试，成功通知窗口，手动检测不覆盖自动检查时间', async () => {
+  const dir = h.directory = mkdtempSync(join(tmpdir(), 'mac-auto-check-'))
+  vi.useFakeTimers()
+  let offline = true
+  const version = '2.1.0'
+  const manifest = {version, arch:'arm64', file:'Claude-Remote-2.1.0-macOS-arm64.dmg', sha256:'1'.repeat(64), size:4}
+  const fetcher = vi.fn(async (url:string) => {
+    if (offline) throw new Error('offline')
+    return url.endsWith('latest-mac.json') ? Response.json(manifest) : Response.json({body:''})
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const send = vi.fn()
+  const win = Object.assign(new EventEmitter(), {isDestroyed:()=>false, webContents:{send}})
+  const state = () => h.handlers.get('updater:state')!()
+  try {
+    setupAutoUpdater(()=>win as any, async()=>true, {arch:'arm64', quit:vi.fn()})
+    expect(state().autoCheck).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(state().autoCheck).toEqual({completedAt:Date.now(), failed:true})
+    offline = false
+    await vi.advanceTimersByTimeAsync(60000)
+    const completedAt = Date.now()
+    expect(state()).toMatchObject({autoCheck:{completedAt,failed:false},status:'available',version})
+    expect(send.mock.calls.some(([channel])=>channel === 'updater:available')).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    await h.handlers.get('updater:check')!()
+    expect(state().autoCheck.completedAt).toBe(completedAt)
+    await vi.advanceTimersByTimeAsync(15*60000)
+    win.emit('focus')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(state().autoCheck.completedAt).toBe(Date.now())
+    await vi.advanceTimersByTimeAsync(30*60000)
+    expect(state().autoCheck.completedAt).toBeGreaterThan(completedAt+15*60000)
+    expect(fetcher.mock.calls.some(([url])=>url.endsWith('.dmg'))).toBe(false)
+  } finally {
+    stopAutoUpdater()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
     rmSync(dir,{recursive:true,force:true})
   }
 })

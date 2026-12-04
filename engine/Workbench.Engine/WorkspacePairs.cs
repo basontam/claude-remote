@@ -225,7 +225,7 @@ internal sealed class WorkspacePairs : IDisposable
             bool sameHost = string.Equals(ws.SshHost,p.Host,StringComparison.OrdinalIgnoreCase);
             if (sameLocal && sameHost && ws.RemotePath==p.Remote) continue;
             if (p.Paused) continue;
-            if (Overlap(ws.LocalPath,p.Local,'\\',StringComparison.OrdinalIgnoreCase) ||
+            if (Overlap(ws.LocalPath,p.Local,Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase) ||
                 sameHost && Overlap(ws.RemotePath,p.Remote,'/',StringComparison.Ordinal))
                 throw new IOException($"目录与后台任务重叠，请先暂停对应任务：{p.Local} ↔ {p.Host}:{p.Remote}");
         }

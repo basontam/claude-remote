@@ -107,6 +107,8 @@ export const ThemeContext = createContext<{ theme: ThemeName; setTheme: (t: Them
 })
 export const useTheme = () => useContext(ThemeContext)
 
+function quotePath(path: string) { return "'" + path.replaceAll("'", "'\\''") + "'" }
+
 export default function App() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([initialWs])
   const [selectedWorkspaceId, setActiveWorkspaceId] = useState(initialWs.id)
@@ -232,8 +234,8 @@ export default function App() {
   const settingsDetail=settingsOpen ? syncDestination?.settingsTitle : undefined
   const [currentTheme, setCurrentTheme] = useState<ThemeName>('light')
   const [defaultAgent, setDefaultAgent] = useState<string>('claude')
+  const [newWorkspaceDialog, setNewWorkspaceDialog] = useState<'default' | 'remote' | null>(null)
   const [ballVisible, setBallVisible] = useState<boolean>(true)
-  const [showNewWsDialog, setShowNewWsDialog] = useState(false)
   const [showWsSwitcher, setShowWsSwitcher] = useState(false)
   // 渐进初始化：追踪哪些 workspace 已被激活（display:flex），其余 display:none
   const [initializedWsIds, setInitializedWsIds] = useState<Set<number>>(new Set([initialWs.id]))
@@ -258,7 +260,6 @@ export default function App() {
     const onConfigUpdated = (e: any) => {
       const cfg = e.detail
       if (cfg?.defaultAgent) setDefaultAgent(cfg.defaultAgent)
-      if (typeof cfg?.ballVisible === 'boolean') setBallVisible(cfg.ballVisible)
     }
     window.addEventListener('ttmux:config-updated', onConfigUpdated)
     const offBallVisibility = window.ttmux?.floatingBall?.onVisibilityChange?.((visible) => {
@@ -277,10 +278,7 @@ export default function App() {
   }, [])
 
   const handleToggleBall = useCallback((visible: boolean) => {
-    setBallVisible(visible)
-    void window.ttmux?.config?.save?.({ ballVisible: visible }).then((saved: any) => {
-      if (saved && typeof saved.ballVisible === 'boolean') setBallVisible(saved.ballVisible)
-    }).catch(() => {})
+    void window.ttmux.config.setBallVisible(visible).then(setBallVisible).catch(console.error)
   }, [])
 
   // ─── 会话持久化：启动时恢复工作区布局，不自动认领外部 Agent 会话 ───
@@ -585,7 +583,7 @@ export default function App() {
         const workspace = workspacesRef.current.find(ws => collectLeafPaneIds(ws.splits).includes(pane.id))
         const localStart = !pane.remote && typeof detail.localCwd === 'string'
           ? { cwd: detail.localCwd, requestedCwd: pane.cwd, workspaceCwd: workspace?.cwd || '' } : undefined
-        next.set(detail.paneId, { ...pane, ptyId: detail.ptyId, launchTicket:undefined, ensureDirectory:undefined, localStart, localStartError:undefined,
+        next.set(detail.paneId, { ...pane, ptyId: detail.ptyId, title: !pane.remote && detail.shellName ? detail.shellName : pane.title, launchTicket:undefined, ensureDirectory:undefined, localStart, localStartError:undefined,
           startupCommand: detail.cwdFallback ? undefined : pane.startupCommand })
         return next
       })
@@ -742,7 +740,7 @@ export default function App() {
 
   // ─── 工作区 ───
   const addWorkspace = useCallback(() => {
-    setShowNewWsDialog(true)
+    setNewWorkspaceDialog('default')
   }, [])
 
   const confirmNewWorkspace = useCallback((customName?: string, remote?: RemoteBinding, cwd = '', startupCommand?: string, freshLaunch?: { title?: string; directory?: string }) => {
@@ -1491,7 +1489,7 @@ export default function App() {
         const pane = panes.get(ws.activePaneId)
         if (pane?.ptyId != null) {
           const isWindows = navigator.platform.toLowerCase().includes('win')
-          const cdCmd = isWindows ? `cd /d "${folder}"\r` : `cd "${folder}"\r`
+          const cdCmd = isWindows ? `cd /d "${folder}"\r` : `cd -- ${quotePath(folder)}\r`
           window.ttmux?.pty?.write(pane.ptyId, cdCmd)
         }
       }
@@ -1569,7 +1567,7 @@ export default function App() {
   return (
     <ThemeContext.Provider value={{ theme: currentTheme, setTheme: handleSetTheme }}>
     <div className="h-full flex flex-col bg-term-bg text-text-primary">
-      <TitleBar/>
+      <TitleBar onConnect={()=>{setModule('ServerSync');setSyncDestination({target:'diagnostics'})}}/>
       <div ref={attachSyncSurface} style={{display:module==='ServerSync'?'flex':'none',flex:1,minHeight:0}}/>
       {createPortal(<SyncWorkbench products={products} themes={themes} onSettings={()=>setSettingsOpen(true)}
         sidebarRail={settingsDetail ? null : <WorkbenchSidebarRail products={products} themes={themes} dark={dark} onExpand={()=>setSyncSidebar(true)}/>}
@@ -1623,7 +1621,7 @@ export default function App() {
                   const isWindows = navigator.platform.toLowerCase().includes('win')
                   const cdCmd = isWindows
                     ? `cd /d "${cwd}"\r`
-                    : `cd "${cwd}"\r`
+                    : `cd -- ${quotePath(cwd)}\r`
                   window.ttmux?.pty?.write(pane.ptyId, cdCmd)
                 }
               }
@@ -1776,12 +1774,13 @@ export default function App() {
         onNavigate={setSyncDestination} onClose={() => {setSettingsOpen(false);setSettingsSection('');if(settingsDetail)setSyncDestination(undefined)}} />}
 
       {/* 新建 Workspace 命名弹窗 */}
-      {showNewWsDialog && (
+      {newWorkspaceDialog && (
         <NewWorkspaceDialog
+          remoteOnly={newWorkspaceDialog === 'remote'}
           defaultName={`会话 ${workspaces.length + 1}`}
           currentHost={currentPane?.remote?.host}
-          onConfirm={(name, remote, freshLaunch) => { setShowNewWsDialog(false); confirmNewWorkspace(name, remote, '', undefined, freshLaunch) }}
-          onCancel={() => setShowNewWsDialog(false)}
+          onConfirm={(name, remote, freshLaunch) => { setNewWorkspaceDialog(null); confirmNewWorkspace(name, remote, '', undefined, freshLaunch) }}
+          onCancel={() => setNewWorkspaceDialog(null)}
         />
       )}
 

@@ -245,7 +245,7 @@ def claude_process(pid, sid):
                     if flag in ("--session-id", "--resume", "-r") and value == sid:
                         if exe == "node" and not any("claude" in a for a in args[1:pos]):
                             continue
-                        if exe in ("claude-managed","run-managed-claude"):
+                        if exe in ("claude-managed", "run-managed-claude"):
                             wrapper = current
                             break
                         return current
@@ -1313,10 +1313,16 @@ def native_draft_matches(lines, cursor, text):
     top = next((i for i in range(y-1,-1,-1) if border(lines[i])), -1)
     if top < 0 or y+1 >= len(lines) or not border(lines[y+1]):
         return False
+    return native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True) and draft_echo_matches(lines, cursor, text, top)
+
+
+def draft_echo_matches(lines, cursor, text, top):
+    """Match the pasted text inside verified prompt borders, including wrapped rows."""
+    x, y = cursor
     if top+1 == y:
         collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines)?\]", lines[y])
         if collapsed and int(collapsed[1] or 0) == text.count("\n"):
-            return x == len(lines[y]) and native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True)
+            return x == len(lines[y])
     remaining = text
     for i in range(top+1, y+1):
         prefix = "❯ " if i == top+1 else "  "
@@ -1330,7 +1336,7 @@ def native_draft_matches(lines, cursor, text):
             remaining = remaining.lstrip(" ")[1:]
     width = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W","F") else 1
                 for ch in row)
-    return not remaining and x == width and native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True)
+    return not remaining and x == width
 
 
 def sample_time(sample, sid):

@@ -1,6 +1,6 @@
 {
   "name": "ttmux",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "type": "module",
   "description": "Claude Remote 远端终端与工作区同步",
   "main": "dist/main/index.cjs",
@@ -16,7 +16,8 @@
     "test:ime": "node tests/run-electron.cjs ime-electron.cjs",
     "test:session-flush": "node tests/run-electron.cjs session-flush-electron.cjs",
     "test:relay": "python3 -m unittest -v tests/relay_test.py",
-    "build:engine": "dotnet publish engine/Workbench.Engine -r win-x64 -c Release --self-contained true -o dist/engine --nologo"
+    "build:engine": "dotnet publish engine/Workbench.Engine -r win-x64 -c Release --self-contained true -o dist/engine --nologo",
+    "package:mac": "bash macos/package.sh"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
@@ -91,6 +92,8 @@
         "to": "remote",
         "filter": [
           "new-claude-session.py",
+          "host/serversync-session",
+          "host/claude-managed",
           "workbench-runtime.py",
           "workbench-guarded-upgrade.py"
         ]
@@ -147,6 +150,52 @@
       "provider": "github",
       "owner": "basontam",
       "repo": "claude-remote"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "executableName": "Claude Remote",
+      "minimumSystemVersion": "26.0",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "icon": "dist/macos/icon-1024.png",
+      "artifactName": "Claude-Remote-${version}-macOS-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "dist/macos/glass.node",
+          "to": "macos/glass.node"
+        },
+        {
+          "from": "dist/macos/update-helper",
+          "to": "macos/update-helper"
+        },
+        {
+          "from": "dist/mutagen/mutagen",
+          "to": "mutagen/mutagen"
+        },
+        {
+          "from": "macos/README.md",
+          "to": "README.md"
+        }
+      ]
+    },
+    "dmg": {
+      "title": "Claude Remote",
+      "contents": [
+        {
+          "x": 140,
+          "y": 140
+        },
+        {
+          "x": 410,
+          "y": 140,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ],
+      "window": {
+        "width": 550,
+        "height": 300
+      }
     }
   }
 }

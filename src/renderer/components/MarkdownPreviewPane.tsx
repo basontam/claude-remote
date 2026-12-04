@@ -201,7 +201,9 @@ export default function MarkdownPreviewPane({
       const raw = (href || '').trim()
       if (!raw) return <span>{children}</span>
       if (raw.startsWith('#')) {
-        const targetId = headingSlug(decodeURIComponent(raw.slice(1)))
+        let anchor = raw.slice(1)
+        try { anchor = decodeURIComponent(anchor) } catch { /* A literal percent is valid heading text. */ }
+        const targetId = headingSlug(anchor)
         return (
           <a
             href={raw}

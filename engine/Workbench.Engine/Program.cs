@@ -24,6 +24,8 @@ internal static partial class Program
 
     static async Task<int> Main()
     {
+        // Apple bsdtar otherwise adds AppleDouble (._*) entries that do not exist in the verified source tree.
+        if (OperatingSystem.IsMacOS()) Environment.SetEnvironmentVariable("COPYFILE_DISABLE", "1");
         Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
         try
         {

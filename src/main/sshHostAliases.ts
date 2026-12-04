@@ -23,9 +23,7 @@ export async function sshHostAliases(home = homedir()): Promise<string[]> {
         if (match[1].toLowerCase() === 'host') {
           if (/^[a-z\d_][a-z\d_.@-]{0,254}$/i.test(value) && !hosts.has(value.toLowerCase())) hosts.set(value.toLowerCase(), value)
         } else {
-          const pattern = value.startsWith('~/') || value.startsWith('~\\')
-            ? join(home, value.slice(2))
-            : resolve(directory, value)
+          const pattern = value.startsWith('~/') ? join(home, value.slice(2)) : resolve(directory, value)
           for await (const included of glob(pattern)) await readConfig(included, depth + 1)
         }
       }

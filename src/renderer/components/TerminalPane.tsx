@@ -618,14 +618,15 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       if (composition?.active(e)) return false
       if (e.type !== 'keydown') return true
 
+      const clipboardModifier = /Mac/.test(navigator.platform) ? e.metaKey : e.ctrlKey
       if(nativeInput.current){
         const key=e.key.toLowerCase()
-        if(e.ctrlKey&&!e.altKey && key==='v'){
+        if(clipboardModifier&&!e.altKey && key==='v'){
           e.preventDefault()
           nativePaste.current?.({source:'clipboard',nativeKey:!e.shiftKey})
           return false
         }
-        if(e.ctrlKey&&!e.altKey&&key==='c'&&term.hasSelection()){
+        if(clipboardModifier&&!e.altKey&&key==='c'&&term.hasSelection()){
           e.preventDefault();void navigator.clipboard.writeText(term.getSelection()).catch(()=>{});term.clearSelection()
           return false
         }
@@ -642,13 +643,14 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       }
 
       // Ctrl+V 智能粘贴
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === 'v') {
+      if (clipboardModifier && !e.shiftKey && !e.altKey && e.key === 'v') {
+        e.preventDefault()
         handleSmartPaste(term)
         return false
       }
 
       // Ctrl+X — 剪切：有选区时复制到剪贴板 + 发送对应数量的 Backspace 删除
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === 'x') {
+      if (clipboardModifier && !e.shiftKey && !e.altKey && e.key === 'x') {
         const sel = term.getSelection()
         if (sel && sel.length > 0) {
           // 复制到剪贴板
@@ -668,7 +670,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       }
 
       // Ctrl+C — 有选区时复制；无选区时正常发送 Ctrl+C 中断
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === 'c') {
+      if (clipboardModifier && !e.shiftKey && !e.altKey && e.key === 'c') {
         const sel = term.getSelection()
         if (sel && sel.length > 0) {
           navigator.clipboard.writeText(sel).catch(() => {})
@@ -919,7 +921,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       pane.ensureDirectory = undefined
       const freshLaunch = pane.freshLaunch
       pane.freshLaunch = undefined
-      window.ttmux.pty.create({ cols, rows, paneId:pane.id, cwd: effectiveCwd, remote:pair ? {...remote,attachmentRoot:pair.remote} : remote, ticket:pane.launchTicket, ensureDirectory: ensureDir, freshLaunch }).then(({ id, cwd: localCwd, cwdFallback }) => {
+      window.ttmux.pty.create({ cols, rows, paneId:pane.id, cwd: effectiveCwd, remote:pair ? {...remote,attachmentRoot:pair.remote} : remote, ticket:pane.launchTicket, ensureDirectory: ensureDir, freshLaunch }).then(({ id, cwd: localCwd, cwdFallback, shellName }) => {
         if (disposed) {
           try { window.ttmux.pty.kill(id) } catch {}
           return
@@ -929,7 +931,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         ;(t as any).__ptyId = id
 
         // 广播 PTY 就绪事件（供 App.tsx 等外部逻辑监听）
-        window.dispatchEvent(new CustomEvent('ttmux:pty-ready', { detail: { paneId: pane.id, ptyId: id, localCwd, cwdFallback } }))
+        window.dispatchEvent(new CustomEvent('ttmux:pty-ready', { detail: { paneId: pane.id, ptyId: id, localCwd, cwdFallback, shellName } }))
 
         // onData 通过 ptyId 过滤，kill 旧 PTY 后旧 id 不会再有数据
         ptyDataUnsubRef.current = window.ttmux.pty.onData((ptyId, data, token) => {

@@ -41,3 +41,6 @@ package_log.txt
 electron.vite.config.*.mjs
 
 __pycache__/
+
+# Local macOS toolchain and verification runs
+/.build/

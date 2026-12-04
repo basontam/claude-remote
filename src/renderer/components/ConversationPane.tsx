@@ -168,42 +168,107 @@ function AssetPreview({opened,pane,directory,back,close,inspect,fullscreen,setFu
     <footer>{file&&(preview||opened.downloadReason)&&<div className="chat-verify"><span>只读 ·</span><span role="status">{status||'尚未校验'}</span><button disabled={busy||pane.remoteStatus?.phase!=='connected'} onClick={verify}>校验两端文件</button></div>}
       <div className="chat-asset-actions"><button onClick={()=>{setFullscreen(false);back()}}>返回引用处</button><button onClick={()=>void window.ttmux.copyText([previewDirectory.root,opened.ref.path].filter(Boolean).join('/'))}><Icon name="copy"/>复制路径</button></div></footer></aside>
 }
+function recommendConflictPlan(instances: NonNullable<PaneInfo['remoteStatus']>['blockInstances']) {
+  if (!instances?.length) return null
+  const busy = instances.filter(i => i.status === 'busy')
+  const mapped = instances.filter(i => i.target != null && !i.switched)
+  const ts = (i: (typeof instances)[number]) => (typeof i.updatedAt === 'number' && Number.isFinite(i.updatedAt) ? i.updatedAt : 0)
+  if (busy.length === 1) {
+    const primary = busy[0]
+    return {
+      keepPid: primary.pid,
+      terminatePids: instances.filter(i => i.pid !== primary.pid).map(i => i.pid),
+      label: `保留运行中的主进程（PID ${primary.pid}），优雅结束其余进程并接回`,
+    }
+  }
+  const maxTs = Math.max(...instances.map(ts))
+  if (mapped.length === 1 && ts(mapped[0]) >= maxTs && busy.length === 0) {
+    const primary = mapped[0]
+    return {
+      keepPid: primary.pid,
+      terminatePids: instances.filter(i => i.pid !== primary.pid).map(i => i.pid),
+      label: `保留受管主进程（PID ${primary.pid}），优雅结束其余冗余进程并接回`,
+    }
+  }
+  if (busy.length === 0) {
+    return {
+      keepPid: 0,
+      terminatePids: instances.map(i => i.pid),
+      label: '优雅结束闲置冲突进程并从最新会话记录干净接回',
+    }
+  }
+  const sorted = [...busy].sort((a, b) => (ts(b) - ts(a)) || ((b.target ? 1 : 0) - (a.target ? 1 : 0)))
+  const keep = sorted[0]
+  return {
+    keepPid: keep.pid,
+    terminatePids: instances.filter(i => i.pid !== keep.pid).map(i => i.pid),
+    label: `保留最新活跃进程（PID ${keep.pid}），优雅结束其余冲突进程并接回`,
+  }
+}
+
 function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
-  const [busy,setBusy]=useState<'continue'|'reclaim'|null>(null)
-  const [confirming,setConfirming]=useState(false)
+  const [busy,setBusy]=useState<'continue'|'reclaim'|'resolve'|null>(null)
+  const [confirmedPid,setConfirmedPid]=useState<number|null>(null)
+  const [confirmResolve,setConfirmResolve]=useState(false)
   const [error,setError]=useState('')
   const status=pane.remoteStatus
   const remote=pane.remote
   const sid=remote?.claudeSessionId
   const ptyId=pane.ptyId
-  useEffect(()=>{setConfirming(false);setError('');setBusy(null)},[status?.phase,status?.blockKind,status?.reason])
+  const instances=status?.blockInstances
+  useEffect(()=>{setConfirmedPid(null);setConfirmResolve(false);setError('');setBusy(null)},[ptyId,sid,status?.phase,status?.blockKind,status?.reason,status?.blockPids?.join(','),instances?.map(i=>i.pid).join(',')])
   if(!remote||!sid||ptyId==null||status?.phase!=='paused'||(!status.blockKind&&!status.missingTmux))return null
   const pair=savedSessionPair(remote.host,sid)??savedSessionPair(remote.host,sid.toLowerCase())
   const candidates=[pair?.remote,remote.attachmentRoot,remote.root]
-  const hostDirectory=candidates.find(p=>typeof p==='string'&&p.startsWith('/opt/claude-code/workspace'))
+  const hostDirectory=candidates.find(p=>typeof p==='string'&&(p==='/opt/claude-code/workspace'||p.startsWith('/opt/claude-code/workspace/')))
     ||candidates.find(p=>typeof p==='string'&&(p==='/workspace'||p.startsWith('/workspace/')))
     ||'/opt/claude-code/workspace'
   const pids=status.blockPids?.length?status.blockPids:[]
   const kind=status.blockKind
+  const canReclaim=kind==='unmapped'&&pids.length===1&&pids[0]>1&&!!window.ttmux.remote.reclaim
+  const canResolveConflict=kind==='conflict'&&pids.length>=2&&!!window.ttmux.remote.resolveConflict
+  const conflictPlan=canResolveConflict?recommendConflictPlan(instances):null
+  const confirming=canReclaim&&confirmedPid===pids[0]
   const badge=kind==='unmapped'?'未映射进程':kind==='conflict'?'进程冲突':kind==='uncertain'?'身份待核验':'会话已停止'
   const title=kind==='unmapped'?'远端已有该会话进程，但未映射到可接回终端'
     :kind==='conflict'?'远端存在多个同会话冲突进程'
     :kind==='uncertain'?'远端存在未识别身份的 Claude 进程'
     :'远端终端已停止，可安全恢复历史会话'
   const runContinue=async()=>{
-    setBusy('continue');setError('');setConfirming(false)
+    setBusy('continue');setError('');setConfirmedPid(null);setConfirmResolve(false)
     try{await window.ttmux.remote.continueSession(ptyId,hostDirectory)}
     catch(e){setError((e as Error)?.message||'恢复请求失败')}
     finally{setBusy(null)}
   }
   const runReclaim=async()=>{
-    if(!window.ttmux.remote.reclaim)return
+    if(!confirming||confirmedPid===null||!window.ttmux.remote.reclaim)return
     setBusy('reclaim');setError('')
     try{
-      const res=await window.ttmux.remote.reclaim(ptyId,hostDirectory)
+      const res=await window.ttmux.remote.reclaim(ptyId,confirmedPid,hostDirectory)
       if(!res?.ok&&res?.error)setError(res.error)
-      else setConfirming(false)
+      else setConfirmedPid(null)
     }catch(e){setError((e as Error)?.message||'接管请求失败')}
+    finally{setBusy(null)}
+  }
+  const prepareResolve=async()=>{
+    if(!canResolveConflict||!window.ttmux.remote.resolveConflict)return
+    if(conflictPlan){setConfirmResolve(true);return}
+    setBusy('resolve');setError('')
+    try{
+      const res=await window.ttmux.remote.resolveConflict(ptyId,-1,[],hostDirectory)
+      if(!res?.ok&&res?.error)setError(res.error)
+      else setConfirmResolve(true)
+    }catch(e){setError((e as Error)?.message||'核对冲突进程失败')}
+    finally{setBusy(null)}
+  }
+  const runResolve=async()=>{
+    if(!conflictPlan||!window.ttmux.remote.resolveConflict)return
+    setBusy('resolve');setError('')
+    try{
+      const res=await window.ttmux.remote.resolveConflict(ptyId,conflictPlan.keepPid,conflictPlan.terminatePids,hostDirectory)
+      if(!res?.ok&&res?.error)setError(res.error)
+      else setConfirmResolve(false)
+    }catch(e){setError((e as Error)?.message||'清理冲突进程失败')}
     finally{setBusy(null)}
   }
   return <section className="chat-recovery-card" data-kind={kind||'absent'} role="alert" aria-label="远端会话恢复引导">
@@ -214,16 +279,35 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
     </div>
     {status.reason&&<p className="chat-recovery-desc">{status.reason}</p>}
     {kind==='unmapped'&&<p className="chat-recovery-hint">如该进程属于其他已关闭终端残留的空闲进程，可先点击「重新检测并连接」尝试自动回收；若仍被拦截，可在确认无正在写入任务后点击「优雅结束残留进程并接管」。</p>}
+    {kind==='conflict'&&<p className="chat-recovery-hint">通常由其他命令行终端执行 /resume 产生残留进程导致。可点击「清理冲突进程并接回」核对各进程状态，保留主进程并优雅清理闲置冗余进程。</p>}
+    {!!instances?.length&&kind==='conflict'&&<ul className="chat-recovery-list">
+      {instances.map(inst=>{
+        const tags=[
+          inst.status==='busy'?'运行中':inst.status==='idle'?'空闲':'状态未知',
+          inst.canonical?'受管主终端':inst.switched?'切换残留':inst.target?'已映射终端':'未映射',
+          inst.attachedClients===0||inst.detachedTmux||inst.orphan?'无终端附着':inst.quietClients?'连接静默':undefined,
+        ].filter(Boolean).join(' · ')
+        return <li key={inst.pid}><code>PID {inst.pid}</code> — {tags}</li>
+      })}
+    </ul>}
     {confirming&&<div className="chat-recovery-confirm">
       <p>确认向远端残留进程{pids.length?`（PID ${pids.join(', ')}）`:''}发送优雅退出信号（SIGTERM）并重新接回？请先确认其他终端没有正在执行写入的任务。</p>
       <div className="chat-recovery-actions">
         <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runReclaim()}>{busy==='reclaim'?'正在结束并接管…':'确认结束并接管'}</button>
-        <button type="button" disabled={busy!==null} onClick={()=>setConfirming(false)}>取消</button>
+        <button type="button" disabled={busy!==null} onClick={()=>setConfirmedPid(null)}>取消</button>
       </div>
     </div>}
-    {!confirming&&<div className="chat-recovery-actions">
+    {confirmResolve&&conflictPlan&&<div className="chat-recovery-confirm">
+      <p>确认{conflictPlan.label}（将向 PID {conflictPlan.terminatePids.join(', ')} 发送优雅退出信号 SIGTERM）？</p>
+      <div className="chat-recovery-actions">
+        <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runResolve()}>{busy==='resolve'?'正在清理并接回…':'确认清理并接回'}</button>
+        <button type="button" disabled={busy!==null} onClick={()=>setConfirmResolve(false)}>取消</button>
+      </div>
+    </div>}
+    {!confirming&&!confirmResolve&&<div className="chat-recovery-actions">
       <button type="button" className="primary" disabled={busy!==null} onClick={()=>void runContinue()}>{busy==='continue'?'正在连接…':kind?'重新检测并连接':'继续恢复会话'}</button>
-      {kind==='unmapped'&&window.ttmux?.remote?.reclaim&&<button type="button" className="danger" disabled={busy!==null} onClick={()=>setConfirming(true)}>优雅结束残留进程并接管</button>}
+      {canReclaim&&<button type="button" className="danger" disabled={busy!==null} onClick={()=>setConfirmedPid(pids[0])}>优雅结束残留进程并接管</button>}
+      {canResolveConflict&&<button type="button" className="danger" disabled={busy!==null} onClick={()=>void prepareResolve()}>{busy==='resolve'?'正在核对进程…':'清理冲突进程并接回'}</button>}
       <button type="button" className="ghost" onClick={terminal}>切换到终端模式</button>
     </div>}
     {error&&<p className="chat-approval-error">{error}</p>}
@@ -473,7 +557,8 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     if(!connected){setNotice('远端目录未连接');return}
     if(request.current)void window.ttmux.remote.cancel(request.current)
     const token=request.current=crypto.randomUUID()
-    setNotice('正在定位远端文件…');setOpened(null)
+    setNotice('正在定位远端文件…')
+    if(lookup)setOpened(null)
     try{
       for(let attempt=0;attempt<2;attempt++){
         const target=await window.ttmux.remote.directory(pane.ptyId!)
@@ -572,6 +657,13 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const preview=opened&&directory?.key===opened.directoryKey?opened:null
   const [assetFullscreen,setAssetFullscreen]=useState(false)
   useEffect(()=>{if(!preview||!visible)setAssetFullscreen(false)},[!!preview,visible])
+  function closeAsset() {
+    if(request.current)void window.ttmux.remote.cancel(request.current)
+    request.current=''
+    setNotice('')
+    setAssetFullscreen(false)
+    setOpened(null)
+  }
   const filesVisible=projectFilesVisible||!!preview
   const hasAgents=agents.size>0
   const hasAgentRail=hasAgents||hasEarlier
@@ -619,5 +711,5 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     </section>{currentAgent&&<AgentReader key={currentAgent.key} agent={currentAgent} index={[...agents.keys()].indexOf(currentAgent.key)} connected={connected}
       root={root} history={history} notice={notice} open={openAgent} back={()=>choose(null)} tasks={narrow&&!filesVisible?()=>setDrawer(true):undefined}/>}
     <ConversationSelection reader={reader} pane={pane} visible={visible&&!drawerVisible&&!(narrow&&preview)} readOnly={!!currentAgent} terminal={terminal}/>
-    {useAgentDrawer&&railVisible&&rail}{!useAgentDrawer&&railVisible&&inspector&&createPortal(rail,inspector)}{preview&&directory&&inspector&&createPortal(<AssetPreview key={preview.token} opened={preview} directory={directory} pane={pane} fullscreen={assetFullscreen&&visible} setFullscreen={setAssetFullscreen} inspect={r=>void open(r,preview.source,false)} close={()=>{setAssetFullscreen(false);setOpened(null)}} back={()=>{setAssetFullscreen(false);if(preview.source!==currentAgent?.source)jump(preview.source);setOpened(null)}}/>,inspector)}</div>
+    {useAgentDrawer&&railVisible&&rail}{!useAgentDrawer&&railVisible&&inspector&&createPortal(rail,inspector)}{preview&&directory&&inspector&&createPortal(<AssetPreview key={preview.token} opened={preview} directory={directory} pane={pane} fullscreen={assetFullscreen&&visible} setFullscreen={setAssetFullscreen} inspect={r=>void open(r,preview.source,false)} close={closeAsset} back={()=>{if(preview.source!==currentAgent?.source)jump(preview.source);closeAsset()}}/>,inspector)}</div>
 }
