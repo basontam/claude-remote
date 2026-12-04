@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(claude_remote)
+set(DEPS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.native-deps")
+add_library(ssh SHARED IMPORTED)
+set_target_properties(ssh PROPERTIES IMPORTED_LOCATION "${DEPS}/lib/libssh.so")
+add_library(remote SHARED remote.cpp)
+target_include_directories(remote PRIVATE "${DEPS}/include")
+target_link_libraries(remote PRIVATE ssh "${DEPS}/lib/libcrypto.a" libace_napi.z.so)

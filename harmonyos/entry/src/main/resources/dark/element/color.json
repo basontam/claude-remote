@@ -1,0 +1,60 @@
+{
+  "color": [
+    {
+      "name": "conversation_link",
+      "value": "#83b9ee"
+    },
+    {
+      "name": "conversation_surface",
+      "value": "#191919"
+    },
+    {
+      "name": "workspace_surface",
+      "value": "#1c1c1c"
+    },
+    {
+      "name": "workspace_icon",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "syntax_comment",
+      "value": "#7f8794"
+    },
+    {
+      "name": "syntax_keyword",
+      "value": "#c792ea"
+    },
+    {
+      "name": "syntax_string",
+      "value": "#86efac"
+    },
+    {
+      "name": "syntax_number",
+      "value": "#fbbf24"
+    },
+    {
+      "name": "syntax_type",
+      "value": "#5eead4"
+    },
+    {
+      "name": "syntax_fn",
+      "value": "#93c5fd"
+    },
+    {
+      "name": "syntax_key",
+      "value": "#7dd3fc"
+    },
+    {
+      "name": "syntax_diff_add",
+      "value": "#86efac"
+    },
+    {
+      "name": "syntax_diff_del",
+      "value": "#fca5a5"
+    },
+    {
+      "name": "syntax_diff_meta",
+      "value": "#93c5fd"
+    }
+  ]
+}

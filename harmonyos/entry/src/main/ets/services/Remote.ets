@@ -1,0 +1,587 @@
+import {
+  classifyProtocolError,
+  parseEnsureReport,
+  reclaimCommand,
+  resolveCommand,
+  recommendConflictResolution,
+  EnsureReport,
+  ProcessInstance,
+  TargetPidStart
+} from '../desktop/sessionProtocol';
+import { Info, Matches, Located, FileRef, findDelivery, projectFileRoot, projectQueryPath } from '../desktop/references';
+import { parseTerminalPromptLines, buildPromptKeystrokes, Question, QuestionAction, Message } from '../desktop/interactions';
+import { common } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { util } from '@kit.ArkTS';
+import asset from '@ohos.security.asset';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { request } from 'libremote.so';
+
+const CONFIG = '/opt/claude-code/home/.claude';
+export const WORKSPACE = '/opt/claude-code/workspace';
+const PACKED_PYTHON = "python3 -I -B -c " + quote("import sys,zlib,base64;exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())))");
+const ENTRY = '/usr/local/bin/serversync-session';
+const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function quote(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
+export function directoryPath(value: string): string {
+  const path = value.replace(/^\/workspace(?=\/|$)/, WORKSPACE).replace(/\/+$/, '');
+  if ((path !== WORKSPACE && !path.startsWith(WORKSPACE + '/')) || path.split('/').includes('..') || /[\x00-\x1f\x7f]/.test(path)) throw Error('请选择受管工作区内的目录');
+  return path;
+}
+function directory(value: string): string { return directoryPath(value); }
+export interface SessionConflict {
+  session: Session;
+  kind: string;
+  reason: string;
+  instances: ProcessInstance[];
+  unidentified: number[];
+  keepPid: number;
+  terminatePids: number[];
+  planReason: string;
+  busyExternal: boolean;
+}
+export interface Host { name: string; address: string; port: string; user: string; pin: string }
+export interface Identity { id: string; publicKey: string }
+export interface Session { revision?:string; unchanged?:boolean; id: string; summary: string; cwd: string; conversationExcerpt?: string; hasConversation?: boolean; mtime?: number }
+export interface Approval { id: string; tool: string; toolInput: Object }
+export interface FileItem { name: string; kind: string; size: number }
+export interface Files { entries: FileItem[]; more: boolean }
+export interface FilePreview { text?: string; image?: string; error?: string }
+interface Uploaded {name:string;bytes:number;sha256:string}
+interface FileStat { size:number; version:string }
+interface Meter { used_pct?: number }
+interface Limits { five_hour?: Meter; seven_day?: Meter }
+interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
+interface Hook { kind?: string }
+export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number }
+export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
+export interface Menu { choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
+interface Envelope { ok: boolean; data: ControlData }
+export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
+export function validateMessage(text:string):void {
+  if (!text.trim() || text.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw Error('消息为空、过长或含控制字符');
+}
+
+export function writablePrompt(view: Screen | undefined, exclusive: boolean): boolean {
+  return (exclusive || view?.canControl === true) && view?.phase === 'idle' && view.nativeInput === 'idle' &&
+    !view.openMenuField && !view.pendingApprovalCount;
+}
+
+function buildConflictFromReport(s: Session, report: EnsureReport, fallbackReason: string): SessionConflict {
+  const instances: ProcessInstance[] = Array.isArray(report.instances) ? report.instances : [];
+  const unidentified: number[] = Array.isArray(report.unidentified) ? report.unidentified : [];
+  const pids: number[] = instances.map((item: ProcessInstance) => item.pid).concat(unidentified);
+  const state: string = instances.length > 1 ? 'conflict' : report.state === 'active' ? 'uncertain' : report.state;
+  const classified = classifyProtocolError('Session ' + state + '; PIDs ' + JSON.stringify(pids));
+  const rec = recommendConflictResolution(instances);
+  const busyExternal: boolean = state === 'unmapped' && instances.length === 1 && instances[0].status === 'busy';
+  return {
+    session: s,
+    kind: classified.blockKind || state,
+    reason: classified.reason || fallbackReason,
+    instances: instances,
+    unidentified: unidentified,
+    keepPid: rec.keepPid,
+    terminatePids: rec.terminatePids,
+    planReason: rec.reason,
+    busyExternal: busyExternal
+  };
+}
+
+function requireActiveReport(raw:string):EnsureReport {
+  const report=parseEnsureReport(raw);
+  if (!Array.isArray(report.instances)) throw Error('远端会话报告缺少进程列表');
+  if (report.state==='active' && report.instances.length===1 && !report.unidentified?.length) return report;
+  const pids=report.instances.map((item) => item.pid).concat(report.unidentified || []);
+  const state=report.instances.length>1 ? 'conflict' : report.state==='active' ? 'uncertain' : report.state;
+  throw Error(classifyProtocolError('Session '+state+'; PIDs '+JSON.stringify(pids)).reason);
+}
+
+function applyHook(data: ControlData): void {
+  const kind = data.hook?.kind;
+  if (data.view && kind && ['prompt','pre_tool','post_tool','approval'].includes(kind)) {
+    data.view.phase = kind === 'approval' ? 'approval' : 'busy';
+  }
+}
+
+export class Remote {
+  context: common.UIAbilityContext;
+  store: preferences.Preferences;
+  owner: string = '';
+  token: string = '';
+  sid: string = '';
+  session: string = '';
+  identity: string = '';
+  root: string = WORKSPACE;
+  cursor: number = 0;
+  atTail:boolean=false;
+  transcript: string = '';
+  peekSid: string = '';
+  lastConflict?: SessionConflict = undefined;
+  decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
+  encoder: util.TextEncoder = new util.TextEncoder();
+  controls: string = '';
+  private catalogProgram:string='';
+  private transcriptProgram:string='';
+  private catalogRows:Map<string,Session>=new Map();
+
+  constructor(ctx: common.UIAbilityContext) {
+    this.context = ctx;
+    this.store = preferences.getPreferencesSync(ctx, { name: 'claude_remote' });
+  }
+  get(key: string): string { return this.store.getSync(key, '') as string; }
+  async save(key: string, value: string): Promise<void> { this.store.putSync(key, value); await this.store.flush(); }
+  async raw(name: string): Promise<string> { return this.decoder.decodeToString(await this.context.resourceManager.getRawFileContent(name)); }
+  async keySecret(id: string, create: boolean): Promise<string> {
+    const attrs: asset.AssetMap = new Map();
+    attrs.set(asset.Tag.ALIAS, this.encoder.encodeInto('claude-remote-' + id));
+    if (create) {
+      const pass = util.generateRandomUUID() + util.generateRandomUUID();
+      attrs.set(asset.Tag.SECRET, this.encoder.encodeInto(pass));
+      attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+      await asset.add(attrs);
+      return pass;
+    }
+    attrs.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
+    const rows = await asset.query(attrs);
+    if (!rows.length) throw Error('设备密钥的解锁凭据不可用');
+    return this.decoder.decodeToString(rows[0].get(asset.Tag.SECRET) as Uint8Array);
+  }
+  async makeKey(algorithm: string, importing: boolean, password: string): Promise<Identity> {
+    let pem = '';
+    if (importing) {
+      const urls = await new picker.DocumentViewPicker(this.context).select({ maxSelectNumber: 1 });
+      if (!urls.length) throw Error('已取消导入');
+      const file = fs.openSync(urls[0], fs.OpenMode.READ_ONLY);
+      try {
+        const size = fs.statSync(file.fd).size;
+        if (size < 1 || size > 65536) throw Error('私钥文件大小无效');
+        const buffer = new ArrayBuffer(size);
+        const count = fs.readSync(file.fd, buffer);
+        pem = this.decoder.decodeToString(new Uint8Array(buffer, 0, count));
+      } finally { fs.closeSync(file); }
+    }
+    const id = util.generateRandomUUID();
+    const pass = await this.keySecret(id, true);
+    const path = this.context.filesDir + '/' + id;
+    try {
+      const pub = await request(importing ? 'import' : 'generate', importing ? [path, pass, pem, password] : [path, pass, algorithm]);
+      const result: Identity = { id: id, publicKey: pub };
+      await this.save('key', JSON.stringify(result));
+      return result;
+    } catch (e) {
+      const attrs: asset.AssetMap = new Map();
+      attrs.set(asset.Tag.ALIAS, this.encoder.encodeInto('claude-remote-' + id));
+      await asset.remove(attrs);
+      throw Error((e as Error).message);
+    }
+  }
+  async copyKey(key: Identity): Promise<void> {
+    await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, key.publicKey));
+  }
+  endpoint(h: Host): string[] {
+    if (!h.address.trim() || !h.user.trim() || !/^\d{1,5}$/.test(h.port) || Number(h.port) < 1 || Number(h.port) > 65535) throw Error('请填写地址、有效端口和登录账户');
+    return [h.address.trim(), h.port, h.user.trim()];
+  }
+  async probe(h: Host): Promise<string> { return request('probe', this.endpoint(h)); }
+  async authorize(h: Host, key: Identity, password: string): Promise<void> { await request('authorize', this.endpoint(h).concat([h.pin, password, key.publicKey])); }
+  async connect(h: Host, key: Identity): Promise<void> {
+    const next = util.generateRandomUUID();
+    await request('login', this.endpoint(h).concat([h.pin, this.context.filesDir + '/' + key.id, await this.keySecret(key.id, false), next]));
+    this.catalogRows.clear(); this.owner = next; this.resetSession();
+  }
+  resetSession(): void { this.sid = ''; this.identity = ''; this.session = ''; this.token = ''; this.cursor = 0; this.transcript = ''; this.peekSid = ''; this.atTail=false; }
+  boundTo(sid:string):boolean {
+    return !!sid && sid===this.sid && !!this.owner && !!this.token && !!this.identity && !!this.session;
+  }
+  async detach():Promise<void> {
+    if (this.owner && this.token) await request('detach',[this.owner,this.token]);
+    this.resetSession();
+  }
+  async online():Promise<boolean> {
+    if (!this.owner) return false;
+    return (await request('online',[this.owner])) === 'online';
+  }
+  async close(): Promise<void> {
+    const old = this.owner;
+    this.catalogRows.clear(); this.owner = ''; this.resetSession();
+    if (old) await request('close', [old]);
+  }
+  async exec(cmd: string, input: string = ''): Promise<string> { return request('exec', [this.owner, cmd, input]); }
+  async list(): Promise<Session[]> {
+    const owner=this.owner;
+    const known:Record<string,string>={};
+    this.catalogRows.forEach((s:Session,id:string) => { if (s.revision) known[id]=s.revision; });
+    if (!this.catalogProgram) this.catalogProgram=await this.raw('catalog.txt');
+    const raw=await this.exec('CLAUDE_CONFIG_DIR='+quote(CONFIG)+' '+PACKED_PYTHON+' --known-revisions',
+      this.catalogProgram+'\n'+JSON.stringify(known)+'\n');
+    if (owner!==this.owner) throw Error('主机连接已更换');
+    const next=new Map<string,Session>();
+    const sessions:Session[]=[];
+    for (const line of raw.trim().split('\n')) {
+      if (!line) continue;
+      const row=JSON.parse(line) as Session;
+      if (!uuid.test(row.id)) continue;
+      const session=row.unchanged ? this.catalogRows.get(row.id) : row;
+      if (!session || (row.unchanged && session.revision!==row.revision)) throw Error('列表版本已变化，请重新读取');
+      next.set(row.id,session);
+      if (session.hasConversation) sessions.push(session);
+    }
+    this.catalogRows=next;
+    return sessions;
+  }
+  private async rpc(op: string, fields: Record<string,Object>): Promise<Envelope> {
+    fields['op'] = op; fields['sid'] = this.sid; fields['runtime'] = 'managed'; fields['token'] = this.token;
+    fields['identity'] = this.identity; fields['session'] = this.session; fields['config'] = CONFIG;
+    if (!this.controls) this.controls = await this.raw('controls.txt');
+    const script = "import base64,zlib,sys;n={'__name__':'mobile'};exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),n);n['serve']()";
+    const reply = JSON.parse(await this.exec('python3 -I -B -c ' + quote(script), this.controls + '\n' + JSON.stringify(fields) + '\n')) as Envelope;
+    return reply;
+  }
+  async steer(text: string, generation: string): Promise<string> {
+    try {
+      const reply = await this.rpc('send-now',{'text':text,'generation':generation});
+      if (!reply.ok) return 'unavailable';
+      return reply.data.submission === 'written' ? 'written' : 'uncertain';
+    } catch (e) { return 'uncertain'; }
+  }
+  async control(op: string, fields: Record<string,Object> = {}): Promise<ControlData> {
+    const token=this.token;
+    const reply = await this.rpc(op,fields);
+    if (!reply.ok || reply.data.reason) {
+      if (op==='read' && this.token===token && reply.data.reason==='原终端连接已更换') await this.detach();
+      throw Error(reply.data.reason || '远端控制失败');
+    }
+    applyHook(reply.data);
+    if (reply.data.snapshot) applyHook(reply.data.snapshot);
+    return reply.data;
+  }
+  async inspectSession(sid: string): Promise<EnsureReport> {
+    if (!uuid.test(sid)) throw Error('会话 UUID 无效');
+    const raw = await this.exec(ENTRY + ' inspect managed ' + sid);
+    return parseEnsureReport(raw);
+  }
+  async detachQuietPeers(): Promise<ControlData | undefined> {
+    if (!this.sid || !this.token || !this.identity || !this.session) return undefined;
+    try {
+      const res = await this.control('detach-peers', { 'includeSnapshot': true });
+      return res.snapshot || res;
+    } catch {
+      return undefined;
+    }
+  }
+  async resolveSessionConflict(conflict: SessionConflict): Promise<void> {
+    const sid = conflict.session.id;
+    if (!uuid.test(sid)) throw Error('会话 UUID 无效');
+    const fresh = await this.inspectSession(sid);
+    if (fresh.state === 'active' || fresh.state === 'absent') {
+      this.lastConflict = undefined;
+      return;
+    }
+    if (fresh.unidentified && fresh.unidentified.length > 0) {
+      this.lastConflict = buildConflictFromReport(conflict.session, fresh, conflict.reason);
+      throw Error('远端存在未识别身份的 Claude 进程，已停止清理');
+    }
+    if (fresh.state === 'unmapped' && fresh.instances.length === 1) {
+      const only = fresh.instances[0];
+      if (!only.start || only.ambiguous) {
+        this.lastConflict = buildConflictFromReport(conflict.session, fresh, conflict.reason);
+        throw Error('远端残留进程身份无法唯一核验，已停止接管');
+      }
+      try {
+        await this.exec(reclaimCommand('managed', sid, only.pid, only.start));
+      } catch (e) {
+        const msg = (e as Error).message || String(e);
+        if (/Invalid session command/i.test(msg)) {
+          throw Error('远端 /usr/local/bin/serversync-session 版本较旧，请先更新远端脚本');
+        }
+        throw Error(classifyProtocolError(msg).reason);
+      }
+      this.lastConflict = undefined;
+      return;
+    }
+    if (fresh.state !== 'conflict' && fresh.state !== 'unmapped') {
+      this.lastConflict = buildConflictFromReport(conflict.session, fresh, conflict.reason);
+      throw Error('远端进程状态已变化，请重新检测');
+    }
+    const rec = recommendConflictResolution(fresh.instances);
+    const keepPid = conflict.keepPid >= 0 && (conflict.keepPid === 0 || fresh.instances.some((i: ProcessInstance) => i.pid === conflict.keepPid))
+      ? conflict.keepPid : rec.keepPid;
+    const requestedPids = conflict.terminatePids.length > 0 && conflict.terminatePids.every((p: number) => fresh.instances.some((i: ProcessInstance) => i.pid === p))
+      ? conflict.terminatePids : rec.terminatePids;
+    const targets: TargetPidStart[] = [];
+    for (const pid of requestedPids) {
+      if (keepPid > 0 && pid === keepPid) continue;
+      const inst = fresh.instances.find((i: ProcessInstance) => i.pid === pid);
+      if (!inst || !inst.start || inst.ambiguous) {
+        this.lastConflict = buildConflictFromReport(conflict.session, fresh, conflict.reason);
+        throw Error('远端冲突进程列表已变化，请核对后重新确认');
+      }
+      targets.push({ pid: inst.pid, start: inst.start });
+    }
+    if (!targets.length) {
+      this.lastConflict = buildConflictFromReport(conflict.session, fresh, conflict.reason);
+      throw Error('没有可安全清理的冲突进程');
+    }
+    try {
+      await this.exec(resolveCommand('managed', sid, keepPid, targets));
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      if (/Invalid session command/i.test(msg)) {
+        throw Error('远端 /usr/local/bin/serversync-session 版本较旧，暂不支持在线清理多进程冲突（请先更新远端脚本）');
+      }
+      throw Error(classifyProtocolError(msg).reason);
+    }
+    this.lastConflict = undefined;
+  }
+  async open(s: Session, create: boolean): Promise<void> {
+    if (!uuid.test(s.id)) throw Error('会话 UUID 无效');
+    this.lastConflict = undefined;
+    const root = directory(s.cwd || WORKSPACE);
+    const version = (await this.exec(ENTRY + ' version')).trim();
+    if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
+    if (create && (s.summary.length > 120 || /[\x00-\x1f\x7f]/.test(s.summary))) throw Error('会话标题无效');
+    const cmd = ENTRY + (create ? ' new managed ' : ' ensure managed ') + s.id + ' ' + quote(root) + (create && s.summary ? ' ' + quote('--name=' + s.summary) : '');
+    let raw:string;
+    try { raw=await this.exec(cmd); }
+    catch (e) {
+      const failure = classifyProtocolError((e as Error).message);
+      if (failure.blockKind === 'conflict' || failure.blockKind === 'unmapped' || failure.blockKind === 'uncertain') {
+        try {
+          const inspected = await this.inspectSession(s.id);
+          this.lastConflict = buildConflictFromReport(s, inspected, failure.reason);
+        } catch {
+          const fallbackInstances: ProcessInstance[] = (failure.blockPids || []).map((pid: number): ProcessInstance => ({ pid: pid }));
+          this.lastConflict = {
+            session: s,
+            kind: failure.blockKind,
+            reason: failure.reason,
+            instances: fallbackInstances,
+            unidentified: failure.blockKind === 'uncertain' ? (failure.blockPids || []) : [],
+            keepPid: 0,
+            terminatePids: failure.blockPids || [],
+            planReason: '清理远端冲突或残留进程并接回',
+            busyExternal: false
+          };
+        }
+      }
+      throw Error(failure.reason);
+    }
+    try {
+      requireActiveReport(raw);
+    } catch (e) {
+      try {
+        const parsed = parseEnsureReport(raw);
+        this.lastConflict = buildConflictFromReport(s, parsed, (e as Error).message);
+      } catch { /* ignore */ }
+      throw e as Error;
+    }
+    const token=util.generateRandomUUID();
+    await request('attach',[this.owner, ENTRY + ' attach managed ' + s.id + ' ' + token, token]);
+    // The native channel is replaced only after attach succeeds.
+    this.resetSession();
+    this.root=root; this.sid=s.id; this.token=token;
+    try {
+      for (let i = 0; i < 8; i++) {
+        const proof = await this.control('host-confirm');
+        if (proof.confirmed && proof.identity && proof.session) {
+          this.identity = proof.identity; this.session = proof.session; this.lastConflict = undefined;
+          return;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 350));
+      }
+      // A competing process can appear between ensure and PTY attach.
+      const afterRaw = await this.exec(ENTRY+' inspect managed '+s.id);
+      try {
+        requireActiveReport(afterRaw);
+      } catch (e) {
+        try {
+          this.lastConflict = buildConflictFromReport(s, parseEnsureReport(afterRaw), (e as Error).message);
+        } catch { /* ignore */ }
+        throw e as Error;
+      }
+      throw Error('未收到当前终端的接回确认，请重新接回');
+    } catch (e) {
+      try { await this.detach(); } finally { this.resetSession(); }
+      throw e as Error;
+    }
+  }
+  async peekMessages(sid: string, root: string): Promise<Page> {
+    if (!uuid.test(sid)) throw Error('会话 UUID 无效');
+    const resolvedRoot = directory(root || WORKSPACE);
+    if (this.peekSid !== sid) {
+      this.peekSid = sid;
+      this.transcript = '';
+      this.cursor = 0;
+      this.atTail = false;
+      this.root = resolvedRoot;
+    }
+    const page = await this.transcriptPage({
+      'sid': sid,
+      'config': CONFIG,
+      'root': resolvedRoot,
+      'identity': this.transcript,
+      'offset': this.cursor,
+      'recent': true
+    });
+    this.transcript = page.identity;
+    this.cursor = page.offset;
+    this.atTail = !page.more;
+    return page;
+  }
+  private async transcriptPage(req:Record<string,Object>):Promise<Page> {
+    const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
+    if (!this.transcriptProgram) this.transcriptProgram=await this.raw('conversation.txt');
+    return JSON.parse(await this.exec(PACKED_PYTHON+' '+quote(param),this.transcriptProgram+'\n')) as Page;
+  }
+  async messages(): Promise<Page> {
+    const token=this.token;
+    try { await request('drain', [this.owner, token]); }
+    catch (e) {
+      if (token===this.token && (e as Error).message.includes('远端会话已结束或已切换')) await this.detach();
+      throw e as Error;
+    }
+    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true});
+    this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more; return page;
+  }
+  async earlier(before:number,historyTurns:number):Promise<Page> {
+    const log=this.transcript, session=this.sid, token=this.token;
+    if (!log || before<=0 || before>this.cursor) throw Error('历史位置已变化，请重新读取');
+    const page=await this.transcriptPage({'sid':session,'config':CONFIG,'root':this.root,'identity':log,'before':before,'historyTurns':historyTurns});
+    if (this.sid!==session || this.token!==token || this.transcript!==log || page.identity!==log || page.reset ||
+        page.before===undefined || !Number.isSafeInteger(page.before) || page.before<0 || page.before>=before || page.offset!==before) {
+      throw Error('会话记录已变化，请重新读取');
+    }
+    return page;
+  }
+  async fileCall(op: string, path: string, offset: number = 0, root: string = this.root, query: string = ''): Promise<string> {
+    if (!this.identity) throw Error('请先接回会话');
+    const req: Record<string,Object> = { 'op':op, 'root':directory(root), 'query':query, 'path':path, 'offset':offset, 'inlineLimit':524288 };
+    const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
+    let cmd = 'python3 -I -B - ' + quote(param);
+    if (op === 'open-preview') {
+      // The Mac helper bounds reads and refuses symlinks. Convert its compressed reply into a small text/image preview.
+      const convert = "import sys,json,zlib,base64;d=json.load(sys.stdin);b=zlib.decompress(base64.b64decode(d['data'])) if 'data' in d else None;t='png' if b and b.startswith(bytes.fromhex('89504e470d0a1a0a')) else 'jpeg' if b and b.startswith(bytes.fromhex('ffd8ff')) else '';r={'error':'文件超过预览上限或不支持预览'} if b is None else {'image':'data:image/'+t+';base64,'+base64.b64encode(b).decode()} if t else {'error':'暂不支持该二进制格式'} if bytes([0]) in b else {'text':b.decode('utf-8',errors='replace')};print(json.dumps(r))";
+      cmd += ' | python3 -I -B -c ' + quote(convert);
+    }
+    return this.exec(cmd, await this.raw('workspace-read.py'));
+  }
+  async files(path: string, offset: number = 0, root: string = this.root): Promise<Files> {
+    return JSON.parse(await this.fileCall('list',path,offset,root)) as Files;
+  }
+  async preview(path: string, root: string = this.root): Promise<FilePreview> {
+    return JSON.parse(await this.fileCall('open-preview',path,0,root)) as FilePreview;
+  }
+  get projectRoot():string { return projectFileRoot(this.root); }
+  async locate(ref: FileRef, baseRoot:string=this.projectRoot, lookup:boolean=true): Promise<Located> {
+    return findDelivery(ref, async (path:string, root?:string):Promise<Info> =>
+      {
+        try { return JSON.parse(await this.fileCall('inspect',path,0,root || baseRoot)) as Info; }
+        catch (e) { throw Error((e as Error).message.trim()); }
+      },
+      lookup ? async (name:string, root?:string):Promise<Matches> => {
+        const scoped = root || baseRoot;
+        return JSON.parse(await this.fileCall('find',projectQueryPath(scoped,ref.path,name),0,scoped)) as Matches;
+      } : undefined);
+  }
+  async search(query:string,root:string):Promise<Matches> {
+    return JSON.parse(await this.fileCall('search','',0,root,query)) as Matches;
+  }
+  async upload(uri:string,name:string,id:string):Promise<string> {
+    if (!this.identity) throw Error('请先接回会话');
+    const token=this.token, root=directory(this.root);
+    const file=fs.openSync(uri,fs.OpenMode.READ_ONLY);
+    try {
+      const info=fs.statSync(file.fd);
+      if (!info.isFile()) throw Error('请选择普通文件');
+      const spec:Record<string,Object>={'root':root,'name':name,'size':info.size};
+      const param=new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(spec)));
+      const cmd='python3 -I -B -c ' + quote(await this.raw('workspace-upload.py')) + ' ' + quote(param);
+      const response=await request('upload',[this.owner,cmd,String(file.fd),String(info.size),id]);
+      const br=response.indexOf('\n'), result=JSON.parse(response.slice(br+1)) as Uploaded;
+      if (br!==64 || result.sha256!==response.slice(0,br) || result.bytes!==info.size) throw Error('附件内容校验失败');
+      if (!result.name || /[\/\\\x00-\x1f\x7f]/.test(result.name) || result.name==='.' || result.name==='..') throw Error('附件回执路径无效');
+      if (token!==this.token) throw Error('会话已更换，无法引用该附件');
+      return '/workspace' + root.slice(WORKSPACE.length) + '/.tmp/' + result.name;
+    } finally { fs.closeSync(file); }
+  }
+  async uploadProgress(id:string):Promise<number> { return Number(await request('upload-progress',[id])); }
+  async cancelUpload(id:string):Promise<void> { await request('upload-cancel',[id]); }
+  async download(path:string,root:string,target:string):Promise<void> {
+    const meta = JSON.parse(await this.fileCall('stat',path,0,root)) as FileStat;
+    const req: Record<string,Object> = {'op':'read','path':path,'root':directory(root),'version':meta.version};
+    const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
+    await request('download',[this.owner,'python3 -I -B - ' + quote(param),await this.raw('workspace-read.py'),target]);
+    if (fs.statSync(target).size !== meta.size) throw Error('下载长度与远端文件不一致');
+  }
+  async answer(shown: Question, action: QuestionAction, generation: string): Promise<void> {
+    const target = this.token;
+    const fetchPrompt = async (): Promise<Question | undefined> => {
+      const state = await this.control('read');
+      if (!state.exclusive || this.token !== target || !generation || state.view?.generation !== generation) throw Error('当前会话已切换或正在共享');
+      return state.promptLines ? parseTerminalPromptLines(state.promptLines) : undefined;
+    };
+    const before = await fetchPrompt();
+    if (!before || before.signature !== shown.signature) throw Error('问题已更新，请重新选择');
+    const steps = buildPromptKeystrokes(before,action);
+    if (!steps.length) throw Error('当前选项不可提交');
+    let navigated = false;
+    for (const step of steps) {
+      if (step.delayMs) await new Promise<void>((resolve) => setTimeout(resolve,step.delayMs));
+      const navigation = step.data === '\x1b[A' || step.data === '\x1b[B';
+      if (navigated && !navigation) {
+        const current = await fetchPrompt();
+        const targetIndex = action.type === 'submit' ? before.options.findIndex(o => o.isSubmit) : action.index;
+        if (!current || current.id !== shown.id || current.selectedIndex !== targetIndex) throw Error('选项位置已变化，请核对后再提交');
+        navigated = false;
+      }
+      await request('input',[this.owner,target,step.data]);
+      if (navigation) navigated = true;
+    }
+    for(let i=0;i<4;i++){
+      await new Promise<void>((resolve) => setTimeout(resolve,170));
+      if ((await fetchPrompt())?.signature !== before.signature) return;
+    }
+    throw Error('远端问题仍未变化，请核对结果');
+  }
+  async send(text: string, claim?: () => Promise<void>): Promise<boolean> {
+    const owner = this.owner;
+    const token = this.token;
+    const sid=this.sid, identity=this.identity, session=this.session;
+    const sameTarget=():boolean => this.boundTo(sid) && owner===this.owner && token===this.token &&
+      identity===this.identity && session===this.session;
+    if (!sameTarget()) throw Error('当前会话尚未接回，草稿已保留');
+    validateMessage(text);
+    const state = await this.control('read');
+    if (!sameTarget()) throw Error('当前会话已更换');
+    if (!state.exclusive && state.view?.canControl !== true) {
+      if (claim) return false;
+      throw Error('其他客户端正在操作或暂时无法确认空闲，草稿已保留，请稍后发送');
+    }
+    if (!writablePrompt(state.view,state.exclusive === true)) {
+      if (claim || state.view?.openMenuField || state.view?.phase === 'busy' || state.view?.phase === 'approval' ||
+          (state.promptLines && parseTerminalPromptLines(state.promptLines))) return false;
+      throw Error('远端输入框尚未就绪，请核对终端中的草稿或菜单后重试');
+    }
+    if (!state.exclusive && (!state.view?.generation || !state.peerRevision)) throw Error('无法确认远端进程，请刷新后重试');
+    if (claim) await claim();
+    if (!sameTarget()) throw Error('当前会话已更换');
+    await request('input', [owner, token, '\x1b[200~' + text.replace(/\r\n?/g,'\n').replace(/\n/g,'\r') + '\x1b[201~']);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 120));
+      if (!sameTarget()) throw Error('会话已更换');
+      if (!state.exclusive) {
+        const after=await this.control('read',{'expectedDraft':text.replace(/\r\n?/g,'\n')});
+        if (!after.view || after.view.canControl !== true || after.peerRevision!==state.peerRevision ||
+            after.view.generation!==state.view?.generation || !after.draftMatches || !['draft','unknown'].includes(after.view.phase || '') ||
+            after.view.openMenuField || after.view.pendingApprovalCount) throw Error('共享输入状态已变化');
+      }
+      if (!sameTarget()) throw Error('会话已更换');
+      await request('input', [owner, token, '\r']);
+    } catch (e) {
+      throw Error('已粘贴消息，提交回执未确认，请核对远端输入框后再操作。'+(e as Error).message);
+    }
+    return true;
+  }
+}

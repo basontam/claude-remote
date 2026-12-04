@@ -1,0 +1,128 @@
+// ../src/main/agentHistory.ts
+function linkAgentPage(state, events) {
+  const { agents, pendingAgentNotices, pendingAgentUpdates, agentStops } = state;
+  const otherTools = /* @__PURE__ */ new Set();
+  for (const { agent, kind, name, tool } of events) {
+    if (agent?.record === "spawn" && !agents.has(agent.key)) agents.set(agent.key, "");
+    if (kind === "start" && tool) {
+      otherTools.add(tool);
+      if (name === "TaskStop") agentStops.add(tool);
+    }
+  }
+  const deferred = [];
+  for (const [id, event] of pendingAgentUpdates) {
+    const { agent, tool } = event;
+    if (agent && agents.has(agent.key) || tool && (agents.has(tool) || agentStops.has(tool))) {
+      deferred.push(event);
+      pendingAgentUpdates.delete(id);
+    } else if (tool && otherTools.has(tool)) pendingAgentUpdates.delete(id);
+  }
+  for (const { agent } of [...deferred, ...events]) {
+    if (agent?.childId && agent.record !== "notice" && agents.get(agent.key) === "") agents.set(agent.key, agent.childId);
+  }
+  const byChild = /* @__PURE__ */ new Map();
+  if (deferred.length || pendingAgentNotices.size || events.some((e) => e.agent?.record === "notice" || e.stoppedAgentTask)) {
+    for (const [key, child] of agents) {
+      if (child) byChild.set(child, byChild.has(child) ? null : key);
+    }
+  }
+  function resolveNotice(event) {
+    const agent = event.agent;
+    const linked = agent.taskId ? byChild.get(agent.taskId) : void 0;
+    const key = agents.has(agent.key) ? !linked || linked === agent.key ? agent.key : void 0 : linked;
+    return key ? { ...event, agent: { ...agent, key } } : void 0;
+  }
+  const output = [];
+  function appendNotice(event) {
+    const linked = resolveNotice(event);
+    if (linked) {
+      output.push(linked);
+      return;
+    }
+    const { key, taskId, phase } = event.agent;
+    if ((taskId || key) && !agents.has(key)) {
+      const slot = JSON.stringify([key, taskId, phase]);
+      const previous = pendingAgentNotices.get(slot);
+      if (!previous || event.time >= previous.time) pendingAgentNotices.set(slot, event);
+      if (pendingAgentNotices.size > 256) pendingAgentNotices.delete(pendingAgentNotices.keys().next().value);
+    }
+  }
+  function rememberUpdate(event) {
+    pendingAgentUpdates.set(event.id, event);
+    if (pendingAgentUpdates.size > 512) pendingAgentUpdates.delete(pendingAgentUpdates.keys().next().value);
+  }
+  function appendEvent(event, replay) {
+    const { agent, tool } = event;
+    if (agent?.record === "notice") {
+      appendNotice(event);
+    } else if (agent) {
+      if (!agents.has(agent.key)) rememberUpdate(event);
+      else if (agent.childId && agent.childId !== agents.get(agent.key)) {
+        output.push({ ...event, agent: { ...agent, childId: void 0 } });
+      } else output.push(event);
+    } else if (event.kind === "result" && tool) {
+      if (agents.has(tool)) {
+        output.push({ ...event, id: `agent-result:${event.id}`, kind: "agent", agent: {
+          key: tool,
+          record: "update",
+          phase: event.agentPhase ?? (event.failed ? "failed" : "unknown"),
+          result: event.text
+        } });
+        return;
+      }
+      if (!replay) output.push(event);
+      if (event.stoppedAgentTask && !event.failed && agentStops.has(tool)) {
+        appendNotice({
+          ...event,
+          id: `${event.id}:agent-stop`,
+          kind: "agent",
+          text: "",
+          agent: { key: "", taskId: event.stoppedAgentTask, record: "notice", phase: "stopped" }
+        });
+      } else if (!replay && !otherTools.has(tool)) {
+        const { id, kind, time, cwd, text, failed, agentPhase, stoppedAgentTask } = event;
+        rememberUpdate({ id, kind, time, cwd, text, tool, failed, agentPhase, stoppedAgentTask });
+      }
+    } else output.push(event);
+  }
+  for (const event of events) appendEvent(event, false);
+  for (const event of deferred) appendEvent(event, true);
+  for (const [key, event] of pendingAgentNotices) {
+    const linked = resolveNotice(event);
+    if (linked) {
+      output.push(linked);
+      pendingAgentNotices.delete(key);
+    }
+  }
+  return output;
+}
+
+// ../src/shared/conversation.ts
+function terminalAgentPhase(phase) {
+  return phase === "completed" || phase === "failed" || phase === "stopped";
+}
+
+// tools/mobile/agentActivity.ts
+function activeAgentLabel(records) {
+  if (!records.some((e) => e.kind === "agent")) return "";
+  const agents = /* @__PURE__ */ new Map();
+  for (const { agent } of records) {
+    if (agent?.key && agent.record === "update" && agent.childId) agents.set(agent.key, agent.childId);
+  }
+  const events = linkAgentPage({ agents, pendingAgentNotices: /* @__PURE__ */ new Map(), pendingAgentUpdates: /* @__PURE__ */ new Map(), agentStops: /* @__PURE__ */ new Set() }, records);
+  const phases = /* @__PURE__ */ new Map();
+  const labels = /* @__PURE__ */ new Map();
+  for (const { agent } of events) {
+    if (!agent || agent.record === "link") continue;
+    if (agent.activity || agent.name) labels.set(agent.key, (agent.activity || agent.name).trim().replace(/\s+/g, " "));
+    if (!terminalAgentPhase(phases.get(agent.key) ?? "unknown")) phases.set(agent.key, agent.phase);
+  }
+  const active = [...phases].filter(([, phase]) => phase === "running" || phase === "queued");
+  if (!active.length) return "";
+  const status = active.some(([, phase]) => phase === "running") ? "\u5DE5\u4F5C\u4E2D" : "\u5DF2\u8C03\u5EA6";
+  const name = labels.get(active[0][0]);
+  return (active.length > 1 ? active.length + " \u4E2A\u5B50 Agent " : "\u5B50 Agent ") + status + (name ? " \xB7 " + name : "");
+}
+export {
+  activeAgentLabel
+};
