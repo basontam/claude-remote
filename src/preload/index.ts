@@ -132,6 +132,11 @@ contextBridge.exposeInMainWorld('ttmux', {
     // Socket API 被外部调用（如 ServerSync 点"启动 Claude"）时需要把主窗带到前台，
     // 否则用户看不到刚创建的工作区
     focus: () => ipcRenderer.invoke('window:focus'),
+    onFullScreenChange: (callback: (fullscreen: boolean) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, fullscreen: boolean) => callback(fullscreen)
+      ipcRenderer.on('window:fullscreen', handler)
+      return () => ipcRenderer.removeListener('window:fullscreen', handler)
+    },
   },
   fs: {
     readDir: (path: string) => ipcRenderer.invoke('fs:readDir', path),

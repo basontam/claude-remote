@@ -361,6 +361,12 @@ function createWindow(): BrowserWindow {
 
   if (process.platform === 'darwin') {
     win.setWindowButtonVisibility(true)
+    const syncFullScreen = (full: boolean) => {
+      if (!win.isDestroyed()) win.webContents.send('window:fullscreen', full)
+    }
+    win.on('enter-full-screen', () => syncFullScreen(true))
+    win.on('leave-full-screen', () => syncFullScreen(false))
+    win.webContents.on('did-finish-load', () => syncFullScreen(win.isFullScreen()))
     try {
       const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist')
       const glass = require(join(resources, 'macos', 'glass.node'))

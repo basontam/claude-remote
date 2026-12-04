@@ -67,6 +67,7 @@ declare global {
         maximize: () => void
         close: () => void
         focus?: () => Promise<void>
+        onFullScreenChange?: (cb: (fullscreen: boolean) => void) => () => void
       }
       fs: {
         readDir: (path: string) => Promise<any[]>

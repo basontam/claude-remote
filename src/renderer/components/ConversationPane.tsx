@@ -413,6 +413,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const observed=useRef({epoch,liveCount}),lastScroll=useRef(0),searchRun=useRef(0)
   const upwardWheel=useRef({at:-Infinity,paged:false})
   const anchor=useRef<ConversationBookmark>()
+  const manualReveal=useRef(false)
   useLayoutEffect(()=>{
     const el=scroller.current, page=el?.closest<HTMLElement>('.terminal-page')
     if(!el||!page)return
@@ -450,6 +451,11 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     }
     if(anchor.current){
       restoreBookmark(el,anchor.current,nodes.current)
+      if(manualReveal.current){
+        manualReveal.current=false
+        const nudge=Math.min(200,Math.round(el.clientHeight*0.35))
+        if(nudge>0&&el.scrollTop>0)el.scrollTop=Math.max(0,el.scrollTop-nudge)
+      }
       anchor.current=undefined
     }
     if(follow.current)bottom()
@@ -472,10 +478,11 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     window.addEventListener('ttmux:project-panel',showPanel)
     return ()=>window.removeEventListener('ttmux:project-panel',showPanel)
   },[pane.id])
-  const requestEarlier=useCallback(()=>earlier(()=>{
+  const requestEarlier=useCallback((reveal=false)=>earlier(()=>{
     const el=scroller.current
     if(el&&!parentScroll.current){
       follow.current=false
+      manualReveal.current=reveal
       anchor.current=captureBookmark(el)
     }
   }),[earlier])
@@ -681,14 +688,36 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const rail=hasAgentRail&&<ConversationAgents agents={agents} selected={currentAgent} choose={choose} close={()=>setDrawer(false)}
     narrow={useAgentDrawer} connected={connected} expanded={agentHistoryExpanded} setExpanded={setAgentHistoryExpanded}
     earlier={hasEarlier?()=>void requestEarlier():undefined} loadingEarlier={loadingOlder||searchingEarlier}/>
-  return <div className="claude-conversation" ref={reader}><section className="chat-thread" hidden={!!currentAgent}><header className="chat-search"><button type="button" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={refresh}>↻</button>{hasWorkTurns&&<button type="button" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}{useAgentDrawer&&!filesVisible&&hasAgentRail&&<button className="chat-agent-toggle" aria-expanded={drawer} onClick={()=>setDrawer(!drawer)}>子智能体</button>}<button type="button" aria-label="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="m12 12 5 5"/></svg></button>{searchOpen&&<input autoFocus type="search" aria-label="搜索当前对话" placeholder="搜索消息、命令或文件" value={query} onChange={e=>changeQuery(e.target.value)}/>}{query&&<><small aria-live="polite">{matches.length?hitIndex+1:0} / {matches.length}{!matches.length&&!hasEarlier?' · 无匹配':''}</small><button disabled={!matches.length} aria-label="上一个结果" onClick={()=>setHit(matches[(hitIndex+matches.length-1)%matches.length])}>↑</button><button disabled={!matches.length} aria-label="下一个结果" onClick={()=>setHit(matches[(hitIndex+1)%matches.length])}>↓</button>{hasEarlier&&<button type="button" className="chat-search-earlier" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void searchOlder()}>{searchingEarlier?'正在搜索更早记录…':'搜索更早记录'}</button>}</>}</header>
+  return <div className="claude-conversation" ref={reader}><section className="chat-thread" hidden={!!currentAgent}>
+    <header className="chat-thread-bar">
+      <div className="chat-thread-meta">
+        <div className="chat-tag"><i data-online={connected}/><span>{connected?'远端 Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'远端 Claude 离线':'正在连接远端 Claude'}</span><span aria-hidden="true">·</span><span className="chat-tag-project">{root.split('/').filter(Boolean).pop()||pane.remote?.host}</span></div>
+      </div>
+      <div className="chat-search">
+        {useAgentDrawer&&!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={drawer} aria-pressed={drawer} title="查看子智能体" onClick={()=>setDrawer(!drawer)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
+        {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
+        <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={refresh}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
+        <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
+      </div>
+    </header>
+    {searchOpen&&<div className="chat-find-bar" role="search" aria-label="查找会话内容">
+      <svg className="chat-find-icon" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg>
+      <input autoFocus type="search" aria-label="搜索当前对话" placeholder="搜索消息、命令或文件" value={query} onChange={e=>changeQuery(e.target.value)} onKeyDown={e=>{
+        if(e.key==='Escape'){e.preventDefault();setSearchOpen(false);changeQuery('')}
+        else if(e.key==='Enter'&&matches.length){e.preventDefault();setHit(matches[(hitIndex+(e.shiftKey?matches.length-1:1))%matches.length])}
+      }}/>
+      {query&&<small className="chat-find-count" aria-live="polite">{matches.length?hitIndex+1:0} / {matches.length}{!matches.length&&!hasEarlier?' · 无匹配':''}</small>}
+      {query&&<div className="chat-find-nav"><button type="button" disabled={!matches.length} aria-label="上一个结果" title="上一个结果 (Shift+Enter)" onClick={()=>setHit(matches[(hitIndex+matches.length-1)%matches.length])}>↑</button><button type="button" disabled={!matches.length} aria-label="下一个结果" title="下一个结果 (Enter)" onClick={()=>setHit(matches[(hitIndex+1)%matches.length])}>↓</button></div>}
+      {query&&hasEarlier&&<button type="button" className="chat-search-earlier" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void searchOlder()}>{searchingEarlier?'正在搜索更早记录…':'搜索更早记录'}</button>}
+      <button type="button" className="chat-find-close" aria-label="关闭查找" title="关闭查找 (Esc)" onClick={()=>{setSearchOpen(false);changeQuery('')}}>×</button>
+    </div>}
     {(status||notice)&&<div role="status" className="chat-notice">{notice||status}
       {connected&&fileChoices?.key===directory?.key&&fileChoices?.items.map(item=><button key={(item.root||'')+'\0'+item.path} className="chat-path" onClick={()=>void open({...(item.root?{root:item.root}:{}),path:item.path,line:fileChoices.line},fileChoices.source,false)}>{item.label}</button>)}
       <button onClick={terminal}>切换到终端模式</button></div>}
     <div className="chat-scroll" ref={scroller} onScroll={onScroll} onWheel={onWheel}>
-    <div className="chat-inner"><h1 className="chat-heading">{heading}</h1><div className="chat-tag"><i data-online={connected}/>{connected?'远端 Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'远端 Claude 离线':'正在连接远端 Claude'}<span>·</span>{root.split('/').filter(Boolean).pop()||pane.remote?.host}</div>
+    <div className="chat-inner"><h1 className="chat-heading">{heading}</h1>
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
-    {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier()}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
+    {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
     {!turns.length&&!pending&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}

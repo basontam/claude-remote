@@ -251,7 +251,7 @@ def native_queue_record(row, position):
                 text=bounded(text, 64000), **prompt_fields(text, position, history))
 
 
-def events(row, sid, position, config="", backup_cache=None, budget=None, deadline=None, root=None):
+def events(row, sid, position, config="", backup_cache=None, budget=None, deadline=None, root=None, skip_snapshots=False):
     if row.get("sessionId", sid) != sid or row.get("isSidechain") or row.get("isMeta"):
         return []
     notice = agent_notice(row)
@@ -262,6 +262,8 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
         queued = native_queue_record(row, position)
         return [queued] if queued else []
     if role == "file-history-snapshot" and not row.get("isSnapshotUpdate"):
+        if skip_snapshots:
+            return []
         snapshot = row.get("snapshot") or {}
         message = snapshot.get("messageId") or row.get("messageId")
         files = {}
@@ -516,49 +518,88 @@ def page(req):
             turn_limit = req.get("historyTurns", 24)
             if type(turn_limit) is not int or not 1 <= turn_limit <= 64:
                 raise ValueError("无效的历史读取轮数")
+        skip_snapshots = bool(req.get("skipSnapshots"))
         window_bytes = 512 * 1024 if before is not None else 128 * 1024
-        f.seek(recent_start(f, end_offset, sid, turn_limit, window_bytes) if windowed else (0 if reset else offset))
-        start, output, chars = f.tell(), [], 0
-        child_model = None
+        max_expand = 32 * 1024 * 1024 if before is not None else 8 * 1024 * 1024
+        expand_deadline = time.monotonic() + (4.5 if before is not None else 2.5)
+        fast_skip_tokens = (
+            b'"type":"api-request', b'"type": "api-request',
+            b'"type":"data-flow-', b'"type": "data-flow-',
+            b'"type":"last-prompt"', b'"type": "last-prompt"',
+            b'"type":"session-owner"', b'"type": "session-owner"',
+            b'"type":"permission-mode"', b'"type": "permission-mode"',
+            b'"type":"custom-title"', b'"type": "custom-title"',
+            b'"type":"agent-name"', b'"type": "agent-name"',
+            b'"type":"atis-latch"', b'"type": "atis-latch"',
+        )
+
+        def read_slice(slice_start, slice_end):
+            f.seek(slice_start)
+            slice_out, slice_chars = [], 0
+            local_child_model = None
+            local_blocked = False
+            while f.tell() < slice_end and (windowed or (f.tell() - slice_start < batch * 1024 * 1024 and slice_chars < batch * 160000)):
+                pos = f.tell()
+                line = f.readline(16 * 1024 * 1024)
+                if not line.endswith(b"\n"):
+                    if len(line) == 16 * 1024 * 1024:
+                        while line and not line.endswith(b"\n"):
+                            line = f.readline(65536)
+                        if line:
+                            slice_out.append(dict(kind="notice", id=str(pos), cwd="", time="", text="一条超大会话事件已略过"))
+                            continue
+                    f.seek(pos)
+                    local_blocked = True
+                    break
+                head = line[:96]
+                if any(tok in head for tok in fast_skip_tokens):
+                    continue
+                try:
+                    row = json.loads(line)
+                    if child:
+                        if not isinstance(row, dict) or row.get("sessionId") != sid or row.get("agentId") != child:
+                            continue
+                        if row.get("type") not in ("user", "assistant", "system"):
+                            continue
+                        if row.get("type") == "assistant" and not row.get("isMeta") and not row.get("isApiErrorMessage") and isinstance(row.get("message"), dict):
+                            model = row["message"].get("model")
+                            if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,159}", model):
+                                local_child_model = model
+                        row["isSidechain"] = False
+                    values = events(row, sid, pos, req["config"], cache, budget, deadline, root, skip_snapshots=skip_snapshots) if isinstance(row, dict) else []
+                    if child:
+                        values = [event for event in values if event["kind"] != "thinking"]
+                except (ValueError, TypeError, AttributeError):
+                    values = [dict(kind="notice", id=str(pos), cwd="", time="", text="一条会话事件无法解析")]
+                slice_out.extend(values)
+                if not windowed:
+                    slice_chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
+            return f.tell(), slice_out, local_child_model, local_blocked
+
+        initial_start = recent_start(f, end_offset, sid, turn_limit, window_bytes) if windowed else (0 if reset else offset)
+        start = initial_start
         cache, budget, deadline = {}, [64 * 1024 * 1024], time.monotonic() + 2
         root = mapped(req.get("root") or "").rstrip("/")
         # 首屏和实时追尾保持小页。补读积压历史时增大页，减少逐页 SSH 往返。
         batch = 4 if not reset and info.st_size - start >= 1024 * 1024 else 1
-        blocked_on_partial = False
-        while f.tell() < end_offset and (windowed or (f.tell()-start < batch*1024*1024 and chars < batch*160000)):
-            pos = f.tell()
-            line = f.readline(16*1024*1024)
-            if not line.endswith(b"\n"):
-                if len(line) == 16*1024*1024:
-                    while line and not line.endswith(b"\n"):
-                        line = f.readline(65536)
-                    if line:
-                        output.append(dict(kind="notice", id=str(pos), cwd="", time="", text="一条超大会话事件已略过"))
-                        continue
-                f.seek(pos)
-                blocked_on_partial = True
-                break
-            try:
-                row = json.loads(line)
-                if child:
-                    if not isinstance(row, dict) or row.get("sessionId") != sid or row.get("agentId") != child:
-                        continue
-                    if row.get("type") not in ("user","assistant","system"):
-                        continue
-                    if row.get("type") == "assistant" and not row.get("isMeta") and not row.get("isApiErrorMessage") and isinstance(row.get("message"), dict):
-                        model = row["message"].get("model")
-                        if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,159}", model):
-                            child_model = model
-                    row["isSidechain"] = False
-                values = events(row, sid, pos, req["config"], cache, budget, deadline, root) if isinstance(row, dict) else []
-                if child:
-                    values = [event for event in values if event["kind"] != "thinking"]
-            except (ValueError, TypeError, AttributeError):
-                values = [dict(kind="notice", id=str(pos), cwd="", time="", text="一条会话事件无法解析")]
-            output.extend(values)
-            if not windowed:
-                chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
-        cursor = f.tell()
+        cursor, output, child_model, blocked_on_partial = read_slice(start, end_offset)
+        # 历史翻页或首屏：若切片内全为 api-request-blob、工具大图结果、快照或空元数据，在服务端单次向前回溯直到找到真实对话正文。
+        if windowed and child is None and start > 0:
+            def has_dialogue(evts):
+                return any(e["kind"] in ("user", "assistant") and e.get("text", "").strip() for e in evts)
+            total_scanned = end_offset - start
+            while not has_dialogue(output) and start > 0 and total_scanned < max_expand and time.monotonic() < expand_deadline and len(output) < 400:
+                prev_end = start
+                next_start = recent_start(f, prev_end, sid, turn_limit, 1024 * 1024)
+                if next_start >= prev_end:
+                    break
+                _, prev_out, _, _ = read_slice(next_start, prev_end)
+                output = prev_out + output
+                start = next_start
+                total_scanned = end_offset - start
+        if before is not None and cursor > end_offset:
+            cursor = end_offset
+            f.seek(end_offset)
         page_data = dict(identity=identity, offset=cursor,
                          more=not blocked_on_partial and cursor < end_offset,
                          complete=cursor >= (end_offset if before is not None else info.st_size),

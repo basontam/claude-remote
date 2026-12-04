@@ -4,9 +4,10 @@ import source from '../../resources/remote/conversation.py?raw'
 import {quote,sshArgs,sshExecutable,type RemoteAttach} from './remoteAttach'
 
 const sessions=new WeakMap<RemoteAttach,ReturnType<typeof openReader>>()
+const historySessions=new WeakMap<RemoteAttach,ReturnType<typeof openReader>>()
 const bootstrap="import base64,sys; scope={'__name__':'transcript'}; exec(compile(base64.b64decode(sys.stdin.buffer.readline()), '<transcript>', 'exec'), scope); scope['serve']()"
 
-function openReader(client:RemoteAttach,host:string,key:string){
+function openReader(client:RemoteAttach,host:string,key:string,readTimeoutMs=18000,maxLineBytes=8*1024*1024){
   const child=spawn(sshExecutable,[...sshArgs(host,false),'python3 -I -B -u -c '+quote(bootstrap)],
     {windowsHide:true,signal:client.lifetime.signal})
   const lines=createInterface({input:child.stdout})
@@ -27,7 +28,7 @@ function openReader(client:RemoteAttach,host:string,key:string){
   child.stdin.on('error',close)
   child.on('close',()=>close(Object.assign(Error('会话记录连接已关闭'),{stderr})))
   lines.on('line',line=>{
-    if(!pending||Buffer.byteLength(line)>8*1024*1024){close(Error('会话记录响应无效'));return}
+    if(!pending||Buffer.byteLength(line)>maxLineBytes){close(Error('会话记录响应无效'));return}
     const request=pending
     pending=undefined
     clearTimeout(timer)
@@ -45,7 +46,7 @@ function openReader(client:RemoteAttach,host:string,key:string){
     clearTimeout(timer)
     return new Promise<{stdout:string}>((resolve,reject)=>{
       pending={resolve,reject}
-      timer=setTimeout(()=>close(Error('会话记录读取超时')),18000)
+      timer=setTimeout(()=>close(Error('会话记录读取超时')),readTimeoutMs)
       child.stdin.write(input)
     })
   }}
@@ -59,4 +60,24 @@ export function readLivePage(client:RemoteAttach,host:string,key:string,req:Reco
     sessions.set(client,reader)
   }
   return reader.read(req)
+}
+
+export async function readHistoryPage(client:RemoteAttach,host:string,key:string,req:Record<string,unknown>){
+  for(let attempt=0;attempt<2;attempt++){
+    let reader=historySessions.get(client)
+    const reused=!!(reader&&!reader.closed&&reader.key===key)
+    if(!reused){
+      reader?.close()
+      reader=openReader(client,host,key,30000,16*1024*1024)
+      historySessions.set(client,reader)
+    }
+    try{
+      return await reader!.read(req)
+    }catch(error){
+      // 仅对复用的长连接断管自动重连重试一次；明确业务报错或新连接失败直接抛给上层。
+      if(attempt===0&&reused&&reader!.closed&&!client.lifetime.signal.aborted)continue
+      throw error
+    }
+  }
+  throw Error('早期会话记录读取失败')
 }
