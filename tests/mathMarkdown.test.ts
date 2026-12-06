@@ -1,0 +1,56 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import ChatMarkdown from '../src/renderer/components/ChatMarkdown'
+import { preprocessMathMarkdown } from '../src/renderer/utils/mathMarkdown'
+import { parseUserAttachments } from '../src/renderer/utils/userAttachments'
+
+describe('LaTeX 数学公式预处理与 Mac 端 KaTeX 渲染', () => {
+  it('将行内 \\(...\\) 与块级 \\[...\\] 规范化为 remark-math 语法并保护代码与货币金额', () => {
+    const src = [
+      '取的是 \\(x = 10^{8.6}\\)，旁白写的是 \\(10^9\\) 时约 500 倍。',
+      '\\[',
+      '\\zeta(s) = \\sum_{n=1}^{\\infty} \\frac{1}{n^s}',
+      '\\]',
+      '成本从 $100 涨到 $200（当前 $149.70），环境变量 `$HOME` 与 `\\(not_math\\)` 保持原样。',
+      '```tex',
+      '\\[E = mc^2\\]',
+      '```',
+    ].join('\n')
+
+    const out = preprocessMathMarkdown(src)
+    expect(out).toContain('$x = 10^{8.6}$')
+    expect(out).toContain('$10^9$')
+    expect(out).toContain('$$\n\\zeta(s) = \\sum_{n=1}^{\\infty} \\frac{1}{n^s}\n$$')
+    expect(out).toContain('\\$100 涨到 \\$200（当前 \\$149.70）')
+    expect(out).toContain('`$HOME`')
+    expect(out).toContain('`\\(not_math\\)`')
+    expect(out).toContain('```tex\n\\[E = mc^2\\]\n```')
+  })
+
+  it('在 ChatMarkdown 中通过 KaTeX 渲染行内与块级公式，且不误渲染货币和代码', () => {
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: '临界线 $\\operatorname{Re}(s) = \\frac{1}{2}$ 与 \\(10^9\\)：\n\n$$\\xi(s) = \\frac{1}{2}s(s-1)\\pi^{-s/2}\\Gamma\\left(\\frac{s}{2}\\right)\\zeta(s)$$\n\n花费 $100 到 $200，代码 `$a+b$`。',
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    expect(html).toContain('class="katex"')
+    expect(html).toContain('class="katex-display"')
+    expect(html).toContain('$100')
+    expect(html).toContain('$200')
+    expect(html).toContain('<code>$a+b$</code>')
+  })
+})
+
+describe('用户消息附件解析：图片按序号命名、文件保留原名', () => {
+  it('区分图片与普通文件并按图片出现顺序编号为 图片1 / 图片2', () => {
+    const msg = '请对比这两张截图和报告 "/workspace/claude/demo/.tmp/IMG_9012.jpg" "/workspace/claude/demo/.tmp/财务报告.pdf" "/workspace/claude/demo/.tmp/shot_2.png"'
+    const parsed = parseUserAttachments(msg, '/workspace/claude/demo', '/workspace/claude/demo')
+    expect(parsed.body).toBe('请对比这两张截图和报告')
+    expect(parsed.files).toHaveLength(3)
+    expect(parsed.files[0]).toMatchObject({ photo: true, photoIndex: 1, displayName: '图片1', name: 'IMG_9012.jpg' })
+    expect(parsed.files[1]).toMatchObject({ photo: false, photoIndex: 0, displayName: '财务报告.pdf', name: '财务报告.pdf' })
+    expect(parsed.files[2]).toMatchObject({ photo: true, photoIndex: 2, displayName: '图片2', name: 'shot_2.png' })
+  })
+})

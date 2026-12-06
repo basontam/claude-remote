@@ -236,6 +236,12 @@ export function setupRemoteFiles(
         if (!path) throw Error('尚未定位到具体项目，请使用完整项目路径')
         return await json(c, 'find', path, signal)
       }
+      if (op === 'exists-batch') {
+        let items: unknown = []
+        try { items = JSON.parse(path || '[]') } catch { throw Error('无效请求') }
+        if (!Array.isArray(items) || items.length > 60) throw Error('无效请求')
+        return await json(c, 'exists-batch', '', signal, { items })
+      }
       if (op === 'inspect') {
         const keyForPreview = path ? previewKey(c.target, path) : ''
         const cached = keyForPreview ? getCachedPreview(keyForPreview) : undefined

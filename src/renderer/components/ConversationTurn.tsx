@@ -1,5 +1,5 @@
 import {memo,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
-import {compareFiles,resolveReference,type ConversationEvent as Event} from '../../shared/conversation'
+import {compareFiles,resolveReference,type ConversationEvent as Event,type Reference} from '../../shared/conversation'
 import {CopyText} from './ChatMarkdown'
 import ConversationCommandDivider from './ConversationCommandDivider'
 import ConversationMarkdown from './ConversationMarkdown'
@@ -11,13 +11,61 @@ import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
 import {deliveryReference,referenceKey,type deliveryMessage,type DeliveryReference} from './fileReference'
 import {blocksContainEvent,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock} from '../utils/conversationWork'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
+import {parseUserAttachments,type UserAttachment} from '../utils/userAttachments'
+
+const macThumbCache = new Map<string, string>()
+
+function UserAttachmentThumb({item,ptyId,directoryKey,root,connected,onOpen}:{
+  item:UserAttachment;ptyId?:number;directoryKey?:string;root:string;connected:boolean;onOpen:()=>void
+}){
+  const cacheKey = `${directoryKey || ''}:${item.path}`
+  const [src,setSrc] = useState<string>(() => macThumbCache.get(cacheKey) || '')
+  useEffect(()=>{
+    if(!item.photo || src || !connected || !ptyId || !directoryKey || !item.ref) return
+    const relPath = item.ref.path
+    const reqRoot = item.ref.root || root
+    let alive = true
+    const reqId = `uthumb-${Date.now()}-${Math.random().toString(36).slice(2,8)}`
+    void window.ttmux.remote.files(ptyId,directoryKey,reqId,'preview',relPath,0,reqRoot).then(res=>{
+      if(!alive || !res?.image) return
+      macThumbCache.set(cacheKey,res.image)
+      if(macThumbCache.size > 160){const first=macThumbCache.keys().next().value;if(first)macThumbCache.delete(first)}
+      setSrc(res.image)
+    }).catch(()=>{})
+    return ()=>{alive=false}
+  },[item.photo,item.path,item.ref,src,connected,ptyId,directoryKey,root,cacheKey])
+  if(item.photo){
+    return <button type="button" className="user-attach-card" title={item.name} onClick={onOpen}>
+      {src ? <img className="user-attach-thumb" src={src} alt={item.displayName}/> : <span className="user-attach-thumb"><FileTypeIcon name={item.name}/></span>}
+      <span className="user-attach-label">{item.displayName}</span>
+    </button>
+  }
+  return <button type="button" className="user-attach-file" title={item.name} onClick={onOpen}>
+    <FileTypeIcon name={item.name}/>
+    <span className="user-attach-label">{item.displayName}</span>
+  </button>
+}
+
+function UserMessageContent({event,root,ptyId,directoryKey,connected,open}:{
+  event:Event;root:string;ptyId?:number;directoryKey?:string;connected:boolean;open:(ref:DeliveryReference,source:string)=>void
+}){
+  const parsed = useMemo(()=>parseUserAttachments(event.text,event.cwd,root),[event.text,event.cwd,root])
+  if(!parsed.files.length) return <>{event.text}</>
+  return <>
+    {parsed.body && <div className="user-msg-body">{parsed.body}</div>}
+    <div className={parsed.body ? 'user-attachments' : 'user-attachments only'}>
+      {parsed.files.map((item,idx)=><UserAttachmentThumb key={`${item.path}:${idx}`} item={item} ptyId={ptyId} directoryKey={directoryKey} root={root} connected={connected} onOpen={()=>{if(item.ref)open(item.ref,event.id)}}/>)}
+    </div>
+  </>
+}
 
 export interface WorkExpandSignal { seq: number; open: boolean }
 
 interface Props {
   turn:Event[];next?:Event;a?:Event;b?:Event;live?:Event;results:Map<string,Event>
-  root:string;connected:boolean;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
+  root:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
   open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
+  canLink?:(ref:Reference)=>boolean;linkVersion?:number
   completed?:boolean;endTime?:string;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
   onBeforeAutoCollapse?:()=>void;onAfterAutoCollapse?:()=>void
 }
@@ -88,7 +136,7 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
 }
 
 export default memo(function ConversationTurn({
-  turn,next,a,b,live,results,root,connected,activeMatch,messageFor,open,openTerminal,nodes,
+  turn,next,a,b,live,results,root,connected,ptyId,directoryKey,activeMatch,messageFor,open,openTerminal,nodes,canLink,linkVersion,
   completed=false,endTime,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
 }:Props){
   const assets=new Map<string,{ref:DeliveryReference;source:string;read:boolean}>()
@@ -97,6 +145,7 @@ export default memo(function ConversationTurn({
     const read=e.kind==='start'&&e.name==='Read'&&results.get(e.tool||'')?.failed===false
     const readRef=read&&e.path?deliveryReference(e.path,e.cwd,root):null
     for(const ref of readRef?[readRef]:e.kind==='assistant'?messageFor(e).refs:[]){
+      if(!read && canLink && !canLink(ref))continue
       const key=referenceKey(ref)
       if(!read||!assets.has(key))assets.set(key,{ref,source:e.id,read})
     }
@@ -191,7 +240,8 @@ export default memo(function ConversationTurn({
       {!suppressAuthor&&e===first&&<div className="chat-author"><ClaudeMark/>Claude{e.time&&<time>{new Date(e.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
       {e.kind==='thinking'?<ConversationThinking text={e.text} redacted={e.redacted}/>:
        e.kind==='start'?<ToolRow event={e} result={results.get(e.tool||'')} root={root} connected={connected} open={r=>void open(r,e.id)} terminal={openTerminal}/>:
-       e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open}/>:e.text}</article>
+       e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open} canLink={canLink} linkVersion={linkVersion}/>:
+       e.kind==='user'?<UserMessageContent event={e} root={root} ptyId={ptyId} directoryKey={directoryKey} connected={connected} open={open}/>:e.text}</article>
   }
 
   return <section className="chat-turn" data-command-turn={commandOnlyTurn?'true':undefined}>
@@ -220,12 +270,13 @@ export default memo(function ConversationTurn({
   </section>
 },(before,after)=>{
   // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
-  return before.root===after.root&&before.connected===after.connected&&before.activeMatch===after.activeMatch&&
+  return before.root===after.root&&before.connected===after.connected&&before.ptyId===after.ptyId&&before.directoryKey===after.directoryKey&&before.activeMatch===after.activeMatch&&
     before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
     before.completed===after.completed&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
     before.globalExpandSignal===after.globalExpandSignal&&
     before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&
     before.messageFor===after.messageFor&&before.open===after.open&&before.openTerminal===after.openTerminal&&
+    before.canLink===after.canLink&&before.linkVersion===after.linkVersion&&
     before.nodes===after.nodes&&before.turn.length===after.turn.length&&
     before.turn.every((event,i)=>event===after.turn[i]&&(!event.tool||before.results.get(event.tool)===after.results.get(event.tool)))
 })

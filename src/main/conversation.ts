@@ -84,7 +84,7 @@ export async function readEarlierTranscript(client:RemoteAttach|undefined,identi
   const state=captures.get(remote)
   if(!state||state.key!==key+identity||before>state.offset)throw Error('会话记录已更换，请刷新后重试')
   let page:TranscriptPage
-  const req={sid,config,root,identity,before}
+  const req={sid,config,root,identity,before,historyTurns:3,turnBoundary:true,compactHistory:true}
   try{
     const {stdout}=await readHistoryPage(remote,host,key+remote.status.clientToken+':history',req)
     const {sample:_,...history}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
@@ -97,6 +97,16 @@ export async function readEarlierTranscript(client:RemoteAttach|undefined,identi
   // 前翻只补全子任务归属，实时游标和快照基线继续由追尾维护。
   page.events=linkAgentPage(state,page.events)
   trackActiveSubagents(remote,state,page.events)
+  return page
+}
+
+export async function peekTranscript(client:RemoteAttach|undefined,identity:string,offset:number):Promise<TranscriptPage>{
+  if(!client?.target.claudeSessionId)throw Error('缺少远端会话标识')
+  if(typeof identity!=='string'||identity.length>80||!Number.isSafeInteger(offset)||offset<0)throw Error('无效的会话游标')
+  const {host,claudeSessionId:sid,root}=client.target
+  const config=loadConfig().claudeConfigDirs?.[host] || '/opt/claude-code/home/.claude'
+  const {stdout}=await readPage(client,host,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,skipSnapshots:true})
+  const {sample:_,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
   return page
 }
 
@@ -118,7 +128,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
     const pending=prior?.key===key+identity&&prior.offset===offset?prior.pending:undefined
     const pendingAgents=prior?.key===key+identity?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[]
     try{
-      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
       const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
       if(!current())throw Error('会话目录或连接已切换')
       const captureKey=key+page.identity

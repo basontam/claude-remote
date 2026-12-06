@@ -378,8 +378,16 @@ def snapshot(runtime, ident):
             if not external_exec:
                 entry["orphan"] = True
         instances.append(entry)
-    state = ("conflict" if len(instances) > 1 else "uncertain" if data["unknown"] else
-             "absent" if not instances else "active" if instances[0]["target"] else "unmapped")
+    has_canonical_active = (
+        len(instances) == 1
+        and bool(instances[0].get("target"))
+        and bool(instances[0].get("canonical"))
+    )
+    state = ("conflict" if len(instances) > 1 else
+             "active" if has_canonical_active else
+             "uncertain" if data["unknown"] else
+             "absent" if not instances else
+             "active" if instances[0]["target"] else "unmapped")
     return dict(state=state, instances=instances, unidentified=data["unknown"]), items
 
 

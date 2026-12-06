@@ -1,4 +1,5 @@
 """Read-only Linux workspace helper. Sent inline; never installed on the host."""
+from collections import deque
 import errno
 import hashlib
 import base64
@@ -31,42 +32,70 @@ def known_project(path):
     return None
 
 
+FIND_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", ".pytest_cache",
+})
+
+
 def find_paths(fd, name, directory):
-    # 查询只在已经打开的项目目录描述符内进行，不跟随符号链接。
+    # 广度优先（BFS）查询：只在已经打开的项目目录描述符内进行，不跟随符号链接。
+    # 优先扫描浅层目录，避免先扎入大型依赖/资源目录耗尽预算；单个深层或不可读子目录不中断其余分支。
     matches = []
-    remaining = 5000
+    remaining = 50000
     deadline = time.monotonic() + 3
+    skip_dirs = () if (name in FIND_SKIP_DIRS or name.startswith(".")) else FIND_SKIP_DIRS
+    queue = deque([((), "", 0)])
+    complete = True
+    stopped = False
 
-    def scan(parent, prefix, depth):
-        nonlocal remaining
+    while queue and not stopped:
+        parts, prefix, depth = queue.popleft()
+        opened = []
+        parent = fd
         try:
-            with os.scandir(parent) as entries:
-                for entry in entries:
-                    remaining -= 1
-                    if remaining < 0 or time.monotonic() >= deadline:
-                        return False
-                    if any(ord(c) < 32 or c == "\\" for c in entry.name):
-                        continue
-                    path = prefix + entry.name
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    if entry.name == name and (is_dir or entry.is_file(follow_symlinks=False)):
-                        matches.append(path)
-                        if len(matches) >= 20:
-                            return False
-                    if is_dir:
-                        if depth >= 12:
-                            return False
-                        child = os.open(entry.name, directory, dir_fd=parent)
-                        try:
-                            if not scan(child, path + "/", depth + 1):
-                                return False
-                        finally:
-                            os.close(child)
-            return True
+            for part in parts:
+                parent = os.open(part, directory, dir_fd=parent)
+                opened.append(parent)
         except OSError:
-            return False
+            complete = False
+            for handle in reversed(opened):
+                os.close(handle)
+            continue
+        try:
+            try:
+                with os.scandir(parent) as entries:
+                    subdirs = []
+                    for entry in entries:
+                        remaining -= 1
+                        if remaining < 0 or time.monotonic() >= deadline:
+                            complete = False
+                            stopped = True
+                            break
+                        if any(ord(c) < 32 or c == "\\" for c in entry.name):
+                            continue
+                        path = prefix + entry.name
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if entry.name == name and (is_dir or entry.is_file(follow_symlinks=False)):
+                            matches.append(path)
+                            if len(matches) >= 20:
+                                complete = False
+                                stopped = True
+                                break
+                        if is_dir:
+                            if entry.name in skip_dirs:
+                                continue
+                            if depth >= 12:
+                                complete = False
+                                continue
+                            subdirs.append((parts + (entry.name,), path + "/", depth + 1))
+                    if not stopped and subdirs:
+                        queue.extend(subdirs)
+            except OSError:
+                complete = False
+        finally:
+            for handle in reversed(opened):
+                os.close(handle)
 
-    complete = scan(fd, "", 0)
     return {"matches": sorted(matches), "complete": complete}
 
 
@@ -76,58 +105,176 @@ SEARCH_SKIP_DIRS = frozenset({
 
 
 def search_paths(fd, query, directory):
-    """在已打开的项目目录描述符内按子串不区分大小写检索相对路径（零软链、限深限条限时长）。"""
+    """在已打开的项目目录描述符内按子串不区分大小写广度优先检索相对路径（零软链、限深限条限时长）。"""
     q = (query or "").strip().strip("/").casefold()
     exact_or_prefix = []
     substrings = []
-    remaining = 4000
+    remaining = 30000
     deadline = time.monotonic() + 2.5
+    queue = deque([((), "", 0)])
+    complete = True
+    stopped = False
 
-    def scan(parent, prefix, depth):
-        nonlocal remaining
+    while queue and not stopped:
+        parts, prefix, depth = queue.popleft()
+        opened = []
+        parent = fd
         try:
-            with os.scandir(parent) as entries:
-                for entry in entries:
-                    remaining -= 1
-                    if remaining < 0 or time.monotonic() >= deadline:
-                        return False
-                    if any(ord(c) < 32 or c == "\\" for c in entry.name):
-                        continue
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                    if is_dir and entry.name in SEARCH_SKIP_DIRS:
-                        continue
-                    path = prefix + entry.name
-                    if is_dir or entry.is_file(follow_symlinks=False):
-                        lower_name = entry.name.casefold()
-                        lower_path = path.casefold()
-                        if not q:
-                            if depth <= 2:
-                                exact_or_prefix.append(path)
-                        elif lower_name.startswith(q) or lower_path.startswith(q):
-                            exact_or_prefix.append(path)
-                        elif q in lower_path:
-                            substrings.append(path)
-                        if len(exact_or_prefix) >= 20 or len(exact_or_prefix) + len(substrings) >= 40:
-                            return False
-                    if is_dir and depth < 8:
-                        try:
-                            child = os.open(entry.name, directory, dir_fd=parent)
-                        except OSError:
-                            continue
-                        try:
-                            if not scan(child, path + "/", depth + 1):
-                                return False
-                        finally:
-                            os.close(child)
-            return True
+            for part in parts:
+                parent = os.open(part, directory, dir_fd=parent)
+                opened.append(parent)
         except OSError:
-            return False
+            complete = False
+            for handle in reversed(opened):
+                os.close(handle)
+            continue
+        try:
+            try:
+                with os.scandir(parent) as entries:
+                    subdirs = []
+                    for entry in entries:
+                        remaining -= 1
+                        if remaining < 0 or time.monotonic() >= deadline:
+                            complete = False
+                            stopped = True
+                            break
+                        if any(ord(c) < 32 or c == "\\" for c in entry.name):
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if is_dir and entry.name in SEARCH_SKIP_DIRS:
+                            continue
+                        path = prefix + entry.name
+                        if is_dir or entry.is_file(follow_symlinks=False):
+                            lower_name = entry.name.casefold()
+                            lower_path = path.casefold()
+                            if not q:
+                                if depth <= 2:
+                                    exact_or_prefix.append(path)
+                            elif lower_name.startswith(q) or lower_path.startswith(q):
+                                exact_or_prefix.append(path)
+                            elif q in lower_path:
+                                substrings.append(path)
+                            if len(exact_or_prefix) >= 20 or len(exact_or_prefix) + len(substrings) >= 40:
+                                complete = False
+                                stopped = True
+                                break
+                        if is_dir and depth < 8:
+                            subdirs.append((parts + (entry.name,), path + "/", depth + 1))
+                    if not stopped and subdirs:
+                        queue.extend(subdirs)
+            except OSError:
+                complete = False
+        finally:
+            for handle in reversed(opened):
+                os.close(handle)
 
-    complete = scan(fd, "", 0)
     exact_or_prefix.sort(key=lambda p: (p.count("/"), len(p), p.casefold()))
     substrings.sort(key=lambda p: (p.count("/"), len(p), p.casefold()))
     matches = (exact_or_prefix + substrings)[:20]
     return {"matches": matches, "complete": complete}
+
+
+def path_exists_at(root_fd, rel_path, directory):
+    """在已打开的项目目录描述符内安全校验单个相对路径是否存在（拒绝软链与越界）。"""
+    if not isinstance(rel_path, str):
+        return False
+    clean = rel_path.strip("/")
+    if not clean:
+        return False
+    parts = clean.split("/")
+    if any(p in ("", ".", "..") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts):
+        return False
+    opened = []
+    cur = root_fd
+    try:
+        for part in parts[:-1]:
+            cur = os.open(part, directory, dir_fd=cur)
+            opened.append(cur)
+        st = os.stat(parts[-1], dir_fd=cur, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)
+    except OSError:
+        return False
+    finally:
+        for handle in reversed(opened):
+            os.close(handle)
+
+
+def exists_batch(fd, items, directory, allow_bfs):
+    """批量校验引用文件是否真实存在：先 O(1) 直查所有候选路径，未命中项共享一次 BFS（命中即早停）。"""
+    exists = {}
+    unresolved = {}
+    if not isinstance(items, list):
+        return {"exists": exists}
+    for item in items[:60]:
+        if not isinstance(item, dict):
+            continue
+        key = item.get("key")
+        if not isinstance(key, str) or not key or len(key) > 512:
+            continue
+        paths = item.get("paths")
+        hit = False
+        if isinstance(paths, list):
+            for candidate in paths[:8]:
+                if path_exists_at(fd, candidate, directory):
+                    hit = True
+                    break
+        exists[key] = hit
+        if not hit and allow_bfs:
+            name = item.get("name")
+            if isinstance(name, str) and name and "/" not in name and name not in (".", "..") and "\\" not in name and not any(ord(c) < 32 for c in name):
+                unresolved.setdefault(name, []).append(key)
+
+    if not unresolved:
+        return {"exists": exists}
+
+    remaining = 50000
+    deadline = time.monotonic() + 2.0
+    need_hidden = any(n in FIND_SKIP_DIRS or n.startswith(".") for n in unresolved)
+    skip_dirs = () if need_hidden else FIND_SKIP_DIRS
+    queue = deque([((), 0)])
+    stopped = False
+
+    while queue and unresolved and not stopped:
+        parts, depth = queue.popleft()
+        opened = []
+        parent = fd
+        try:
+            for part in parts:
+                parent = os.open(part, directory, dir_fd=parent)
+                opened.append(parent)
+        except OSError:
+            for handle in reversed(opened):
+                os.close(handle)
+            continue
+        try:
+            try:
+                with os.scandir(parent) as entries:
+                    subdirs = []
+                    for entry in entries:
+                        remaining -= 1
+                        if remaining < 0 or time.monotonic() >= deadline:
+                            stopped = True
+                            break
+                        if any(ord(c) < 32 or c == "\\" for c in entry.name):
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        if entry.name in unresolved and (is_dir or entry.is_file(follow_symlinks=False)):
+                            for k in unresolved.pop(entry.name):
+                                exists[k] = True
+                            if not unresolved:
+                                stopped = True
+                                break
+                        if is_dir and entry.name not in skip_dirs and depth < 12:
+                            subdirs.append((parts + (entry.name,), depth + 1))
+                    if not stopped and subdirs:
+                        queue.extend(subdirs)
+            except OSError:
+                pass
+        finally:
+            for handle in reversed(opened):
+                os.close(handle)
+
+    return {"exists": exists}
 
 
 def handle(req, allow_stream=False):
@@ -230,6 +377,12 @@ def handle(req, allow_stream=False):
             raise ValueError("远端项目目录不可访问，请检查挂载和目录权限") from exc
         if op == "search":
             return search_paths(fd, req.get("query", ""), directory)
+        if op == "exists-batch":
+            base = root.rstrip("/")
+            allow_bfs = not any(candidate == base or candidate.startswith(base + "/") for candidate in (
+                HOST_WORKSPACE + "/claude", os.path.expanduser("~")
+            ))
+            return exists_batch(fd, req.get("items") or [], directory, allow_bfs)
         if op == "find":
             found = find_paths(fd, parts[0], directory)
             found["matches"] = [scope + match for match in found["matches"]]
@@ -339,11 +492,12 @@ def handle(req, allow_stream=False):
         elif allow_stream and op == "read" and req["version"] == info["version"]:
             remaining = info["size"]
             while remaining:
-                block = os.read(fd, min(65536, remaining))
+                block = os.read(fd, min(262144, remaining))
                 if not block:
                     raise ValueError("incomplete file")
                 sys.stdout.buffer.write(block)
                 remaining -= len(block)
+            sys.stdout.buffer.flush()
             if metadata() != info:
                 raise ValueError("file changed during transfer")
             return None

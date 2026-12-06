@@ -65,10 +65,52 @@ export function remoteQuotaDeadline(reading:RemoteQuotaReading|undefined|null, n
 
 export const formatQuotaPercent = (value:number) => value.toLocaleString('zh-CN',{maximumFractionDigits:2})+'%'
 
-export function quotaWindowDetails(quota:NonNullable<ReturnType<typeof selectRemoteQuotaWindow>>) {
+function formatLocalTzTag(): string {
+  const offsetMin = -new Date().getTimezoneOffset()
+  const sign = offsetMin >= 0 ? '+' : '-'
+  const abs = Math.abs(offsetMin)
+  const h = Math.floor(abs / 60)
+  const m = abs % 60
+  return `UTC${sign}${h}${m ? ':' + String(m).padStart(2, '0') : ''}`
+}
+
+export function formatLocalResetShort(resetsAt: number | null | undefined, now = Date.now()): string {
+  if (typeof resetsAt !== 'number' || !Number.isFinite(resetsAt) || resetsAt <= 0) return ''
+  const target = new Date(resetsAt * 1000)
+  const cur = new Date(now)
+  const hm = target.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const sameDay = target.getFullYear() === cur.getFullYear() && target.getMonth() === cur.getMonth() && target.getDate() === cur.getDate()
+  if (sameDay) return `${hm} 重置`
+  const tomorrow = new Date(cur.getFullYear(), cur.getMonth(), cur.getDate() + 1)
+  if (target.getFullYear() === tomorrow.getFullYear() && target.getMonth() === tomorrow.getMonth() && target.getDate() === tomorrow.getDate()) {
+    return `明 ${hm}`
+  }
+  return `${target.getMonth() + 1}/${target.getDate()} ${hm}`
+}
+
+export function quotaWindowDetails(quota:NonNullable<ReturnType<typeof selectRemoteQuotaWindow>>, now = Date.now()) {
   const time = (value:number) => new Date(value).toLocaleString('zh-CN',{hour12:false})
-  return [quota.source,quota.sampledAt>0 && '采样 '+time(quota.sampledAt),
-    quota.resetsAt ? '重置 '+time(quota.resetsAt*1000) : '重置时间未返回'].filter(Boolean).join(' · ')
+  let resetPart = '重置时间未返回'
+  if (quota.resetsAt) {
+    const diffSec = Math.round(quota.resetsAt - now / 1000)
+    let remain = ''
+    if (diffSec > 0) {
+      if (diffSec < 60) remain = '即将重置'
+      else if (diffSec < 3600) remain = `剩余 ${Math.ceil(diffSec / 60)} 分钟`
+      else if (diffSec < 86400) {
+        const hrs = Math.floor(diffSec / 3600)
+        const mins = Math.floor((diffSec % 3600) / 60)
+        remain = mins > 0 ? `剩余 ${hrs} 小时 ${mins} 分` : `剩余 ${hrs} 小时`
+      } else {
+        const days = Math.floor(diffSec / 86400)
+        const hrs = Math.floor((diffSec % 86400) / 3600)
+        remain = hrs > 0 ? `剩余 ${days} 天 ${hrs} 小时` : `剩余 ${days} 天`
+      }
+    }
+    const tz = formatLocalTzTag()
+    resetPart = `重置 ${time(quota.resetsAt*1000)}（${tz}${remain ? '，' + remain : ''}）`
+  }
+  return [quota.source,quota.sampledAt>0 && '采样 '+time(quota.sampledAt),resetPart].filter(Boolean).join(' · ')
 }
 
 export type LocalQuotaProvider = 'codex' | 'antigravity'

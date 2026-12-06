@@ -21,6 +21,23 @@ function customPlaceholder(option: TerminalPromptOption): string {
   return `${option.label}（回车提交）…`
 }
 
+const RECOMMENDED_RE = /推荐|recommended|^yes\b|^是$|允许|同意|批准|确认|继续|proceed|approve|allow/i
+const NEGATIVE_RE = /拒绝|取消|否|^no\b|deny|cancel|reject/i
+
+function isRecommendedOption(
+  option: TerminalPromptOption,
+  all: TerminalPromptOption[],
+  idx: number,
+  multiSelect: boolean,
+): boolean {
+  if (option.isSubmit) return true
+  if (RECOMMENDED_RE.test(option.label)) return true
+  if (multiSelect) return false
+  const anyExplicit = all.some(o => o.isSubmit || RECOMMENDED_RE.test(o.label))
+  if (!anyExplicit && all.length <= 3 && idx === 0 && !NEGATIVE_RE.test(option.label)) return true
+  return false
+}
+
 export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal }: Props) {
   const [customTexts, setCustomTexts] = useState<Record<number, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -73,9 +90,24 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
 
   const displayOptions = prompt.options.filter(o => !o.isSubmit)
   const submitOption = prompt.options.find(o => o.isSubmit)
-  const collapsedContext = prompt.contextLines.length > 4 && !contextExpanded
-  const visibleContext = collapsedContext ? prompt.contextLines.slice(0, 4) : prompt.contextLines
+  const choiceOptions = displayOptions.filter(o => !o.freeText)
+  const freeTextOptions = displayOptions.filter(o => o.freeText)
+  const horizontalChoices =
+    !prompt.multiSelect &&
+    choiceOptions.length >= 2 &&
+    choiceOptions.length <= 3 &&
+    choiceOptions.every(o => !o.description && o.label.trim().length <= 22)
+  // 当为二选一确认且可取消时，排成「取消 / 否 / 是」三等宽一行，与鸿蒙端规范一致
+  const yesOpt = horizontalChoices && choiceOptions.length === 2
+    ? choiceOptions.find((o, i) => isRecommendedOption(o, choiceOptions, i, false))
+    : undefined
+  const noOpt = yesOpt ? choiceOptions.find(o => o.index !== yesOpt.index) : undefined
+  const triConfirmRow = Boolean(prompt.canCancel && yesOpt && noOpt && freeTextOptions.length === 0)
+  const isCodeLikeContext = prompt.contextLines.length > 2 || prompt.contextLines.some(l => /[{}\[\]`]|^\s*["']?\w+["']?\s*:/.test(l))
+  const collapsedContext = isCodeLikeContext && !contextExpanded
+  const visibleContext = collapsedContext ? [] : prompt.contextLines
   const activeTabIdx = prompt.tabs ? prompt.tabs.findIndex(t => t.active) : -1
+  const hasMultiTabs = Boolean(prompt.tabs && prompt.tabs.length > 1)
 
   return (
     <section
@@ -129,24 +161,105 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
 
       <h3 className="terminal-prompt-title">{prompt.title}</h3>
 
-      {visibleContext.length > 0 && (
+      {prompt.contextLines.length > 0 && (
         <div className="terminal-prompt-context-wrap">
-          <pre className="terminal-prompt-context">{visibleContext.join('\n')}</pre>
-          {prompt.contextLines.length > 4 && (
+          {visibleContext.length > 0 && (
+            <pre className="terminal-prompt-context">{visibleContext.join('\n')}</pre>
+          )}
+          {isCodeLikeContext && (
             <button
               type="button"
               className="terminal-prompt-expand"
               onClick={() => setContextExpanded(v => !v)}
             >
-              {contextExpanded ? '收起详情' : `展开全部 ${prompt.contextLines.length} 行`}
+              {contextExpanded ? '收起原始详情' : `查看详情（${prompt.contextLines.length} 行）`}
             </button>
           )}
         </div>
       )}
 
-      <div className="terminal-prompt-options" role={prompt.multiSelect ? 'group' : 'radiogroup'} aria-label="可选项">
-        {displayOptions.map(option => {
-          if (option.freeText) {
+      {triConfirmRow && yesOpt && noOpt ? (
+        <div className="terminal-prompt-options terminal-prompt-tri-row" data-layout="horizontal" role="radiogroup" aria-label="确认操作">
+          <button
+            type="button"
+            className="terminal-prompt-option"
+            disabled={busyKey !== null}
+            onClick={() => void sendAction('cancel', { type: 'cancel' })}
+          >
+            <span className="terminal-prompt-option-body"><strong>取消</strong></span>
+          </button>
+          <button
+            type="button"
+            className="terminal-prompt-option"
+            data-selected={noOpt.selected || undefined}
+            disabled={busyKey !== null}
+            onClick={() => void sendAction(`opt-${noOpt.index}`, { type: 'select', index: noOpt.index })}
+          >
+            <span className="terminal-prompt-option-body"><strong>{noOpt.label}</strong></span>
+          </button>
+          <button
+            type="button"
+            className="terminal-prompt-option"
+            data-selected={yesOpt.selected || undefined}
+            data-recommended="true"
+            disabled={busyKey !== null}
+            onClick={() => void sendAction(`opt-${yesOpt.index}`, { type: 'select', index: yesOpt.index })}
+          >
+            <span className="terminal-prompt-option-body"><strong>{yesOpt.label}</strong></span>
+          </button>
+        </div>
+      ) : (
+      <div
+        className="terminal-prompt-options"
+        data-layout={horizontalChoices ? 'horizontal' : 'vertical'}
+        role={prompt.multiSelect ? 'group' : 'radiogroup'}
+        aria-label="可选项"
+      >
+        {choiceOptions.map((option, idx) => {
+          const isPending = busyKey === `opt-${option.index}`
+          const recommended = isRecommendedOption(option, choiceOptions, idx, prompt.multiSelect)
+          return (
+            <button
+              key={option.index}
+              type="button"
+              className="terminal-prompt-option"
+              data-selected={option.selected || undefined}
+              data-checked={option.checked || undefined}
+              data-recommended={recommended || undefined}
+              disabled={busyKey !== null}
+              onClick={() =>
+                void sendAction(
+                  `opt-${option.index}`,
+                  prompt.multiSelect ? { type: 'toggle', index: option.index } : { type: 'select', index: option.index },
+                )
+              }
+            >
+              {!horizontalChoices && (
+                <span
+                  className="terminal-prompt-dot"
+                  data-checked={(prompt.multiSelect ? option.checked : option.selected) || undefined}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="terminal-prompt-option-body">
+                <strong>
+                  {option.label}
+                  {recommended && !horizontalChoices && !/推荐|recommended/i.test(option.label) && (
+                    <em className="terminal-prompt-rec-tag">推荐</em>
+                  )}
+                </strong>
+                {option.description && <small>{option.description}</small>}
+              </span>
+              {isPending && <span className="terminal-prompt-pending">发送中…</span>}
+            </button>
+          )
+        })}
+      </div>
+      )}
+
+      {freeTextOptions.length > 0 && (
+        <div className="terminal-prompt-free-list">
+          {freeTextOptions.map(option => {
             const value = customTexts[option.index] ?? ''
             const canPlainSelect = /^no\b/i.test(option.label.trim())
             return (
@@ -197,40 +310,11 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                 )}
               </div>
             )
-          }
+          })}
+        </div>
+      )}
 
-          const isPending = busyKey === `opt-${option.index}`
-          return (
-            <button
-              key={option.index}
-              type="button"
-              className="terminal-prompt-option"
-              data-selected={option.selected || undefined}
-              data-checked={option.checked || undefined}
-              disabled={busyKey !== null}
-              onClick={() =>
-                void sendAction(
-                  `opt-${option.index}`,
-                  prompt.multiSelect ? { type: 'toggle', index: option.index } : { type: 'select', index: option.index },
-                )
-              }
-            >
-              {prompt.multiSelect ? (
-                <span className="terminal-prompt-check" aria-hidden="true">{option.checked ? '☑' : '☐'}</span>
-              ) : (
-                option.number !== undefined && <span className="terminal-prompt-num">{option.number}</span>
-              )}
-              <span className="terminal-prompt-option-body">
-                <strong>{option.label}</strong>
-                {option.description && <small>{option.description}</small>}
-              </span>
-              {isPending && <span className="terminal-prompt-pending">发送中…</span>}
-            </button>
-          )
-        })}
-      </div>
-
-      {(prompt.multiSelect || shared || error) && (
+      {(prompt.multiSelect || hasMultiTabs || shared || error) && (
         <footer className="terminal-prompt-footer">
           {prompt.multiSelect && (
             <div className="terminal-prompt-footer-actions">
@@ -251,6 +335,31 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                   取消
                 </button>
               )}
+            </div>
+          )}
+          {hasMultiTabs && prompt.tabs && (
+            <div className="terminal-prompt-pager" role="navigation" aria-label="切换问题">
+              <button
+                type="button"
+                className="terminal-prompt-pager-btn"
+                aria-label="上一题"
+                title="上一题"
+                disabled={busyKey !== null || activeTabIdx <= 0}
+                onClick={() => void sendAction('prevTab', { type: 'prevTab' })}
+              >
+                <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12.5 5 7.5 10l5 5"/></svg>
+              </button>
+              <span className="terminal-prompt-pager-index">{Math.max(1, activeTabIdx + 1)} / {prompt.tabs.length}</span>
+              <button
+                type="button"
+                className="terminal-prompt-pager-btn"
+                aria-label="下一题"
+                title="下一题"
+                disabled={busyKey !== null || activeTabIdx < 0 || activeTabIdx >= prompt.tabs.length - 1}
+                onClick={() => void sendAction('nextTab', { type: 'nextTab' })}
+              >
+                <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7.5 5 12.5 10l-5 5"/></svg>
+              </button>
             </div>
           )}
           {shared && <small className="terminal-prompt-shared">其他设备也在连接此会话，操作将同步到远端终端</small>}

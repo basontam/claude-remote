@@ -1,5 +1,6 @@
 import React from 'react'
 import type { WorkProcessSummary } from '../utils/conversationWork'
+import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
 
 interface Props {
   summary: WorkProcessSummary
@@ -25,7 +26,11 @@ export default function ConversationWorkSummary({ summary, open, completed, onTo
         onClick={onToggle}
       >
         <span aria-hidden="true" className="chat-work-chevron">›</span>
-        <span className={'chat-work-dot' + (!completed ? ' pulsing' : '')} aria-hidden="true" />
+        {!completed ? (
+          <ClaudeOrbitSpinner size={15} />
+        ) : (
+          <span className="chat-work-dot" aria-hidden="true" />
+        )}
         <span className="chat-work-label">{statusLabel}</span>
         <span className="chat-work-metrics">{summary.headline}</span>
         {summary.failedCount > 0 && (

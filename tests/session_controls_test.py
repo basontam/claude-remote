@@ -2477,3 +2477,75 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
             cmds = {item["name"]: item for item in result["commands"]}
             self.assertEqual(cmds["deploy:staging"]["source"], "project")
             self.assertEqual(cmds["deploy:staging"]["description"], "Deploy staging")
+
+    def test_named_session_busy_input_and_background_agent_footer_detection(self):
+        title = "示例解析会话"
+        top = "─" * 20 + " " + title + " ─"
+        bottom = "─" * controls.display_width(top)
+        busy_named = [top, "❯", bottom, "esc to interrupt · 2 background agents"]
+        view = controls.analyze_screen(busy_named, 2, 1, expected_title=title)
+        self.assertEqual(view["phase"], "busy")
+        self.assertEqual(view.get("nativeInput"), "busy")
+        self.assertEqual(view.get("backgroundTasks"), "2 个后台子 Agent 运行中")
+
+        stop_hint = [
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. No",
+            " ↑ 61 more lines",
+            " Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents",
+        ]
+        view2 = controls.analyze_screen(stop_hint, 2, 1)
+        self.assertEqual(view2["phase"], "approval")
+        self.assertEqual(view2.get("backgroundTasks"), "后台子 Agent 运行中")
+
+    def test_client_proof_detaches_stale_self_prior_tokens(self):
+        cur_tok = "11111111-1111-4111-8111-111111111111"
+        old_tok = "22222222-2222-4222-8222-222222222222"
+        sid = "33333333-3333-4333-8333-333333333333"
+        now = int(controls.time.time())
+        rows = "\n".join([
+            f"1:$1:10|ttmux-claude--{sid}|100|%1|/dev/pts/4|{now}",
+            f"1:$1:10|ttmux-claude--{sid}|101|%1|/dev/pts/3|{now - 2}",
+        ])
+        detached = []
+
+        def fake_tmux(*args):
+            if args[0] == "list-clients":
+                return rows
+            if args[0] == "detach-client":
+                detached.append(args[2])
+                return ""
+            return ""
+
+        def fake_read_text(self_path, *args, **kwargs):
+            s = str(self_path)
+            if s.endswith("/100/status"):
+                return "Name:\ttmux\nPPid:\t200\n"
+            if s.endswith("/101/status"):
+                return "Name:\ttmux\nPPid:\t201\n"
+            raise OSError("missing")
+
+        def fake_arguments(pid):
+            if pid == "200":
+                return ["python3", "/usr/local/bin/serversync-session", "attach", "managed", sid, cur_tok]
+            if pid == "201":
+                return ["python3", "/usr/local/bin/serversync-session", "attach", "managed", sid, old_tok]
+            return []
+
+        req = {
+            "sid": sid,
+            "identity": "1:$1:10",
+            "session": f"ttmux-claude--{sid}",
+            "token": cur_tok,
+            "priorTokens": [old_tok],
+        }
+        with patch.object(controls, "tmux", side_effect=fake_tmux), \
+             patch.object(controls.Path, "read_text", fake_read_text), \
+             patch.object(controls, "arguments", side_effect=fake_arguments):
+            pane, total, info = controls._client_proof_detail(req, "=sess:")
+        self.assertEqual(pane, "%1")
+        self.assertEqual(total, 1)
+        self.assertTrue(info["peers_quiet"])
+        self.assertEqual(info["peers"], [])
+        self.assertEqual(detached, ["/dev/pts/3"])

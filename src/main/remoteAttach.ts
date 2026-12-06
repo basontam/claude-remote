@@ -369,6 +369,19 @@ export class RemoteAttach {
     }
     this.update(this.status)
   }
+  /** 仅限只读查询当前会话远端进程状态（用于冲突/外部忙碌旁观态自动检测空闲接管）。 */
+  async inspectSession(): Promise<ReturnType<typeof parseEnsureReport> | undefined> {
+    if (this.stopped || !this.usesProtocolV1() || !this.target.claudeSessionId) return undefined
+    try {
+      const out = await this.deps.probe(
+        [...sshArgs(this.target.host, false), inspectCommand('managed', this.target.claudeSessionId.toLowerCase())],
+        this.lifetime.signal,
+      )
+      return parseEnsureReport(out)
+    } catch {
+      return undefined
+    }
+  }
   /** 仅限用户手动点击「继续 / 恢复」时调用：先非交互 ensure，成功后再 attach + confirmed。 */
   requestContinue(hostDirectory?: string) {
     if (this.stopped || this.proc || this.resolving) return
@@ -707,27 +720,65 @@ export class RemoteAttach {
           this.state('paused', err instanceof Error ? err.message : String(err))
           return
         }
-        try {
-          const ensureOut = await this.deps.probe(
-            [...sshArgs(this.target.host, false), cmd],
-            this.lifetime.signal,
-          )
-          if (this.stopped) return
-          const report = parseEnsureReport(ensureOut)
-          if (report.state !== 'active') {
+        let ensureOk = false
+        for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
+          try {
+            const ensureOut = await this.deps.probe(
+              [...sshArgs(this.target.host, false), cmd],
+              this.lifetime.signal,
+            )
+            if (this.stopped) return
+            const report = parseEnsureReport(ensureOut)
+            const canonicalActive =
+              report.state === 'active' &&
+              report.instances.length === 1 &&
+              (!report.unidentified?.length || report.instances[0].canonical === true)
+            if (canonicalActive) {
+              ensureOk = true
+              break
+            }
+            if (ensureAttempt === 0) {
+              const inspected = await this.inspectSession()
+              if (this.stopped) return
+              if (
+                inspected &&
+                inspected.state === 'active' &&
+                inspected.instances.length === 1 &&
+                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
+              ) {
+                const alive = await sleepAbortable(220, this.lifetime.signal)
+                if (!alive || this.stopped) return
+                continue
+              }
+            }
             const pids = [...report.instances.map(i => i.pid), ...(report.unidentified ?? [])]
             const failure = classifyProtocolError(`Session ${report.state}; PIDs ${JSON.stringify(pids)}`)
             this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids, blockInstances: report.instances })
             return
+          } catch (e) {
+            if (this.stopped) return
+            const { text, code, killed } = errorDiagnostic(e)
+            const failure = classifyProtocolError(text, killed ? 255 : code)
+            if (ensureAttempt === 0 && (failure.blockKind === 'uncertain' || failure.blockKind === 'conflict' || failure.blockKind === 'unmapped')) {
+              const inspected = await this.inspectSession()
+              if (this.stopped) return
+              if (
+                inspected &&
+                inspected.state === 'active' &&
+                inspected.instances.length === 1 &&
+                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
+              ) {
+                const alive = await sleepAbortable(220, this.lifetime.signal)
+                if (!alive || this.stopped) return
+                continue
+              }
+            }
+            if (failure.transient) this.lost(255, text || 'Connection timed out')
+            else this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
+            return
           }
-        } catch (e) {
-          if (this.stopped) return
-          const { text, code, killed } = errorDiagnostic(e)
-          const failure = classifyProtocolError(text, killed ? 255 : code)
-          if (failure.transient) this.lost(255, text || 'Connection timed out')
-          else this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
-          return
         }
+        if (!ensureOk) return
       }
     } finally {
       this.resolving = false
