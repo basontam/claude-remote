@@ -6,6 +6,8 @@ import ConversationTurn from '../src/renderer/components/ConversationTurn'
 import { deliveryMessage } from '../src/renderer/components/fileReference'
 import {
   blocksContainEvent,
+  computeTurnStats,
+  formatTurnStats,
   formatWorkDuration,
   groupConversationRecords,
   isTurnCompleted,
@@ -210,5 +212,72 @@ describe('ConversationTurn 折叠渲染行为', () => {
     }))
     expect(disabledAuto).toContain('data-open="true"')
     expect(disabledAuto).toContain('中间过渡说明ABC')
+  })
+
+  it('统计完成轮次的结束时间、精确用时和去重后的 token 消耗', () => {
+    const records: Event[] = [
+      ev('u1', 'user', { text: '开始', time: '2026-12-03T14:00:00.000Z' }),
+      ev('a1', 'assistant', {
+        text: '先查一下',
+        time: '2026-12-03T14:00:05.000Z',
+        usage: { input: 100, output: 50, cacheRead: 1000, cacheCreate: 50, messageId: 'm1' },
+      }),
+      ev('t1', 'start', {
+        tool: 'c1',
+        name: 'Bash',
+        text: 'ls',
+        time: '2026-12-03T14:00:06.000Z',
+        usage: { input: 100, output: 50, cacheRead: 1000, cacheCreate: 50, messageId: 'm1' },
+      }),
+      ev('r1', 'result', { tool: 'c1', time: '2026-12-03T14:00:12.000Z' }),
+      ev('a2', 'assistant', {
+        text: '完成',
+        time: '2026-12-03T14:00:42.000Z',
+        usage: { input: 300, output: 200, cacheRead: 73000, cacheCreate: 0, messageId: 'm2' },
+      }),
+      ev('e1', 'end', { history: 'turn_duration', time: '2026-12-03T14:00:42.500Z', durationMs: 42000 }),
+    ]
+    const grouped = groupConversationRecords(records)
+    const stats = computeTurnStats(
+      grouped.turns[0],
+      grouped.results,
+      grouped.endTimes.get('u1'),
+      grouped.endDurations.get('u1'),
+    )
+    expect(stats).toEqual({
+      finishedAt: Date.parse('2026-12-03T14:00:42.500Z'),
+      durationMs: 42000,
+      totalTokens: 74700,
+    })
+    const formatted = formatTurnStats(stats!, Date.parse('2026-12-03T14:01:00.000Z'))
+    expect(formatted).toContain('完成')
+    expect(formatted).toContain('用时 42 秒')
+    expect(formatted).toContain('消耗 74.7k tokens')
+  })
+
+  it('自动压缩后及 end_turn 后的子智能体续跑必须开启新轮次，避免被旧结束态污染', () => {
+    const records: Event[] = [
+      ev('u1', 'user', { text: '修复章节并构建', time: '2026-12-05T15:50:00.000Z' }),
+      ev('cmp1', 'user', { text: 'Summary: compacted', compactSummary: true, time: '2026-12-05T15:52:00.000Z' }),
+      ev('t1', 'start', { tool: 'c1', name: 'Bash', text: 'node qa.cjs', time: '2026-12-05T15:55:00.000Z' }),
+      ev('r1', 'result', { tool: 'c1', time: '2026-12-05T15:56:00.000Z' }),
+      ev('a1', 'assistant', { text: '等待子智能体复核结果。', time: '2026-12-05T15:59:46.000Z' }),
+      ev('e1', 'end', { history: 'end_turn', time: '2026-12-05T15:59:47.000Z' }),
+      ev('th2', 'thinking', { text: '收到子智能体复核结果，开始最终构建', time: '2026-12-05T16:03:06.000Z' }),
+      ev('t2', 'start', { tool: 'c2', name: 'Bash', text: 'python3 build.py', time: '2026-12-05T16:03:11.000Z' }),
+    ]
+    const grouped = groupConversationRecords(records)
+    // u1 -> cmp1 -> (t1..a1 ended) -> (th2, t2 active continuation)
+    expect(grouped.turns).toHaveLength(4)
+    expect(grouped.endedTurns.has('t1')).toBe(true)
+    expect(grouped.endedTurns.has('th2')).toBe(false)
+    expect(isTurnCompleted({
+      turn: grouped.turns[3],
+      turnIndex: 3,
+      totalTurns: 4,
+      ended: grouped.endedTurns.has(grouped.turns[3][0].id),
+      results: grouped.results,
+      hasLiveActivity: true,
+    })).toBe(false)
   })
 })

@@ -56,7 +56,7 @@ describe('主进程会话前翻', () => {
 
     transport.mockResolvedValueOnce(earlier({ events: [spawn] }))
     const page = await readEarlierTranscript(client, identity, 200)
-    expect(transport).toHaveBeenLastCalledWith({ sid, config: '/fixture/config', root, identity, before: 200 })
+    expect(transport).toHaveBeenLastCalledWith({ sid, config: '/fixture/config', root, identity, before: 200, historyTurns: 3, turnBoundary: true, compactHistory: true })
     expect(page.events).toEqual([spawn, launch, { ...notice, agent: { ...notice.agent, key: 'tool-a' } }])
     transport.mockResolvedValueOnce(tail({ identity: '11:22', before: undefined }))
     expect(await readSubagentTranscript(client, 'tool-a', 'child-a', '', 0)).toMatchObject({ identity: '11:22' })

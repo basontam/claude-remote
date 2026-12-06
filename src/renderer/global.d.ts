@@ -9,7 +9,7 @@ declare global {
     ttmux: {
       tokenActivity:(target:import('../shared/tokenActivity').ActivityTarget)=>Promise<import('../shared/tokenActivity').TokenActivity>
       remoteQuota: import('../shared/remoteQuota').RemoteQuotaAPI
-      attachments: { pick:()=>Promise<string[]>; capture:()=>Promise<string>; crop:(rect:{x:number;y:number;width:number;height:number}|null)=>Promise<string|null>;clipboard():Promise<{files:string[];image:boolean;imageId?:string;text:string}>;send(id:number,key:string,path:string):Promise<string>; cancel(key:string):Promise<void>}
+      attachments: { pick:()=>Promise<string[]>; capture:()=>Promise<string>; crop:(rect:{x:number;y:number;width:number;height:number}|null)=>Promise<string|null>;clipboard():Promise<{files:string[];image:boolean;imageId?:string;text:string}>;send(id:number,key:string,path:string):Promise<string>; cancel(key:string):Promise<void>; remove?:(id:number,remotePath:string)=>Promise<boolean> }
       workbench: {
         request(args: Record<string,unknown>): Promise<any>
         installQuotaProvider():Promise<void>
@@ -25,12 +25,13 @@ declare global {
         prefer(id:number|null,selectedHost?:string):Promise<void>
         subagentTranscript(id:number,tool:string,childId:string,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         transcript(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
+        peekTranscript?(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         earlierTranscript(id:number,identity:string,before:number):Promise<import('../shared/conversation').TranscriptPage>
         verifyFile(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string):Promise<{state:string;at?:number;relative?:string}>
         directory(id:number):Promise<FileDirectory|null>
         bindingRoot(id:number,target:RemoteBinding):Promise<void>
         revealDownload(id:number):Promise<void>
-        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'inspect'|'find'|'search',path:string,offset?:number,projectRoot?:string):Promise<any>
+        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'inspect'|'find'|'search'|'exists-batch',path:string,offset?:number,projectRoot?:string):Promise<any>
         cancel(req:string):Promise<void>
         onProgress(cb:(req:string,bytes:number,size:number)=>void):()=>void
         status(id:number): Promise<RemoteStatus | undefined>
@@ -38,6 +39,7 @@ declare global {
         continueSession(id:number, hostDirectory?:string): Promise<void>
         reclaim?(id:number, expectedPid:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
         resolveConflict?(id:number, keepPid:number, terminatePids:number[], hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        inspectSession?(id:number): Promise<import('../main/sessionProtocol').EnsureReport | undefined>
         warmup?(host:string): Promise<void>
         prepareNewSession?(host:string): Promise<{ directLaunch: boolean; initialControls?: import('../shared/remoteWorkspace').InitialControls }>
         commands?(host:string, projectDir?:string, force?:boolean): Promise<import('../shared/composerCommands').RemoteCommandCatalog>
@@ -101,6 +103,10 @@ declare global {
         onOpen: (cb: (event: BallEvent) => void) => () => void
         readEvent: (eventId: number) => Promise<void>
         agentNeedsAttention: (info: { agent: string; tool: string; message: string; paneId?: number }) => Promise<void>
+      }
+      notch?: {
+        updateStatus: (status: Partial<import('../shared/notchStatus').NotchSessionStatus>) => Promise<void>
+        clearPane: (paneId: number) => Promise<void>
       }
       onFocusPane: (cb: (paneId: number) => void) => () => void
       localTask: (ptyId: number) => Promise<{ sessionId: string; cwd: string; restoreCommand: string } | null>

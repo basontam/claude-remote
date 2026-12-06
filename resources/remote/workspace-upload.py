@@ -14,6 +14,26 @@ def main():
     if not root.is_absolute() or root.resolve(strict=True) != root or not name or name != os.path.basename(name) or name in (".",".."):
         raise ValueError("附件路径不安全")
     os.umask(0o077)
+    if spec.get("op") == "delete":
+        with_dir = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                target = os.open(".tmp", os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=with_dir)
+            except FileNotFoundError:
+                print(json.dumps({"deleted": False, "name": name}))
+                return
+        finally:
+            os.close(with_dir)
+        try:
+            try:
+                os.unlink(name, dir_fd=target)
+                deleted = True
+            except FileNotFoundError:
+                deleted = False
+            print(json.dumps({"deleted": deleted, "name": name}))
+        finally:
+            os.close(target)
+        return
     with_dir = os.open(root,os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try: os.mkdir(".tmp",0o700,dir_fd=with_dir)

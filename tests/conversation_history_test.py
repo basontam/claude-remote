@@ -451,3 +451,80 @@ class TranscriptTests(unittest.TestCase):
         cmd_events = [e for e in recent["events"] if "<command-name>" in e["text"] or "<local-command-stdout>" in e["text"]]
         self.assertEqual(len(cmd_events), 2)
         self.assertTrue(all("history" not in e for e in cmd_events))
+
+    def test_turn_boundary_pagination_crosses_tool_and_compact_gaps_with_slimming(self):
+        long_prompt = "真实提问2：" + ("详细需求描述" * 120)
+        long_answer = "完整正式回答：" + ("保留全部结论与代码细节" * 80)
+        long_thinking = "深度推理过程" * 120
+        long_tool_out = "命令输出明细" * 260
+
+        def make_turn(prompt_text, answer_text, with_heavy_gap=False):
+            chunks = [self.line(prompt_text, type="user")]
+            if with_heavy_gap:
+                # Simulate compact summary, task notifications, and 30 heavy tool/thinking rounds
+                chunks.append(self.line("这是自动生成的上下文压缩摘要", type="user", isCompactSummary=True))
+                notice_body = "<task-notification><task-id>a9999</task-id><status>completed</status><summary>子任务结束</summary></task-notification>"
+                chunks.append(json.dumps(dict(sessionId=self.sid, type="queue-operation", operation="enqueue", content=notice_body)).encode() + b"\n")
+                for idx in range(30):
+                    tid = f"toolu_gap_{idx}"
+                    chunks.append(self.line("", message=dict(content=[
+                        dict(type="thinking", thinking=long_thinking),
+                        dict(type="text", text=f"中间过程播报 {idx}"),
+                        dict(type="tool_use", id=tid, name="Bash", input=dict(command=f"echo step-{idx} " + ("x" * 400)))
+                    ])))
+                    chunks.append(json.dumps(dict(
+                        sessionId=self.sid, type="user", uuid=str(uuid.uuid4()), timestamp="2026-01-01T00:00:00Z", cwd="/workspace/a",
+                        message=dict(content=[dict(type="tool_result", tool_use_id=tid, content=long_tool_out)]),
+                        toolUseResult=dict(stdout=long_tool_out)
+                    )).encode() + b"\n")
+            chunks.append(self.line(answer_text, message=dict(content=[
+                dict(type="thinking", thinking=long_thinking),
+                dict(type="text", text=answer_text),
+            ])))
+            return b"".join(chunks)
+
+        payload = b"".join([
+            make_turn("真实提问0", "回答0"),
+            make_turn("真实提问1", "回答1"),
+            make_turn(long_prompt, long_answer, with_heavy_gap=True),
+            make_turn("真实提问3", "回答3"),
+            make_turn("真实提问4", "回答4"),
+        ])
+        self.log.write_bytes(payload)
+
+        # 1) Initial open with recentTurns=2 + turnBoundary=True returns exact last 2 real turns
+        recent = history.page(dict(self.req, recent=True, recentTurns=2, turnBoundary=True))
+        recent_prompts = [e["text"] for e in recent["events"] if e.get("history") == "user_message"]
+        self.assertEqual(recent_prompts, ["真实提问3", "真实提问4"])
+        self.assertGreater(recent["before"], 0)
+        # Initial live load does not slim thinking by default
+        recent_thinking = [e["text"] for e in recent["events"] if e["kind"] == "thinking"]
+        self.assertTrue(any(len(t) == len(long_thinking) for t in recent_thinking))
+
+        # 2) Pull earlier with historyTurns=2 + turnBoundary=True + compactHistory=True crosses heavy gap in 1 call
+        pull1 = history.page(dict(
+            self.req, identity=recent["identity"], before=recent["before"],
+            historyTurns=2, turnBoundary=True, compactHistory=True
+        ))
+        pull1_prompts = [e["text"] for e in pull1["events"] if e.get("history") == "user_message"]
+        self.assertEqual(pull1_prompts, ["真实提问1", long_prompt])
+        self.assertGreater(pull1["before"], 0)
+        # Formal user prompt & assistant reply are preserved 100% intact
+        self.assertIn(long_prompt, [e["text"] for e in pull1["events"] if e["kind"] == "user"])
+        self.assertIn(long_answer, [e["text"] for e in pull1["events"] if e["kind"] == "assistant"])
+        # Folded historical thinking, start.text, and tool results are slimmed
+        thinking_evts = [e for e in pull1["events"] if e["kind"] == "thinking"]
+        result_evts = [e for e in pull1["events"] if e["kind"] == "result"]
+        start_evts = [e for e in pull1["events"] if e["kind"] == "start"]
+        self.assertTrue(thinking_evts and all(len(e["text"]) <= 321 for e in thinking_evts))
+        self.assertTrue(result_evts and all(len(e["text"]) <= 401 for e in result_evts))
+        self.assertTrue(start_evts and all(len(e["text"]) <= 301 for e in start_evts))
+
+        # 3) Second pull reaches start of transcript cleanly
+        pull2 = history.page(dict(
+            self.req, identity=recent["identity"], before=pull1["before"],
+            historyTurns=2, turnBoundary=True, compactHistory=True
+        ))
+        pull2_prompts = [e["text"] for e in pull2["events"] if e.get("history") == "user_message"]
+        self.assertEqual(pull2_prompts, ["真实提问0"])
+        self.assertEqual(pull2["before"], 0)

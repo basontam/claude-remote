@@ -44,6 +44,8 @@ export type PromptAction =
   | { type: 'text'; index: number; text: string }
   | { type: 'submit' }
   | { type: 'cancel' }
+  | { type: 'prevTab' }
+  | { type: 'nextTab' }
 
 export interface KeystrokeStep {
   data: string
@@ -51,7 +53,10 @@ export interface KeystrokeStep {
 }
 
 const RULE_LINE = /^\s*(?:[─━═]{5,}|╭[─━]+╮|╰[─━]+╯|┌[─━]+┐|└[─━]+┘|├[─━]+┤)\s*$/u
+const SCROLL_OVERFLOW_LINE = /^\s*[↑↓]\s+\d+\s+more\s+lines?\s*$/iu
 const BOX_WRAP = /^\s*[│┃]\s?(.*?)\s?[│┃]\s*$/u
+const LEFT_QUOTE_BAR = /^\s*[│┃]\s?(.*)$/u
+const CJK_CHAR = /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef“”‘’]/u
 const INTERRUPT_OR_RUNNING = /(?:^|[·•|]\s*|\s{2,})(?:esc to interrupt|esc to cancel[^·•|]*\brunning\b|\? for shortcuts|←\/→ to adjust effort)(?:$|\s*[·•|])/i
 const ACTION_HINT = /(?:^|[·•|]\s*|\s{2,})(?:esc to (?:cancel|deny|close|go back|exit)|tab to amend|enter to (?:select|confirm|submit|continue)|space to (?:toggle|select)|↑\/↓ to (?:navigate|move|select)|ctrl-?g to edit|ctrl\+e to explain)(?:\s|$|[·•|])/i
 const CANCEL_HINT = /\besc to (?:cancel|deny|close|go back|exit)\b/i
@@ -71,6 +76,16 @@ const CONFIRM_END = /^(.+?)\s*(?:\[(y\/n|Y\/n|y\/N|yes\/no|Yes\/No)\]|\((y\/n|Y\
 function stripBox(line: string): string {
   const m = BOX_WRAP.exec(line)
   return m ? m[1] : line
+}
+
+function joinWrappedSegment(prev: string, next: string): string {
+  const a = prev.trimEnd()
+  const b = next.trimStart()
+  if (!a) return b
+  if (!b) return a
+  const lastChar = a.charAt(a.length - 1)
+  const firstChar = b.charAt(0)
+  return CJK_CHAR.test(lastChar) || CJK_CHAR.test(firstChar) ? a + b : `${a} ${b}`
 }
 
 function isFreeTextOption(label: string): boolean {
@@ -177,10 +192,18 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
       hintText = trimmed
       break
     }
+    // 跳过带标题的底部分割线（如 `───── 会话名 ─`），避免与上方单行提示栏错误拼接
+    if (/^[─━═]{5,}/.test(trimmed)) continue
     if (k + 1 < nonEmptyTail.length) {
       const prevIdx = nonEmptyTail[k + 1]
       if (idx - prevIdx === 1) {
-        const joined = `${lines[prevIdx].trim()} ${trimmed}`.replace(/\s+/g, ' ')
+        const prevTrimmed = lines[prevIdx].trim()
+        if (ACTION_HINT.test(prevTrimmed)) {
+          hintIdx = prevIdx
+          hintText = prevTrimmed
+          break
+        }
+        const joined = `${prevTrimmed} ${trimmed}`.replace(/\s+/g, ' ')
         if (INTERRUPT_OR_RUNNING.test(joined)) return undefined
         if (ACTION_HINT.test(joined)) {
           hintIdx = prevIdx
@@ -232,10 +255,14 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
     return undefined
   }
 
-  // 3. 从提示栏上方紧邻区域向上解析连续选项块
+  // 3. 从提示栏上方紧邻区域向上解析连续选项块（跳过空行、分割线及折叠行数提示如 ↑ 61 more lines）
   let scanEnd = hintIdx - 1
   let skipped = 0
-  while (scanEnd >= 0 && skipped < 3 && (!lines[scanEnd].trim() || RULE_LINE.test(lines[scanEnd]))) {
+  while (
+    scanEnd >= 0 &&
+    skipped < 4 &&
+    (!lines[scanEnd].trim() || RULE_LINE.test(lines[scanEnd]) || SCROLL_OVERFLOW_LINE.test(lines[scanEnd]))
+  ) {
     scanEnd--
     skipped++
   }
@@ -266,19 +293,67 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
     pendingDesc.length = 0
   }
 
+  const isIntraOptionRule = (ruleIdx: number): boolean => {
+    if (parsedItems.length === 0) return false
+    const lowestNumber = parsedItems.reduce<number | undefined>((min, it) => {
+      if (it.number === undefined) return min
+      return min === undefined || it.number < min ? it.number : min
+    }, undefined)
+    if (lowestNumber === 1) return false
+    const onlyUnnumbered = !sawNumbered && !sawCheckbox && parsedItems.every(it => it.unnumberedAction)
+    if (lowestNumber === undefined && !onlyUnnumbered && !sawCheckbox) return false
+
+    let probe = ruleIdx - 1
+    if (probe >= 0 && !lines[probe].trim()) probe--
+    if (probe < 0) return false
+    const candidate = lines[probe]
+    if (!candidate.trim() || RULE_LINE.test(candidate)) return false
+
+    const matchesExpectedOption = (lineText: string): boolean => {
+      const nm = NUMBERED_OPTION.exec(lineText)
+      if (nm) {
+        const n = Number(nm[3])
+        return lowestNumber !== undefined ? n === lowestNumber - 1 : n >= 1
+      }
+      if (CHECKBOX_OPTION.test(lineText)) return lowestNumber === undefined
+      return false
+    }
+
+    if (matchesExpectedOption(candidate)) return true
+
+    // 允许分割线正上方是上一个选项的缩进说明文字（最多回看 4 行找到对应选项）
+    const indent = candidate.length - candidate.trimStart().length
+    if (indent >= 3) {
+      for (let j = probe - 1; j >= Math.max(0, probe - 4); j--) {
+        const up = lines[j]
+        if (!up.trim() || RULE_LINE.test(up)) break
+        if (matchesExpectedOption(up)) return true
+        if (up.length - up.trimStart().length < 3) break
+      }
+    }
+    return false
+  }
+
   for (let i = scanEnd; i >= Math.max(0, scanEnd - 40); i--) {
     const raw = lines[i]
     const trimmed = raw.trim()
     if (!trimmed) {
       if (parsedItems.length === 0) continue
-      // 选项之间最多容忍 1 个空行（如选项带说明后与 Submit 之间空一行）
-      const prevNonEmpty = i > 0 ? lines[i - 1].trim() : ''
-      if (prevNonEmpty && (NUMBERED_OPTION.test(lines[i - 1]) || CHECKBOX_OPTION.test(lines[i - 1]))) {
+      // 选项之间最多容忍 1 个空行（如选项带说明后与 Submit 或分割线之间空一行）
+      const prevLine = i > 0 ? lines[i - 1] : ''
+      const prevNonEmpty = prevLine.trim()
+      if (
+        prevNonEmpty &&
+        (NUMBERED_OPTION.test(prevLine) || CHECKBOX_OPTION.test(prevLine) || (RULE_LINE.test(prevLine) && isIntraOptionRule(i - 1)))
+      ) {
         continue
       }
       break
     }
-    if (RULE_LINE.test(raw)) break
+    if (RULE_LINE.test(raw)) {
+      if (isIntraOptionRule(i)) continue
+      break
+    }
 
     const numMatch = NUMBERED_OPTION.exec(raw)
     if (numMatch) {
@@ -383,7 +458,7 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
       index: idx,
       ...(item.number !== undefined ? { number: item.number } : {}),
       label: item.label,
-      ...(item.descriptions.length ? { description: item.descriptions.join(' ') } : {}),
+      ...(item.descriptions.length ? { description: item.descriptions.reduce(joinWrappedSegment, '') } : {}),
       selected: item.cursor,
       ...(item.checked !== undefined ? { checked: item.checked } : {}),
       freeText,
@@ -392,33 +467,61 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
   })
 
   // 4. 在选项块上方提取多题页签、问题标题与上下文摘要
-  const headerRaw: string[] = []
+  const headerRaw: Array<{ text: string; quoted: boolean; breakBefore: boolean }> = []
   let blankRun = 0
+  let sawBlank = false
   for (let i = optionRegionTop - 1; i >= Math.max(0, optionRegionTop - 26); i--) {
     const raw = lines[i]
     const trimmed = raw.trim()
     if (RULE_LINE.test(raw)) break
     if (!trimmed) {
       blankRun++
+      sawBlank = true
       if (blankRun >= 3 && headerRaw.length > 0) break
       continue
     }
+    const qm = LEFT_QUOTE_BAR.exec(raw)
+    if (qm) {
+      const inner = qm[1].trim()
+      if (!inner) {
+        blankRun++
+        sawBlank = true
+        if (blankRun >= 3 && headerRaw.length > 0) break
+        continue
+      }
+      blankRun = 0
+      headerRaw.push({ text: inner, quoted: true, breakBefore: sawBlank })
+      sawBlank = false
+      continue
+    }
     blankRun = 0
-    headerRaw.push(trimmed)
+    headerRaw.push({ text: trimmed, quoted: false, breakBefore: sawBlank })
+    sawBlank = false
   }
   headerRaw.reverse()
 
   let tabs: TerminalPromptTab[] | undefined
   const cleanedHeader: string[] = []
-  for (const line of headerRaw) {
-    if (!tabs) {
-      const parsedTabs = parseTabBar(line)
+  let prevQuoted = false
+  for (let idx = 0; idx < headerRaw.length; idx++) {
+    const entry = headerRaw[idx]
+    if (!tabs && !entry.quoted) {
+      const parsedTabs = parseTabBar(entry.text)
       if (parsedTabs) {
         tabs = parsedTabs
+        prevQuoted = false
         continue
       }
     }
-    cleanedHeader.push(line)
+    // 还原顺序后，相邻行之间是否存在空行由“后一行在反扫时记录的前置空行标记”决定；
+    // 但由于反扫时 breakBefore 标在上方那一行上，合并判断应看上一条（上方行）的 breakBefore。
+    const hadGapBefore = idx > 0 && headerRaw[idx - 1].breakBefore
+    if (entry.quoted && prevQuoted && !hadGapBefore && cleanedHeader.length > 0) {
+      cleanedHeader[cleanedHeader.length - 1] = joinWrappedSegment(cleanedHeader[cleanedHeader.length - 1], entry.text)
+    } else {
+      cleanedHeader.push(entry.text)
+    }
+    prevQuoted = entry.quoted
   }
 
   let titleIdx = -1
@@ -537,6 +640,14 @@ export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action:
 
   if (action.type === 'cancel') {
     return [{ data: '\x1b', delayMs: 0 }]
+  }
+
+  if (action.type === 'prevTab') {
+    return [{ data: '\x1b[D', delayMs: 0 }]
+  }
+
+  if (action.type === 'nextTab') {
+    return [{ data: '\x1b[C', delayMs: 0 }]
   }
 
   if (action.type === 'select') {

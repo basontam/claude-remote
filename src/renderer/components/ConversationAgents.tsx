@@ -11,7 +11,7 @@ import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
 
 type Update=NonNullable<ConversationEvent['agent']>
 interface Agent {
-  key:string; source:string; cwd:string; name:string; phase:Update['phase']; phaseTime?:number; task?:string; childId?:string
+  key:string; source:string; cwd:string; name:string; phase:Update['phase']; startedAt?:number; phaseTime?:number; task?:string; childId?:string
   activity:string[]; result:string[]; files:Map<string,string>
 }
 export function collectAgents(records:ConversationEvent[]){
@@ -21,7 +21,8 @@ export function collectAgents(records:ConversationEvent[]){
     if(event.kind!=='agent'||!update?.key)continue
     let agent=agents.get(update.key)
     if(!agent){
-      agent={key:update.key,source:event.id,cwd:event.cwd,name:'子任务',phase:'unknown',activity:[],result:[],files:new Map()}
+      const firstTs=Date.parse(event.time)
+      agent={key:update.key,source:event.id,cwd:event.cwd,name:'子任务',phase:'unknown',startedAt:Number.isFinite(firstTs)?firstTs:undefined,activity:[],result:[],files:new Map()}
       agents.set(agent.key,agent)
     }
     if(update.name)agent.name=update.name
@@ -29,6 +30,7 @@ export function collectAgents(records:ConversationEvent[]){
     if(update.childId && !agent.childId)agent.childId=update.childId
     if(update.record!=='link'){
       const stamp=Date.parse(event.time)
+      if(Number.isFinite(stamp) && agent.startedAt==null)agent.startedAt=stamp
       const terminal=terminalAgentPhase(agent.phase)
       // 分页补关联及历史压缩重放时，旧的启动回执不能覆盖已经确认的终态。
       if(!terminal || terminalAgentPhase(update.phase) &&
@@ -44,6 +46,11 @@ export function collectAgents(records:ConversationEvent[]){
   return agents
 }
 const phaseLabels={running:'运行中',queued:'排队中',completed:'已完成',failed:'失败',stopped:'已停止',unknown:'待确认'}
+function formatAgentClock(startedAt?:number, now=Date.now()){
+  const sec=Math.max(1,Math.floor((now-(startedAt||now))/1000))
+  const m=Math.floor(sec/60), s=sec%60
+  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`
+}
 function status(agent:Agent,connected:boolean){
   return !connected&&(agent.phase==='running'||agent.phase==='queued')?'待确认':phaseLabels[agent.phase]
 }
@@ -80,11 +87,21 @@ export function useAgentHistory(agent:Agent|undefined,source:ConversationBinding
   },[key,child,source,active,cache])
   return {page:cache.get(JSON.stringify([key,child])),error,refresh:()=>refreshRef.current?.()}
 }
-const AgentRow=memo(function AgentRow({id,name,index,label,selected,choose}:{
-  id:string;name:string;index:number;label:string;selected:boolean;choose:(key:string)=>void
+const AgentRow=memo(function AgentRow({id,name,index,label,active,startedAt,selected,choose}:{
+  id:string;name:string;index:number;label:string;active?:boolean;startedAt?:number;selected:boolean;choose:(key:string)=>void
 }){
+  const [now,setNow]=useState(()=>Date.now())
+  const mountAt=useRef(Date.now())
+  useEffect(()=>{
+    if(!active)return
+    mountAt.current=startedAt||Date.now()
+    setNow(Date.now())
+    const timer=setInterval(()=>setNow(Date.now()),1000)
+    return ()=>clearInterval(timer)
+  },[active,startedAt])
+  const suffix=active?`${label}（${formatAgentClock(startedAt||mountAt.current,now)}）`:label
   return <button type="button" className="agent-row" aria-current={selected?'true':undefined} onClick={()=>choose(id)}>
-    <AgentIcon index={index}/><span title={name}>{name}</span><small>{label}</small>
+    <AgentIcon index={index}/><span title={name}>{name}</span><small data-running={active?'true':undefined}>{suffix}</small>
   </button>
 })
 
@@ -98,7 +115,8 @@ export default function ConversationAgents({agents,selected,choose,close,connect
   const rows=useMemo(()=>[...agents.values()].map((agent,index)=>({agent,index})),[agents])
   const completed=useMemo(()=>rows.filter(({agent})=>agent.phase==='completed'),[rows])
   const renderRow=({agent,index}:typeof rows[number])=><AgentRow key={agent.key} id={agent.key} name={agent.name}
-    index={index} label={status(agent,connected)} selected={agent.key===selected?.key} choose={choose}/>
+    index={index} label={status(agent,connected)} active={connected&&(agent.phase==='running'||agent.phase==='queued')}
+    startedAt={agent.startedAt} selected={agent.key===selected?.key} choose={choose}/>
   return <aside className="chat-agents" aria-label="子智能体" onKeyDown={e=>{
     if(narrow&&e.key==='Escape'){e.stopPropagation();close()}
   }}>

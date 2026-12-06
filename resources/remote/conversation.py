@@ -292,11 +292,31 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
         return [dict(kind="snapshot", id="snapshot:"+str(message), snapshotMessage=message, files=files,
                      time=snapshot.get("timestamp", ""), cwd="", text="")] if message else []
     if role == "system" and row.get("subtype") == "turn_duration":
+        dur = row.get("durationMs")
+        extra = {"durationMs": int(dur)} if type(dur) in (int, float) and dur >= 0 else {}
         return [dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),
-                     time=row.get("timestamp", ""), text="", logOffset=position, history="turn_duration")]
+                     time=row.get("timestamp", ""), text="", logOffset=position, history="turn_duration", **extra)]
     if role not in ("assistant", "user") or row.get("isApiErrorMessage"):
         return []
-    blocks = row.get("message", {}).get("content", [])
+    msg_obj = row.get("message") if isinstance(row.get("message"), dict) else {}
+    blocks = msg_obj.get("content", [])
+    usage_info = None
+    if role == "assistant" and isinstance(msg_obj.get("usage"), dict):
+        u = msg_obj["usage"]
+        inp_tok = u.get("input_tokens")
+        out_tok = u.get("output_tokens")
+        cc_tok = u.get("cache_creation_input_tokens")
+        cr_tok = u.get("cache_read_input_tokens")
+        if any(type(v) is int and v > 0 for v in (inp_tok, out_tok, cc_tok, cr_tok)):
+            usage_info = {
+                "input": inp_tok if type(inp_tok) is int and inp_tok > 0 else 0,
+                "output": out_tok if type(out_tok) is int and out_tok > 0 else 0,
+                "cacheCreate": cc_tok if type(cc_tok) is int and cc_tok > 0 else 0,
+                "cacheRead": cr_tok if type(cr_tok) is int and cr_tok > 0 else 0,
+            }
+            mid = msg_obj.get("id")
+            if isinstance(mid, str) and 1 <= len(mid) <= 128:
+                usage_info["messageId"] = mid
     if isinstance(blocks, str):
         blocks = [{"type": "text", "text": blocks}]
     if not isinstance(blocks, list):
@@ -390,11 +410,16 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                                failed=bool(b.get("is_error") or meta.get("interrupted") or (type(code) is int and code != 0)),
                                code=code if type(code) is int else None, **({"agentPhase": phase} if phase else {}),
                                **({"stoppedAgentTask": stopped_task} if stopped_task else {})))
-    if role == "assistant" and row.get("message", {}).get("stop_reason") == "end_turn" and not any(
+    if usage_info is not None and result:
+        result[0]["usage"] = usage_info
+    if role == "assistant" and msg_obj.get("stop_reason") == "end_turn" and not any(
         isinstance(block, dict) and block.get("type") == "tool_use" for block in blocks
     ):
-        result.append(dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),
-                           time=row.get("timestamp", ""), text="", logOffset=position, history="end_turn"))
+        end_ev = dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),
+                      time=row.get("timestamp", ""), text="", logOffset=position, history="end_turn")
+        if usage_info is not None and not result:
+            end_ev["usage"] = usage_info
+        result.append(end_ev)
     return result
 
 
@@ -422,6 +447,27 @@ def complete_boundary(stream, end):
     return 0
 
 
+def is_real_human_user_row(row, sid):
+    if (not isinstance(row, dict) or row.get("type") != "user" or row.get("sessionId", sid) != sid
+            or row.get("isSidechain") or row.get("isMeta") or row.get("isCompactSummary")
+            or row.get("isVisibleInTranscriptOnly") or row.get("isSynthetic")
+            or row.get("toolUseResult") or row.get("sourceToolAssistantUUID")
+            or agent_notice(row)):
+        return False
+    msg = row.get("message")
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+        return False
+    text = prompt_text(content)
+    if not text.strip():
+        return False
+    if text.lstrip().startswith(("<local-command-", "<command-name>", "<command-message>")):
+        return False
+    return human_prompt(row, text)
+
+
 def recent_start(stream, end, sid, turn_limit, window_bytes=128 * 1024):
     """按真实用户输入划轮；工具密集的长轮另以字节数分页，整行只属于一页。"""
     floor = max(0, end - window_bytes)
@@ -439,18 +485,82 @@ def recent_start(stream, end, sid, turn_limit, window_bytes=128 * 1024):
             continue
         try:
             row = json.loads(line)
-            if (not isinstance(row, dict) or row.get("type") != "user" or row.get("sessionId", sid) != sid
-                    or row.get("isSidechain") or row.get("isMeta") or agent_notice(row)):
-                continue
-            content = row["message"]["content"]
-            text = prompt_text(content)
-            if text.strip() and not text.lstrip().startswith(("<local-command-", "<command-name>", "<command-message>")):
+            if is_real_human_user_row(row, sid):
                 turns += 1
                 if turns == turn_limit:
                     return pos
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
     return start
+
+
+def find_turn_start(stream, end, sid, turn_limit, max_scan_bytes, deadline):
+    """快速按 4MB 块向前回溯，定位第 turn_limit 条真实人类提问的字节起点（跳过工具与大体积噪声行）。"""
+    pos = end
+    turns = 0
+    last_turn_pos = None
+    scanned = 0
+    chunk_bytes = 4 * 1024 * 1024
+    while pos > 0 and scanned < max_scan_bytes and time.monotonic() < deadline:
+        floor = max(0, pos - chunk_bytes)
+        stream.seek(max(0, floor - 1))
+        if floor and stream.read(1) != b"\n":
+            stream.readline(pos - floor)
+        chunk_start = stream.tell()
+        if chunk_start >= pos:
+            chunk_start = complete_boundary(stream, pos - 1)
+            if chunk_start >= pos:
+                break
+        data = stream.read(pos - chunk_start)
+        lines = data.split(b"\n")
+        cur = pos
+        for line in reversed(lines[:-1]):
+            cur -= len(line) + 1
+            if b'"user"' not in line:
+                continue
+            if b'"tool_result"' in line and b'"toolUseResult"' in line:
+                continue
+            try:
+                row = json.loads(line)
+                if is_real_human_user_row(row, sid):
+                    turns += 1
+                    last_turn_pos = cur
+                    if turns >= turn_limit:
+                        return cur, turns
+            except (KeyError, ValueError, TypeError, AttributeError):
+                continue
+        scanned += pos - chunk_start
+        pos = chunk_start
+    if last_turn_pos is not None and pos > 0:
+        return last_turn_pos, turns
+    return pos, turns
+
+
+def slim_history_events(evts):
+    """历史前翻页瘦身：100% 保留用户提问、Claude 正式正文、轮次统计与子智能体状态，仅裁剪折叠明细中的超大文本。"""
+    for e in evts:
+        kind = e.get("kind")
+        if kind == "thinking":
+            t = e.get("text")
+            if isinstance(t, str) and len(t) > 320:
+                e["text"] = t[:320] + "…"
+        elif kind == "result":
+            limit = 800 if e.get("failed") else 400
+            t = e.get("text")
+            if isinstance(t, str) and len(t) > limit:
+                e["text"] = t[:limit] + "…"
+            p = e.get("patch")
+            if isinstance(p, str) and len(p) > 1000:
+                e["patch"] = p[:1000] + "\n…"
+        elif kind == "start":
+            t = e.get("text")
+            if isinstance(t, str) and len(t) > 300:
+                e["text"] = t[:300] + "…"
+            for field in ("before", "after"):
+                val = e.get(field)
+                if isinstance(val, str) and len(val) > 400:
+                    e[field] = val[:400] + "…"
+    return evts
 
 
 def page(req):
@@ -501,6 +611,9 @@ def page(req):
         created = child is None and req.get("before") is None and req.get("identity") == absent and offset == 0
         reset = not created and (identity != req.get("identity") or not 0 <= offset <= info.st_size)
         before = req.get("before")
+        # 跨客户端长时间产生超大积压（>4MB）且显式允许快进时，直接切到最新尾窗避免十余轮慢速追尾；历史仍可上翻。
+        if req.get("fastForward") and not reset and before is None and child is None and info.st_size - offset > 4 * 1024 * 1024:
+            reset = True
         windowed = before is not None or (req.get("recent") and reset)
         end_offset = info.st_size
         if before is not None:
@@ -513,15 +626,19 @@ def page(req):
             end_offset = before
         elif windowed:
             end_offset = complete_boundary(f, end_offset)
-        turn_limit = 6
+        turn_limit = req.get("recentTurns", 6)
+        if type(turn_limit) is not int or not 1 <= turn_limit <= 64:
+            raise ValueError("无效的读取轮数")
         if before is not None:
             turn_limit = req.get("historyTurns", 24)
             if type(turn_limit) is not int or not 1 <= turn_limit <= 64:
                 raise ValueError("无效的历史读取轮数")
         skip_snapshots = bool(req.get("skipSnapshots"))
+        turn_boundary = bool(req.get("turnBoundary"))
+        compact_history = bool(req.get("compactHistory", before is not None))
         window_bytes = 512 * 1024 if before is not None else 128 * 1024
-        max_expand = 32 * 1024 * 1024 if before is not None else 8 * 1024 * 1024
-        expand_deadline = time.monotonic() + (4.5 if before is not None else 2.5)
+        max_expand = 64 * 1024 * 1024 if before is not None else 16 * 1024 * 1024
+        expand_deadline = time.monotonic() + (5.5 if before is not None else 2.5)
         fast_skip_tokens = (
             b'"type":"api-request', b'"type": "api-request',
             b'"type":"data-flow-', b'"type": "data-flow-',
@@ -554,6 +671,8 @@ def page(req):
                 head = line[:96]
                 if any(tok in head for tok in fast_skip_tokens):
                     continue
+                if (b'"type":"attachment"' in head or b'"type": "attachment"' in head) and b"queued_command" not in line and b"<task-notification>" not in line:
+                    continue
                 try:
                     row = json.loads(line)
                     if child:
@@ -576,27 +695,32 @@ def page(req):
                     slice_chars += sum(len(json.dumps(v, ensure_ascii=False)) for v in values)
             return f.tell(), slice_out, local_child_model, local_blocked
 
-        initial_start = recent_start(f, end_offset, sid, turn_limit, window_bytes) if windowed else (0 if reset else offset)
-        start = initial_start
+        if windowed and child is None and turn_boundary:
+            start, _ = find_turn_start(f, end_offset, sid, turn_limit, max_expand, expand_deadline)
+            if start >= end_offset and end_offset > 0:
+                start = recent_start(f, end_offset, sid, turn_limit, window_bytes)
+        else:
+            start = recent_start(f, end_offset, sid, turn_limit, window_bytes) if windowed else (0 if reset else offset)
         cache, budget, deadline = {}, [64 * 1024 * 1024], time.monotonic() + 2
         root = mapped(req.get("root") or "").rstrip("/")
         # 首屏和实时追尾保持小页。补读积压历史时增大页，减少逐页 SSH 往返。
         batch = 4 if not reset and info.st_size - start >= 1024 * 1024 else 1
         cursor, output, child_model, blocked_on_partial = read_slice(start, end_offset)
-        # 历史翻页或首屏：若切片内全为 api-request-blob、工具大图结果、快照或空元数据，在服务端单次向前回溯直到找到真实对话正文。
-        if windowed and child is None and start > 0:
-            def has_dialogue(evts):
-                return any(e["kind"] in ("user", "assistant") and e.get("text", "").strip() for e in evts)
-            total_scanned = end_offset - start
-            while not has_dialogue(output) and start > 0 and total_scanned < max_expand and time.monotonic() < expand_deadline and len(output) < 400:
-                prev_end = start
-                next_start = recent_start(f, prev_end, sid, turn_limit, 1024 * 1024)
-                if next_start >= prev_end:
-                    break
-                _, prev_out, _, _ = read_slice(next_start, prev_end)
-                output = prev_out + output
-                start = next_start
-                total_scanned = end_offset - start
+        # 历史翻页或首屏：若切片内只有工具过程/子任务/压缩元数据，向前回溯直到拿到真实人类提问轮次（或独立无工具回复）。
+        if windowed and child is None and not turn_boundary and start > 0:
+            def real_user_count(evts):
+                return sum(1 for e in evts if e["kind"] == "user" and e.get("history") == "user_message")
+            def has_standalone_assistant(evts):
+                return any(e["kind"] == "assistant" and e.get("text", "").strip() for e in evts) and not any(e["kind"] in ("start", "result") for e in evts)
+            found_users = real_user_count(output)
+            if found_users == 0 and not has_standalone_assistant(output):
+                target_start, _ = find_turn_start(f, start, sid, turn_limit, max_expand - (end_offset - start), expand_deadline)
+                if target_start < start:
+                    _, prev_out, _, _ = read_slice(target_start, start)
+                    output = prev_out + output
+                    start = target_start
+        if compact_history and child is None and output:
+            slim_history_events(output)
         if before is not None and cursor > end_offset:
             cursor = end_offset
             f.seek(end_offset)

@@ -10,7 +10,7 @@ import ConversationSelection from './ConversationSelection'
 import ConversationThinking from './ConversationThinking'
 import ConversationTurn,{type WorkExpandSignal} from './ConversationTurn'
 import {closeStreamingMarkdown} from '../utils/streamingMarkdown'
-import {groupConversationRecords,isTurnCompleted} from '../utils/conversationWork'
+import {computeTurnStats,formatTurnStats,groupConversationRecords,isTurnCompleted} from '../utils/conversationWork'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
 import type {ConversationOutbox} from './ConversationOutbox'
 import type {ConversationBinding} from './ConversationPolling'
@@ -22,13 +22,202 @@ import {deliveryMessage,findDelivery,projectQueryPath,type DeliveryChoice,type D
 import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
+import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
 import {reconcileTerminalPreview,type TerminalPreview} from '../utils/terminalPreview'
+import type {NotchSessionStatus,NotchWorkPhase} from '../../shared/notchStatus'
 import './ConversationPane.css'
 
 type Opened={ref:Reference;source:string;kind:'file'|'dir';token:string;directoryKey:string;downloadReason?:string}
 const WHEEL_IDLE_MS=240
 const noOutbox=()=>undefined
 const noOutboxSubscription=()=>()=>{}
+
+function ElapsedClock({since,prefix='运行中 '}:{since?:number;prefix?:string}){
+  const mountAt=useRef(since && since > 0 ? since : Date.now())
+  const [now,setNow]=useState(()=>Date.now())
+  useEffect(()=>{
+    mountAt.current=since && since > 0 ? since : Date.now()
+    setNow(Date.now())
+    const timer=setInterval(()=>setNow(Date.now()),1000)
+    return ()=>clearInterval(timer)
+  },[since])
+  const sec=Math.max(1,Math.floor((now-mountAt.current)/1000))
+  const m=Math.floor(sec/60), s=sec%60
+  return <span className="chat-live-timer" aria-live="off">（{prefix}{String(m).padStart(2,'0')}:{String(s).padStart(2,'0')}）</span>
+}
+
+interface LiveStepItem {
+  id: string
+  name: string
+  tag: string
+  color: string
+  summary: string
+  running: boolean
+  failed: boolean
+  startedAt: number
+  durationMs: number
+}
+
+function liveToolBadge(name?: string): { tag: string; color: string } {
+  const n = (name || '').trim()
+  if (n === 'Bash') return { tag: '终端', color: '#4B83E8' }
+  if (n === 'Read') return { tag: '读取', color: '#39966E' }
+  if (n === 'Edit' || n === 'MultiEdit' || n === 'NotebookEdit') return { tag: '编辑', color: '#D4843E' }
+  if (n === 'Write') return { tag: '写入', color: '#D4843E' }
+  if (n === 'Grep' || n === 'Glob' || n === 'ToolSearch') return { tag: '检索', color: '#8465E0' }
+  if (n === 'Agent' || n === 'Task' || n === 'TaskStop' || n === 'SendMessage') return { tag: '子智能体', color: '#D97757' }
+  if (n === 'WebFetch' || n === 'WebSearch') return { tag: '联网', color: '#2F95C7' }
+  if (n === 'thinking') return { tag: '思考', color: '#8E8E93' }
+  return { tag: n || '处理中', color: '#D97757' }
+}
+
+function formatClockMMSS(startMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startMs) / 1000))
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`
+}
+
+function formatStepDur(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 100) return ''
+  if (ms < 1000) return '<1s'
+  const sec = Math.round(ms / 1000)
+  return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m${sec % 60}s`
+}
+
+function describeNotchTool(name?: string, rawSummary?: string): { shortTitle: string; detail: string } {
+  const n = (name || '').trim()
+  const lower = n.toLowerCase()
+  const summary = (rawSummary || '').replace(/\s+/g, ' ').trim()
+  const baseName = summary ? (summary.split('/').filter(Boolean).pop() || summary) : ''
+  if (lower === 'read') return { shortTitle: '读文件', detail: baseName ? `读取 ${baseName}` : '读取文件' }
+  if (lower === 'write') return { shortTitle: '写文件', detail: baseName ? `写入 ${baseName}` : '写入文件' }
+  if (lower === 'edit' || lower === 'multiedit' || lower === 'notebookedit') return { shortTitle: '编辑中', detail: baseName ? `编辑 ${baseName}` : '编辑文件' }
+  if (lower === 'grep' || lower === 'glob' || lower === 'toolsearch') return { shortTitle: '搜索中', detail: summary ? `搜索 · ${summary}` : '搜索文件内容' }
+  if (lower === 'websearch' || lower === 'webfetch') return { shortTitle: '联网中', detail: summary ? `检索网页 · ${summary}` : '检索网页内容' }
+  if (lower === 'bash') {
+    const words = summary.split(/\s+/).filter(Boolean)
+    const first = (words[0] || '').toLowerCase()
+    const head2 = words.slice(0, 2).join(' ').toLowerCase()
+    const head3 = words.slice(0, 3).join(' ').toLowerCase()
+    const isTest = ['pytest', 'jest', 'vitest'].includes(first)
+      || ['npm test', 'swift test', 'cargo test', 'go test'].includes(head2)
+      || ['npm run test', 'python -m pytest', 'python3 -m pytest'].includes(head3)
+      || (first === 'xcodebuild' && words.includes('test'))
+    if (isTest) return { shortTitle: '跑测试', detail: summary ? `运行测试 · ${summary}` : '运行测试' }
+    const isBuild = first === 'xcodebuild'
+      || ['swift build', 'cargo build', 'npm run build'].includes(head2)
+      || head3 === 'npm run build'
+    if (isBuild) return { shortTitle: '构建中', detail: summary ? `构建项目 · ${summary}` : '构建项目' }
+    return { shortTitle: '执行中', detail: summary ? `终端 · ${summary}` : '执行终端命令' }
+  }
+  return { shortTitle: '执行中', detail: summary && summary !== n ? `${n ? n + ' · ' : ''}${summary}` : (n ? `调用 ${n}` : '正在执行工具') }
+}
+
+function LiveWorkBar({
+  steps,
+  activeToolName,
+  activeSummary,
+  activeKey,
+  activeStartedAt,
+  activeSubagentCount,
+  subagentStartedAt,
+  subagentLabel,
+  onOpenTerminal,
+  isApproval,
+}: {
+  steps: LiveStepItem[]
+  activeToolName?: string
+  activeSummary: string
+  activeKey: string
+  activeStartedAt?: number
+  activeSubagentCount: number
+  subagentStartedAt?: number
+  subagentLabel?: string
+  onOpenTerminal: () => void
+  isApproval?: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const lastKeyRef = useRef(activeKey)
+  const cmdBaseRef = useRef<number>(
+    activeStartedAt && activeStartedAt > 0 && activeStartedAt <= Date.now() + 5000
+      ? Math.min(activeStartedAt, Date.now())
+      : Date.now(),
+  )
+
+  useEffect(() => {
+    if (activeKey !== lastKeyRef.current) {
+      lastKeyRef.current = activeKey
+      const now = Date.now()
+      cmdBaseRef.current =
+        activeStartedAt && activeStartedAt > 0 && activeStartedAt <= now + 5000 && now - activeStartedAt < 12 * 3600 * 1000
+          ? Math.min(activeStartedAt, now)
+          : now
+      setNowMs(now)
+    }
+  }, [activeKey, activeStartedAt])
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+
+  const badge = liveToolBadge(activeToolName)
+  const canExpand = steps.length > 0 || activeSubagentCount > 0
+  const isMono = ['Bash', 'Read', 'Edit', 'Write', 'MultiEdit', 'Grep', 'Glob'].includes(activeToolName || '')
+
+  return (
+    <div className="chat-live-work-wrap" role="status" aria-label="Claude 实时工作状态">
+      <div
+        className="chat-live-work-bar"
+        data-expandable={canExpand ? 'true' : undefined}
+        onClick={() => { if (canExpand) setExpanded(v => !v) }}
+      >
+        <ClaudeOrbitSpinner size={18} />
+        <span className="chat-live-work-badge" style={{ color: badge.color }}>{badge.tag}</span>
+        <span className={isMono ? 'chat-live-work-text mono' : 'chat-live-work-text'}>{activeSummary}</span>
+        {!isApproval && (
+          <span className="chat-live-work-clock" aria-live="off">{formatClockMMSS(cmdBaseRef.current, nowMs)}</span>
+        )}
+        {steps.length > 1 && <span className="chat-live-work-count">{steps.length}步</span>}
+        {isApproval && (
+          <button type="button" className="chat-live-work-btn" onClick={e => { e.stopPropagation(); onOpenTerminal() }}>
+            查看授权请求
+          </button>
+        )}
+        {canExpand && (
+          <span className="chat-live-work-chevron" data-open={expanded ? 'true' : undefined} aria-hidden="true">›</span>
+        )}
+      </div>
+      {expanded && canExpand && (
+        <div className="chat-live-steps">
+          {steps.map(step => (
+            <div key={step.id} className="chat-live-step" data-running={step.running ? 'true' : undefined} data-failed={step.failed ? 'true' : undefined}>
+              <span className="chat-live-step-dot" aria-hidden="true">
+                {step.running ? '●' : step.failed ? '✕' : '✓'}
+              </span>
+              <span className="chat-live-step-badge" style={{ color: step.running ? step.color : undefined }}>{step.tag}</span>
+              <span className="chat-live-step-text">{step.summary}</span>
+              <span className="chat-live-step-time">
+                {step.running ? formatClockMMSS(step.startedAt || cmdBaseRef.current, nowMs) : formatStepDur(step.durationMs)}
+              </span>
+            </div>
+          ))}
+          {activeSubagentCount > 0 && (
+            <div className="chat-live-step" data-running="true">
+              <span className="chat-live-step-dot" aria-hidden="true">●</span>
+              <span className="chat-live-step-badge" style={{ color: '#D97757' }}>子智能体</span>
+              <span className="chat-live-step-text">
+                {activeSubagentCount > 1 ? `${activeSubagentCount} 个子智能体` : '子智能体'}
+                {subagentLabel ? ` · ${subagentLabel}` : ' 运行中'}
+              </span>
+              <span className="chat-live-step-time">{formatClockMMSS(subagentStartedAt || cmdBaseRef.current, nowMs)}</span>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
 function useConversation(pane:PaneInfo,visible:boolean,onHistoryEvents?:(update:ConversationHistoryUpdate)=>void){
   const [directory,setDirectory]=useState<FileDirectory|null>(null)
   const connected=terminalReady(pane), id=pane.ptyId!
@@ -226,6 +415,7 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
   const pids=status.blockPids?.length?status.blockPids:[]
   const kind=status.blockKind
   const canReclaim=kind==='unmapped'&&pids.length===1&&pids[0]>1&&!!window.ttmux.remote.reclaim
+  const busyExternal=kind==='unmapped'&&instances?.length===1&&instances[0].status==='busy'
   const canResolveConflict=kind==='conflict'&&pids.length>=2&&!!window.ttmux.remote.resolveConflict
   const conflictPlan=canResolveConflict?recommendConflictPlan(instances):null
   const confirming=canReclaim&&confirmedPid===pids[0]
@@ -278,7 +468,8 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
       {pids.length>0&&<small>PID {pids.join(', ')}</small>}
     </div>
     {status.reason&&<p className="chat-recovery-desc">{status.reason}</p>}
-    {kind==='unmapped'&&<p className="chat-recovery-hint">如该进程属于其他已关闭终端残留的空闲进程，可先点击「重新检测并连接」尝试自动回收；若仍被拦截，可在确认无正在写入任务后点击「优雅结束残留进程并接管」。</p>}
+    {busyExternal&&<p className="chat-spectator-banner"><ClaudeOrbitSpinner size={15}/><span>外部客户端正在运行，已自动进入只读旁观模式；实时同步最新进度，对端空闲后将自动接管。</span></p>}
+    {kind==='unmapped'&&!busyExternal&&<p className="chat-recovery-hint">如该进程属于其他已关闭终端残留的空闲进程，可先点击「重新检测并连接」尝试自动回收；若仍被拦截，可在确认无正在写入任务后点击「优雅结束残留进程并接管」。</p>}
     {kind==='conflict'&&<p className="chat-recovery-hint">通常由其他命令行终端执行 /resume 产生残留进程导致。可点击「清理冲突进程并接回」核对各进程状态，保留主进程并优雅清理闲置冗余进程。</p>}
     {!!instances?.length&&kind==='conflict'&&<ul className="chat-recovery-list">
       {instances.map(inst=>{
@@ -314,8 +505,8 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
   </section>
 }
 
-export default function ConversationPane({pane,terminal,visible,heading,inspector,onHistoryEvents,outbox,livePreview,hasDockedPrompt=false}:{outbox?:ConversationOutbox;onHistoryEvents?:(update:ConversationHistoryUpdate)=>void;heading:string;inspector:HTMLDivElement|null;visible:boolean;pane:PaneInfo;terminal:()=>void;livePreview?:TerminalPreview;hasDockedPrompt?:boolean}){
-  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh}=useConversation(pane,visible,onHistoryEvents)
+export default function ConversationPane({pane,terminal,visible,heading,inspector,onHistoryEvents,outbox,livePreview,hasDockedPrompt=false,terminalBusy=false,approvalTool,hasQuestionPrompt=false,questionTitle}:{outbox?:ConversationOutbox;onHistoryEvents?:(update:ConversationHistoryUpdate)=>void;heading:string;inspector:HTMLDivElement|null;visible:boolean;pane:PaneInfo;terminal:()=>void;livePreview?:TerminalPreview;hasDockedPrompt?:boolean;terminalBusy?:boolean;approvalTool?:string;hasQuestionPrompt?:boolean;questionTitle?:string}){
+  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh,applyPeekPage}=useConversation(pane,visible,onHistoryEvents)
   const {records,epoch,liveCount,before}=timeline
   const official=useRef<{epoch?:number;round?:symbol;last?:Event;after?:Event}>({})
   const round=livePreview?.round
@@ -372,7 +563,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       return message
     }
   },[root,sessionCwd])
-  const {turns,results,snapshots,net,endedTurns,endTimes}=useMemo(()=>groupConversationRecords(records),[records])
+  const {turns,results,snapshots,net,endedTurns,endTimes,endDurations}=useMemo(()=>groupConversationRecords(records),[records])
   const [autoCollapse,setAutoCollapse]=useState(true)
   const [allWorkExpanded,setAllWorkExpanded]=useState(false)
   const [globalExpandSignal,setGlobalExpandSignal]=useState<WorkExpandSignal>()
@@ -390,11 +581,18 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   },[])
   useEffect(()=>{setAllWorkExpanded(!autoCollapse);setGlobalExpandSignal(undefined)},[epoch,autoCollapse])
   const agents=useMemo(()=>collectAgents(records),[records])
-  const activeSubagentCount=useMemo(()=>{
+  const activeSubagentInfo=useMemo(()=>{
     let count=0
-    for(const agent of agents.values())if(agent.phase==='running'||agent.phase==='queued')count++
-    return count
+    let earliest:number|undefined
+    for(const agent of agents.values()){
+      if(agent.phase==='running'||agent.phase==='queued'){
+        count++
+        if(agent.startedAt && (earliest==null || agent.startedAt<earliest))earliest=agent.startedAt
+      }
+    }
+    return {count,earliest}
   },[agents])
+  const activeSubagentCount=activeSubagentInfo.count
   useEffect(()=>{
     window.dispatchEvent(new CustomEvent('ttmux:pane-subagents',{detail:{paneId:pane.id,count:connected?activeSubagentCount:0}}))
   },[pane.id,connected,activeSubagentCount])
@@ -408,8 +606,9 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const [fileChoices,setFileChoices]=useState<{items:(DeliveryChoice&{label:string})[];source:string;line?:number;key:string}|null>(null)
   const [searchOpen,setSearchOpen]=useState(false)
   const [query,search]=useState(''),[hit,setHit]=useState<string>(),[opened,setOpened]=useState<Opened|null>(null),[notice,setNotice]=useState('')
-  const [unread,setUnread]=useState(0),[searchingEarlier,setSearchingEarlier]=useState(false)
+  const [unread,setUnread]=useState(0),[atBottom,setAtBottom]=useState(true),[searchingEarlier,setSearchingEarlier]=useState(false)
   const scroller=useRef<HTMLDivElement>(null),follow=useRef(true),request=useRef('')
+  const suppressAutoLoadUntil=useRef(0)
   const observed=useRef({epoch,liveCount}),lastScroll=useRef(0),searchRun=useRef(0)
   const upwardWheel=useRef({at:-Infinity,paged:false})
   const anchor=useRef<ConversationBookmark>()
@@ -429,7 +628,17 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     el.scrollTop=el.scrollHeight
     lastScroll.current=el.scrollTop
     follow.current=true
+    setAtBottom(true)
     setUnread(0)
+  },[])
+  const scrollToEarliestLoaded=useCallback(()=>{
+    const el=scroller.current
+    if(!el)return
+    suppressAutoLoadUntil.current=Date.now()+900
+    follow.current=false
+    setAtBottom(false)
+    el.scrollTo({top:0,behavior:'smooth'})
+    lastScroll.current=0
   },[])
   useLayoutEffect(()=>{
     const prior=observed.current
@@ -493,6 +702,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   useEffect(()=>{upwardWheel.current={at:-Infinity,paged:false}},[visible,epoch])
   const pageAtStart=()=>{
     if(!visible||!connected||!hasEarlier||loadingOlder||searchingEarlier)return
+    if(Date.now()<suppressAutoLoadUntil.current)return
     const wheel=upwardWheel.current
     if(performance.now()-wheel.at<WHEEL_IDLE_MS){
       if(wheel.paged)return
@@ -514,8 +724,10 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     const el=event.currentTarget,top=el.scrollTop
     const approachingStart=top<lastScroll.current&&top<=48&&el.scrollHeight>el.clientHeight
     lastScroll.current=top
-    follow.current=el.scrollHeight-top-el.clientHeight<36
-    if(follow.current)setUnread(0)
+    const nearEnd=el.scrollHeight-top-el.clientHeight<36
+    follow.current=nearEnd
+    setAtBottom(nearEnd)
+    if(nearEnd)setUnread(0)
     if(approachingStart)pageAtStart()
   }
   const matches=useMemo(()=>findMatches(turns,results,query),[query,turns,results])
@@ -630,7 +842,398 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       lastScroll.current=el.scrollTop
     }
   },[bottom])
-  const hasLiveActivity=showLive||!!activity||activeSubagentCount>0
+  const hasLiveActivity=showLive||!!activity||activeSubagentCount>0||(connected&&terminalBusy)
+  // 外部忙碌冲突时的只读旁观模式：持续只读拉取进度，并在对端空闲后自动接管
+  const isBusyExternalSpectator=Boolean(
+    !connected &&
+    visible &&
+    pane.ptyId!=null &&
+    pane.remote?.claudeSessionId &&
+    pane.remoteStatus?.phase==='paused' &&
+    pane.remoteStatus?.blockKind==='unmapped' &&
+    pane.remoteStatus?.blockInstances?.length===1 &&
+    pane.remoteStatus.blockInstances[0].status==='busy',
+  )
+  const timelineRef=useRef(timeline)
+  useLayoutEffect(()=>{timelineRef.current=timeline},[timeline])
+  useEffect(()=>{
+    if(!isBusyExternalSpectator || pane.ptyId==null)return
+    let stopped=false
+    const ptyId=pane.ptyId
+    const hostDir=pane.remote?.attachmentRoot || pane.remote?.root || '/opt/claude-code/workspace'
+    const tickSpectator=async()=>{
+      if(stopped)return
+      try{
+        if(window.ttmux.remote.peekTranscript){
+          const cur=timelineRef.current
+          const page=await window.ttmux.remote.peekTranscript(ptyId,cur.identity,cur.offset)
+          if(!stopped && page)applyPeekPage(page)
+        }
+        if(window.ttmux.remote.inspectSession){
+          const report=await window.ttmux.remote.inspectSession(ptyId)
+          if(!stopped && report){
+            const readyToTakeOver=
+              report.state==='active' ||
+              report.state==='absent' ||
+              (report.state==='unmapped' && report.instances.length===1 && report.instances[0].status==='idle')
+            if(readyToTakeOver){
+              await window.ttmux.remote.continueSession(ptyId,hostDir)
+            }
+          }
+        }
+      }catch{/* best-effort spectator poll */}
+    }
+    void tickSpectator()
+    const timer=setInterval(()=>void tickSpectator(),3000)
+    return ()=>{stopped=true;clearInterval(timer)}
+  },[isBusyExternalSpectator,pane.ptyId,pane.remote?.attachmentRoot,pane.remote?.root,applyPeekPage])
+  const fileExistsCache=useRef(new Map<string,boolean>())
+  const fileExistsPending=useRef(new Set<string>())
+  const [fileExistsVersion,setFileExistsVersion]=useState(0)
+  const prevLiveForFiles=useRef({liveCount:0,busy:false})
+  const remoteFileFilterActive=Boolean(connected&&pane.remote&&pane.ptyId&&directory?.key&&root)
+  useEffect(()=>{
+    fileExistsCache.current.clear()
+    fileExistsPending.current.clear()
+    setFileExistsVersion(v=>v+1)
+  },[pane.ptyId,directory?.key,root])
+  useEffect(()=>{
+    if(!remoteFileFilterActive||!directory?.key||!pane.ptyId||!root)return
+    const prev=prevLiveForFiles.current
+    const recheckMissing=liveCount>prev.liveCount||(prev.busy&&!hasLiveActivity)
+    prevLiveForFiles.current={liveCount,busy:hasLiveActivity}
+    const grouped=new Map<string,Array<{key:string;paths:string[];name:string}>>()
+    const enqueued=new Set<string>()
+    const enqueue=(targetRoot:string,key:string,paths:string[],name:string)=>{
+      const dk=targetRoot+'\0'+key
+      if(enqueued.has(dk))return
+      enqueued.add(dk)
+      const list=grouped.get(targetRoot)??[]
+      if(list.length>=60)return
+      list.push({key,paths,name})
+      grouped.set(targetRoot,list)
+    }
+    for(let t=turns.length-1;t>=0;t--){
+      const turn=turns[t]
+      for(let i=turn.length-1;i>=0;i--){
+        const ev=turn[i]
+        if(ev.kind!=='assistant')continue
+        for(const ref of messageFor(ev).refs){
+          if(!ref.path)continue
+          const key=(ref.root||root)+'\0'+ref.path
+          if(fileExistsPending.current.has(key))continue
+          const cached=fileExistsCache.current.get(key)
+          if(cached===true)continue
+          if(cached===false&&!recheckMissing)continue
+          const primaryRoot=ref.root||root
+          const paths=[ref.path,...(ref.alternatives||[]).filter(p=>p!==ref.path)]
+          const name=ref.path.split('/').filter(Boolean).pop()||ref.path
+          enqueue(primaryRoot,key,paths,name)
+          if(!ref.root&&ref.siblingCandidates?.length){
+            for(const sib of ref.siblingCandidates){
+              if(sib.root&&sib.path){
+                const sibName=sib.path.split('/').filter(Boolean).pop()||sib.path
+                enqueue(sib.root,key,[sib.path],sibName)
+              }
+            }
+          }
+        }
+      }
+    }
+    if(!grouped.size)return
+    let cancelled=false
+    const dirKey=directory.key
+    const ptyId=pane.ptyId
+    for(const [targetRoot,items] of grouped){
+      for(const it of items)fileExistsPending.current.add(it.key)
+      const projectRootArg=targetRoot!==root?targetRoot:undefined
+      void window.ttmux.remote.files(ptyId,dirKey,crypto.randomUUID(),'exists-batch',JSON.stringify(items),0,projectRootArg)
+        .then((res:{exists?:Record<string,boolean>})=>{
+          for(const it of items)fileExistsPending.current.delete(it.key)
+          if(cancelled)return
+          const map=res?.exists||{}
+          let changed=false
+          for(const it of items){
+            const ok=map[it.key]===true
+            const prior=fileExistsCache.current.get(it.key)
+            const merged=prior===true||ok
+            if(prior!==merged){
+              fileExistsCache.current.set(it.key,merged)
+              changed=true
+            }
+          }
+          if(changed)setFileExistsVersion(v=>v+1)
+        })
+        .catch(()=>{
+          for(const it of items)fileExistsPending.current.delete(it.key)
+        })
+    }
+    return ()=>{cancelled=true}
+  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,turns,messageFor,liveCount,hasLiveActivity])
+  const canLinkRemoteFile=useCallback((ref:Reference)=>fileExistsCache.current.get((ref.root||root)+'\0'+ref.path)===true,[root])
+  const latestTurnStartTs=useMemo(()=>{
+    const last=turns.at(-1)
+    if(!last?.length)return undefined
+    const lastStart=last.filter(e=>e.kind==='start'&&(!e.tool||!results.has(e.tool))).at(-1)
+    const candidate=lastStart?.time || last[0]?.time
+    const ts=candidate?Date.parse(candidate):NaN
+    return Number.isFinite(ts)?ts:undefined
+  },[turns,results])
+  const latestCompletedStats=useMemo(()=>{
+    if(hasLiveActivity||pending||!turns.length)return undefined
+    const last=turns.at(-1)!
+    const prompt=last[0]
+    if(!prompt)return undefined
+    const done=isTurnCompleted({
+      turn:last,
+      turnIndex:turns.length-1,
+      totalTurns:turns.length,
+      ended:endedTurns.has(prompt.id),
+      results,
+      hasLiveActivity,
+    })
+    if(!done)return undefined
+    return computeTurnStats(last,results,endTimes.get(prompt.id),endDurations.get(prompt.id))
+  },[hasLiveActivity,pending,turns,endedTurns,results,endTimes,endDurations])
+  // 与鸿蒙端对齐：基于 turnStats + 1.5s 空闲防抖的任务真正完成精准通知
+  const wasWorkingNotifyRef=useRef(false)
+  const lastNotifiedKeyRef=useRef('')
+  const notifyTimerRef=useRef<ReturnType<typeof setTimeout>>()
+  useEffect(()=>{
+    if(hasLiveActivity||pending){
+      wasWorkingNotifyRef.current=true
+      if(notifyTimerRef.current){clearTimeout(notifyTimerRef.current);notifyTimerRef.current=undefined}
+      return
+    }
+    if(!wasWorkingNotifyRef.current||hasDockedPrompt||!latestCompletedStats||!turns.length)return
+    const lastTurn=turns.at(-1)!
+    const lastHead=lastTurn[0]
+    if(!lastHead)return
+    const endKey=`${pane.remote?.claudeSessionId||pane.id}:${lastHead.id}:${latestCompletedStats.finishedAt}`
+    if(endKey===lastNotifiedKeyRef.current){wasWorkingNotifyRef.current=false;return}
+    if(notifyTimerRef.current)return
+    const lastAssistant=[...lastTurn].reverse().find(e=>e.kind==='assistant'&&e.text.trim())
+    const preview=(lastAssistant?.text||'任务已完成，点击查看结果').replace(/```[\s\S]*?```/g,' [代码] ').replace(/\s+/g,' ').trim().slice(0,90)
+    const statsText=formatTurnStats(latestCompletedStats)
+    notifyTimerRef.current=setTimeout(()=>{
+      notifyTimerRef.current=undefined
+      if(!wasWorkingNotifyRef.current)return
+      wasWorkingNotifyRef.current=false
+      lastNotifiedKeyRef.current=endKey
+      if(!visible || document.hidden || !document.hasFocus()){
+        void window.ttmux?.notify?.toast?.({
+          paneId:pane.id,
+          type:'done',
+          title:`${heading} · 任务已完成`,
+          detail:statsText?`${preview} · ${statsText}`:preview,
+          sourceId:`turn-done:${endKey}`,
+        }).catch(()=>{})
+      }
+    },1500)
+  },[hasLiveActivity,pending,hasDockedPrompt,latestCompletedStats,turns,pane.id,pane.remote?.claudeSessionId,heading,visible])
+  useEffect(()=>()=>{if(notifyTimerRef.current)clearTimeout(notifyTimerRef.current)},[])
+  // 构造单行可展开实时工作栏所需的步骤明细与当前运行命令
+  const liveWorkModel=useMemo(()=>{
+    if(!connected||(!liveStatus&&!liveBusyFallback&&!activity&&activeSubagentCount===0&&!terminalBusy))return undefined
+    const lastTurn=turns.at(-1)
+    const lastHead=lastTurn?.[0]
+    const lastCompleted=lastTurn&&lastHead?isTurnCompleted({
+      turn:lastTurn,
+      turnIndex:turns.length-1,
+      totalTurns:turns.length,
+      ended:endedTurns.has(lastHead.id),
+      results,
+      hasLiveActivity:false,
+    }):true
+    const steps:LiveStepItem[]=[]
+    if(lastTurn && !lastCompleted){
+      for(const ev of lastTurn){
+        if(ev.kind!=='start')continue
+        const res=ev.tool?results.get(ev.tool):undefined
+        const badge=liveToolBadge(ev.name)
+        const startTs=ev.time?Date.parse(ev.time):NaN
+        const endTs=res?.time?Date.parse(res.time):NaN
+        steps.push({
+          id:ev.id,
+          name:ev.name||'工具',
+          tag:badge.tag,
+          color:badge.color,
+          summary:(ev.text||ev.path||ev.name||'执行中').replace(/\s+/g,' ').trim(),
+          running:!res,
+          failed:Boolean(res?.failed),
+          startedAt:Number.isFinite(startTs)?startTs:0,
+          durationMs:Number.isFinite(startTs)&&Number.isFinite(endTs)&&endTs>=startTs?endTs-startTs:0,
+        })
+      }
+    }
+    const runningStep=[...steps].reverse().find(s=>s.running)
+    const activeToolFromPreview=effectiveLiveParts?.slice().reverse().find(p=>p.kind==='tool')
+    const firstActiveAgent=[...agents.values()].find(a=>a.phase==='running'||a.phase==='queued')
+    const isApproval=activity?.kind==='approval'&&!hasDockedPrompt
+    const activeToolName=runningStep?.name || activity?.tool || activeToolFromPreview?.name || (activeSubagentCount>0&&!runningStep?'Agent':liveThinking?'thinking':undefined)
+    const activeSummary=isApproval
+      ?'Claude 正在等待工具授权'
+      :runningStep
+        ?runningStep.summary
+        :liveStatus
+          ?liveStatus
+          :activity?.kind==='pre_tool'
+            ?(activity.tool?`正在调用 ${activity.tool}`:'正在运行工具')
+            :activity?.kind==='post_tool'
+              ?(activity.tool?`已收到 ${activity.tool} 结果，继续处理中…`:'已收到工具结果，继续处理中…')
+              :activeSubagentCount>0
+                ?`${activeSubagentCount>1?`${activeSubagentCount} 个子智能体`:'子智能体'}${firstActiveAgent?.name?` · ${firstActiveAgent.name}`:' 运行中'}`
+                :'Claude 正在思考 / 处理中…'
+    const activeKey=`${runningStep?.id||activity?.kind||''}|${activeToolName||''}|${activeSummary}`
+    const activeStartedAt=runningStep?.startedAt || (activeSubagentCount>0&&!runningStep?activeSubagentInfo.earliest:latestTurnStartTs)
+    return {
+      steps,
+      activeToolName,
+      activeSummary,
+      activeKey,
+      activeStartedAt,
+      subagentLabel:firstActiveAgent?.name,
+      isApproval,
+    }
+  },[connected,liveStatus,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,terminalBusy,turns,endedTurns,results,effectiveLiveParts,agents,hasDockedPrompt,liveThinking,latestTurnStartTs])
+  // 将会话实时工作状态同步到 macOS Boring Notch（对标 iOS 灵动岛并展示更丰富的桌面文案）
+  const notchWasActiveRef=useRef(false)
+  const notchFinishTimerRef=useRef<ReturnType<typeof setTimeout>>()
+  const notchActionRef=useRef<{key:string;startedAt:number}>({key:'',startedAt:0})
+  useEffect(()=>{
+    const bridge=window.ttmux?.notch
+    if(!bridge)return
+    const projectName=root.split('/').filter(Boolean).pop()||pane.remote?.host||undefined
+    const sessionId=pane.remote?.claudeSessionId||`pane-${pane.id}`
+    const clearFinishTimer=()=>{
+      if(notchFinishTimerRef.current){clearTimeout(notchFinishTimerRef.current);notchFinishTimerRef.current=undefined}
+    }
+    if(!connected){
+      clearFinishTimer()
+      if(notchWasActiveRef.current){
+        notchWasActiveRef.current=false
+        void bridge.clearPane(pane.id).catch(()=>{})
+      }
+      return
+    }
+    const isApprovalState=Boolean(approvalTool)||activity?.kind==='approval'||Boolean(liveWorkModel?.isApproval)
+    const isQuestionState=!isApprovalState&&hasQuestionPrompt
+    const isWorkingState=!isApprovalState&&!isQuestionState&&(Boolean(liveWorkModel)||hasLiveActivity||Boolean(pending))
+    if(isApprovalState||isQuestionState||isWorkingState){
+      clearFinishTimer()
+      notchWasActiveRef.current=true
+      let phase:NotchWorkPhase='working'
+      let shortTitle='工作中'
+      let detail='Claude 正在处理任务…'
+      let toolName=liveWorkModel?.activeToolName
+      let toolTag=toolName?liveToolBadge(toolName).tag:undefined
+      let actionKey=''
+      if(isApprovalState){
+        phase='approval'
+        shortTitle='待审批'
+        const tool=approvalTool||activity?.tool||liveWorkModel?.activeToolName
+        toolName=tool
+        toolTag='审批'
+        detail=tool?`请求使用 ${tool}`:'Claude 正在等待工具授权'
+        actionKey=`approval:${tool||''}`
+      }else if(isQuestionState){
+        phase='question'
+        shortTitle='待选择'
+        toolTag='询问'
+        detail=questionTitle?questionTitle:'Claude 正在等待你的选择'
+        actionKey=`question:${questionTitle||''}`
+      }else if(activeSubagentCount>0&&(!liveWorkModel?.steps.some(s=>s.running))){
+        phase='agents'
+        shortTitle=activeSubagentCount>1?`${activeSubagentCount}个代理`:'子代理'
+        toolName='Agent'
+        toolTag='子智能体'
+        detail=liveWorkModel?.subagentLabel
+          ?`${activeSubagentCount>1?`${activeSubagentCount} 个子智能体 · `:''}${liveWorkModel.subagentLabel}`
+          :(activeSubagentCount>1?`${activeSubagentCount} 个子智能体协同工作中`:'子智能体运行中')
+        actionKey=`agents:${activeSubagentCount}:${liveWorkModel?.subagentLabel||''}`
+      }else if(liveThinking&&!liveWorkModel?.steps.some(s=>s.running)){
+        phase='thinking'
+        shortTitle='思考中'
+        toolName='thinking'
+        toolTag='思考'
+        detail=liveStatus||'正在深度思考与规划步骤…'
+        actionKey=`thinking:${detail.slice(0,40)}`
+      }else if(liveWorkModel?.activeToolName&&liveWorkModel.activeToolName!=='thinking'){
+        phase='tool'
+        const desc=describeNotchTool(liveWorkModel.activeToolName,liveWorkModel.activeSummary)
+        shortTitle=desc.shortTitle
+        detail=desc.detail
+        toolTag=liveToolBadge(liveWorkModel.activeToolName).tag
+        actionKey=`tool:${liveWorkModel.activeKey}`
+      }else{
+        phase='working'
+        shortTitle='工作中'
+        toolTag='处理中'
+        detail=liveWorkModel?.activeSummary||liveStatus||'Claude 正在处理任务…'
+        actionKey=`working:${detail.slice(0,40)}`
+      }
+      const now=Date.now()
+      const candidateStart=liveWorkModel?.activeStartedAt||latestTurnStartTs
+      if(notchActionRef.current.key!==actionKey){
+        notchActionRef.current={
+          key:actionKey,
+          startedAt:candidateStart&&candidateStart>0&&candidateStart<=now+5000?Math.min(candidateStart,now):now,
+        }
+      }
+      const payload:Partial<NotchSessionStatus>={
+        paneId:pane.id,
+        sessionId,
+        title:heading,
+        project:projectName,
+        host:pane.remote?.host,
+        phase,
+        shortTitle,
+        detail,
+        toolName,
+        toolTag,
+        startedAtMs:isApprovalState||isQuestionState?undefined:notchActionRef.current.startedAt,
+        turnStartedAtMs:latestTurnStartTs,
+        stepCount:liveWorkModel?.steps.length??0,
+        activeSubagents:activeSubagentCount,
+        isFocused:visible,
+      }
+      void bridge.updateStatus(payload).catch(()=>{})
+      return
+    }
+    if(notchWasActiveRef.current&&!notchFinishTimerRef.current){
+      const statsText=latestCompletedStats?formatTurnStats(latestCompletedStats):''
+      const lastTurn=turns.at(-1)
+      const lastAssistant=lastTurn?[...lastTurn].reverse().find(e=>e.kind==='assistant'&&e.text.trim()):undefined
+      const preview=(lastAssistant?.text||'').replace(/```[\s\S]*?```/g,' [代码] ').replace(/\s+/g,' ').trim().slice(0,68)
+      const finishDetail=statsText
+        ?(preview?`${preview} · ${statsText}`:`回合已结束 · ${statsText}`)
+        :(preview||'回合已结束，点击查看结果')
+      notchFinishTimerRef.current=setTimeout(()=>{
+        notchFinishTimerRef.current=undefined
+        if(!notchWasActiveRef.current)return
+        notchWasActiveRef.current=false
+        notchActionRef.current={key:'',startedAt:0}
+        void bridge.updateStatus({
+          paneId:pane.id,
+          sessionId,
+          title:heading,
+          project:projectName,
+          host:pane.remote?.host,
+          phase:'finished',
+          shortTitle:'已结束',
+          detail:finishDetail,
+          toolTag:'已完成',
+          stepCount:lastTurn?lastTurn.filter(e=>e.kind==='start').length:0,
+          activeSubagents:0,
+          isFocused:visible,
+        }).catch(()=>{})
+      },1500)
+    }
+  },[connected,pane.id,pane.remote?.claudeSessionId,pane.remote?.host,root,heading,visible,approvalTool,hasQuestionPrompt,questionTitle,activity,liveWorkModel,hasLiveActivity,pending,activeSubagentCount,liveThinking,liveStatus,latestTurnStartTs,latestCompletedStats,turns])
+  useEffect(()=>()=>{
+    if(notchFinishTimerRef.current)clearTimeout(notchFinishTimerRef.current)
+    void window.ttmux?.notch?.clearPane?.(pane.id)?.catch?.(()=>{})
+  },[pane.id])
   const toggleAllWorkDetails=useCallback(()=>{
     setAllWorkExpanded(prev=>{
       const nextOpen=!prev
@@ -654,13 +1257,15 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       hasLiveActivity,
     })
     return <ConversationTurn key={prompt.id} turn={turn} next={next} root={root} connected={connected}
+      ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key}
       a={snapshots.get(prompt.id.split(':')[0])} b={next&&snapshots.get(next.id.split(':')[0])} live={net.get(prompt.id)}
       activeMatch={activeMatch&&turn.some(e=>e.id===activeMatch)?activeMatch:undefined}
       completed={completed} endTime={endTimes.get(prompt.id)} autoCollapse={autoCollapse}
       globalExpandSignal={globalExpandSignal}
       onBeforeAutoCollapse={beforeAutoCollapse} onAfterAutoCollapse={afterAutoCollapse}
+      canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}
       results={results} messageFor={messageFor} open={open} openTerminal={openTerminal} nodes={nodes.current}/>
-  }),[turns,results,snapshots,net,endedTurns,endTimes,hasLiveActivity,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,activeMatch,open,openTerminal])
+  }),[turns,results,snapshots,net,endedTurns,endTimes,hasLiveActivity,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
   const preview=opened&&directory?.key===opened.directoryKey?opened:null
   const [assetFullscreen,setAssetFullscreen]=useState(false)
   useEffect(()=>{if(!preview||!visible)setAssetFullscreen(false)},[!!preview,visible])
@@ -689,12 +1294,12 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     narrow={useAgentDrawer} connected={connected} expanded={agentHistoryExpanded} setExpanded={setAgentHistoryExpanded}
     earlier={hasEarlier?()=>void requestEarlier():undefined} loadingEarlier={loadingOlder||searchingEarlier}/>
   return <div className="claude-conversation" ref={reader}><section className="chat-thread" hidden={!!currentAgent}>
-    <header className="chat-thread-bar">
+    <header className="chat-thread-bar" title="双击跳转到已加载的最早消息（不自动加载更多）" onDoubleClick={e=>{if((e.target as HTMLElement).closest('button'))return;scrollToEarliestLoaded()}}>
       <div className="chat-thread-meta">
         <div className="chat-tag"><i data-online={connected}/><span>{connected?'远端 Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'远端 Claude 离线':'正在连接远端 Claude'}</span><span aria-hidden="true">·</span><span className="chat-tag-project">{root.split('/').filter(Boolean).pop()||pane.remote?.host}</span></div>
       </div>
       <div className="chat-search">
-        {useAgentDrawer&&!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={drawer} aria-pressed={drawer} title="查看子智能体" onClick={()=>setDrawer(!drawer)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
+        {useAgentDrawer&&!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={drawer} aria-pressed={drawer} title="查看子智能体" onClick={()=>setDrawer(!drawer)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{connected&&activeSubagentCount>0&&<ElapsedClock since={activeSubagentInfo.earliest}/>}{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
         {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
         <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={refresh}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
         <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
@@ -722,21 +1327,28 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     {!turns.length&&!pending&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
     {pending&&<section className="chat-turn"><article className="chat-message user" data-pending-message={pending.id}>{pending.text}</article></section>}
-    {(liveBody||liveStatus||liveBusyFallback)&&<section className="chat-turn chat-live-preview" aria-label="终端模式预览">
-      {liveBody&&<div className="chat-author"><ClaudeMark/>Claude <span>实时输出</span></div>}
+    {liveBody&&<section className="chat-turn chat-live-preview" aria-label="终端模式预览">
+      <div className="chat-author"><ClaudeMark/>Claude <span>实时输出</span></div>
       {liveThinking&&<ConversationThinking text={liveThinking} streaming/>}
-      {liveBody&&effectiveLiveParts!.map((part,i)=>part.kind==='assistant'?
+      {effectiveLiveParts!.filter(p=>p.kind==='assistant').map((part,i)=>
         <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
-          <ConversationMarkdown value={closeStreamingMarkdown(part.text)} root={root} cwd={sessionCwd} source={'live:'+i} open={open}/>
-        </article>:
-        <div key={i} className="chat-operation" data-preview-kind="tool">{part.name?'调用工具 · '+part.name:'工具阶段'}</div>)}
-      {(liveStatus||liveBusyFallback)&&<div role="status" className="chat-notice chat-activity" data-preview-kind="status">{liveStatus||'Claude 正在思考 / 处理中…'}</div>}
+          <ConversationMarkdown value={closeStreamingMarkdown(part.text)} root={root} cwd={sessionCwd} source={'live:'+i} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}/>
+        </article>)}
     </section>}
-    {connected&&activity&&!liveStatus&&!(activity.kind==='approval'&&hasDockedPrompt)&&<div role="status" className="chat-notice chat-activity">
-      {activity.kind==='approval'?'Claude 正在等待工具授权':activity.kind==='pre_tool'?(activity.tool?'Claude 正在调用 '+activity.tool:'Claude 已请求运行工具'):activity.kind==='post_tool'?(activity.tool?'Claude 已收到 '+activity.tool+' 的结果':'Claude 已收到工具结果'):'Claude 已收到用户消息'}
-      {activity.kind==='approval'&&<> <button onClick={terminal}>查看授权请求</button></>}
-    </div>}
-    </div></div>{unread>0&&<button className="chat-new" onClick={bottom}>查看新记录 ↓</button>}
+    {liveWorkModel&&!(liveWorkModel.isApproval&&hasDockedPrompt)&&<LiveWorkBar
+      steps={liveWorkModel.steps}
+      activeToolName={liveWorkModel.activeToolName}
+      activeSummary={liveWorkModel.activeSummary}
+      activeKey={liveWorkModel.activeKey}
+      activeStartedAt={liveWorkModel.activeStartedAt}
+      activeSubagentCount={activeSubagentCount}
+      subagentStartedAt={activeSubagentInfo.earliest}
+      subagentLabel={liveWorkModel.subagentLabel}
+      isApproval={liveWorkModel.isApproval}
+      onOpenTerminal={terminal}
+    />}
+    {latestCompletedStats&&<footer className="chat-turn-stats" aria-label="本轮任务统计">{formatTurnStats(latestCompletedStats)}</footer>}
+    </div></div>{(!atBottom||unread>0)&&<button type="button" className="chat-new chat-scroll-latest" onClick={bottom}>{unread>0?`查看 ${unread} 条新记录 ↓`:'回到最新 ↓'}</button>}
     </section>{currentAgent&&<AgentReader key={currentAgent.key} agent={currentAgent} index={[...agents.keys()].indexOf(currentAgent.key)} connected={connected}
       root={root} history={history} notice={notice} open={openAgent} back={()=>choose(null)} tasks={narrow&&!filesVisible?()=>setDrawer(true):undefined}/>}
     <ConversationSelection reader={reader} pane={pane} visible={visible&&!drawerVisible&&!(narrow&&preview)} readOnly={!!currentAgent} terminal={terminal}/>

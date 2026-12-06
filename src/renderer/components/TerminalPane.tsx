@@ -211,6 +211,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
   const [showBlocks, setShowBlocks] = useState(false)
   // T1：搜索面板开关 + addon 引用（addon 原本是 useEffect 内局部变量，外部拿不到）
   const [showSearch, setShowSearch] = useState(false)
+  const [controlBusy, setControlBusy] = useState(false)
   const searchAddonRef = useRef<SearchAddon | null>(null)
   // V6-1：Trigger 引擎 —— 输出正则匹配 → 桌宠事件 / 通知
   useEffect(()=>{
@@ -1293,11 +1294,11 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
           e.preventDefault();e.stopPropagation()
           nativePaste.current?.({source:'clipboard'})
         }} style={{visibility:conversation?'hidden':'visible'}}/>
-        {managed&&<div className="absolute inset-0" hidden={raw}><ConversationPane hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
+        {managed&&<div className="absolute inset-0" hidden={raw}><ConversationPane terminalBusy={controlBusy} hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} approvalTool={approvals[0]?.tool} hasQuestionPrompt={Boolean(terminalPrompt)} questionTitle={terminalPrompt?.title} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
       </div>
       {(managed||pane.ptyId!=null) && <RemoteComposer key={[pane.remote?.host,pane.remote?.claudeSessionId||pane.id].join('|')}
         inputRef={composerInput} pasteHandler={nativePaste} pasteTerminal={text=>{if(nativeInput.current)xtermRef.current?.paste(text)}} raw={managed && raw} visible={selected} status={pane.remoteStatus} openTerminal={()=>selectView(true)}
-        readLocalInput={readLocalInput} readTerminalLines={readTerminalLines} onExtendedKeys={handleExtendedKeys}
+        readLocalInput={readLocalInput} readTerminalLines={readTerminalLines} onExtendedKeys={handleExtendedKeys} onControlBusy={setControlBusy}
         terminalPrompt={terminalPrompt} approvals={approvals} onRespondApproval={respondApproval}
         outbox={outbox} connected={ready} remote={pane.remote} paneId={pane.id} pty={pane.ptyId} screenMode={screenMode}
         send={text=>{previewInput.current?.(text);xtermRef.current?.paste(text);void window.ttmux.pty.write(pane.ptyId!,'\r')}}/>}

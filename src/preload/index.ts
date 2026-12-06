@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     clipboard:()=>ipcRenderer.invoke('attachment:clipboard'),
     send:(id:number,key:string,path:string)=>ipcRenderer.invoke('attachment:send',id,key,path),
     cancel:(key:string)=>ipcRenderer.invoke('attachment:cancel',key),
+    remove:(id:number,remotePath:string)=>ipcRenderer.invoke('attachment:remove',id,remotePath),
   },
   workbench: {
     request: (args: unknown) => ipcRenderer.invoke('workbench:request',args),
@@ -61,6 +62,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     prefer:(id:number|null,selectedHost?:string)=>ipcRenderer.invoke('remote:prefer',id,selectedHost),
     subagentTranscript:(id:number,tool:string,childId:string,identity:string,offset:number)=>ipcRenderer.invoke('remote:subagent-transcript',id,tool,childId,identity,offset),
     transcript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:transcript',id,identity,offset),
+    peekTranscript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:peek-transcript',id,identity,offset),
     earlierTranscript:(id:number,identity:string,before:number)=>ipcRenderer.invoke('remote:earlierTranscript',id,identity,before),
     verifyFile:(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string)=>ipcRenderer.invoke('remote:verify-file',id,key,path,pair,projectRoot),
     directory: (id:number)=>ipcRenderer.invoke('remote:directory',id),
@@ -82,6 +84,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     continueSession: (id:number, hostDirectory?:string) => ipcRenderer.invoke('remote:continue',id,hostDirectory),
     reclaim: (id:number, expectedPid:number, hostDirectory?:string) => ipcRenderer.invoke('remote:reclaim',id,expectedPid,hostDirectory),
     resolveConflict: (id:number, keepPid:number, terminatePids:number[], hostDirectory?:string) => ipcRenderer.invoke('remote:resolve-conflict',id,keepPid,terminatePids,hostDirectory),
+    inspectSession: (id:number) => ipcRenderer.invoke('remote:inspect-session',id),
     warmup: (host:string) => ipcRenderer.invoke('remote:warmup',host),
     prepareNewSession: (host:string) => ipcRenderer.invoke('remote:prepare-new-session',host),
     commands: (host:string, projectDir?:string, force?:boolean) => ipcRenderer.invoke('remote:commands',host,projectDir,force),
@@ -179,6 +182,11 @@ contextBridge.exposeInMainWorld('ttmux', {
     readEvent: (eventId: number) => ipcRenderer.invoke('ball:resolveEvent', eventId),
     agentNeedsAttention: (info: { agent: string; tool: string; message: string; paneId?: number }) =>
       ipcRenderer.invoke('floatingBall:agentNeedsAttention', info),
+  },
+  notch: {
+    updateStatus: (status: Partial<import('../shared/notchStatus').NotchSessionStatus>) =>
+      ipcRenderer.invoke('notch:updateStatus', status),
+    clearPane: (paneId: number) => ipcRenderer.invoke('notch:clearPane', paneId),
   },
   localTask: (ptyId: number) => ipcRenderer.invoke('pty:localTask', ptyId),
   session: {

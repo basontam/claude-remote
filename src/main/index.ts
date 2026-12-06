@@ -10,7 +10,7 @@ import { homedir } from 'os'
 import { isAbsolute, join, parse, resolve } from 'path'
 import * as pty from 'node-pty'
 import { RemoteAttach, probe, sshExecutable, type FreshLaunchSpec } from './remoteAttach'
-import { readTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved } from './conversation'
+import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved } from './conversation'
 import { discoverDirectory, setupRemoteFiles, warmFileWorker } from './remoteFiles'
 import { closeAllFileWorkers, closeFileWorkersByKey } from './remoteFileWorker'
 import { directoryReporter, managedDirectoryReporter, FileDirectories, manualOrigin, type FileOrigin } from './fileDiscovery'
@@ -28,6 +28,7 @@ import { createTray, destroyTray, revealWorkspaceWindow } from './tray'
 import { onVerifiedSessionContext, setupSessionControlsIPC, submitNativeSendNow } from './sessionControls'
 import { closeAllHostWorkers, closeControlWorker, probeHostCommands, probeHostConfirm, probeHostVersion, warmupHostSession } from './sessionControlWorker'
 import { bindManagedContext, receiveVerifiedContext, setupClaudeMonitorIPC, updateActiveSubagents } from './claudeMonitor'
+import { setupNotchBridgeIPC } from './notchBridge'
 import { quotaSample } from '../shared/sessionControls'
 import { setupVaultIPC } from './vault'
 import { setupUrlDetectorIPC } from './urlDetector'
@@ -716,6 +717,7 @@ ipcMain.handle('remote:subagent-transcript',(e,id:number,tool:string,childId:str
   return readSubagentTranscript(remotes.get(id),tool,childId,identity,offset)
 })
 ipcMain.handle('remote:transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return readTranscript(remotes.get(id),identity,offset)})
+ipcMain.handle('remote:peek-transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return peekTranscript(remotes.get(id),identity,offset)})
 ipcMain.handle('remote:earlierTranscript',(e,id:number,identity:string,before:number)=>{requireWorkspaceWindow(e);return readEarlierTranscript(remotes.get(id),identity,before)})
 ipcMain.handle('remote:directory', (e,id:number) => { requireWorkspaceWindow(e); return locateDirectory(id) })
 ipcMain.handle('remote:bindingRoot', (e,id:number,value:RemoteBinding) => {
@@ -748,6 +750,10 @@ ipcMain.handle('remote:reclaim', (e,id:number,expectedPid:number,hostDirectory?:
 ipcMain.handle('remote:resolve-conflict', (e,id:number,keepPid:number,terminatePids:number[],hostDirectory?:string) => {
   requireWorkspaceWindow(e)
   return remotes.get(id)?.resolveConflictAndContinue(keepPid,terminatePids,hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+})
+ipcMain.handle('remote:inspect-session', (e,id:number) => {
+  requireWorkspaceWindow(e)
+  return remotes.get(id)?.inspectSession() ?? Promise.resolve(undefined)
 })
 ipcMain.handle('remote:warmup', (e, host: string) => {
   requireWorkspaceWindow(e)
@@ -791,9 +797,17 @@ function retryWaiting() {
   for (const c of remotes.values()) if (c.preferred && c.status.phase==='waiting') c.request(true)
   for (const client of remotes.values()) if (client.status.phase === 'waiting') client.request()
 }
-ipcMain.handle('remote:wake', e=>{requireWorkspaceWindow(e); retryWaiting()})
+function recycleWorkersAndWake() {
+  // 系统休眠唤醒或解锁后主动清理可能半开的常驻 SSH 控制/文件 Worker，避免请求长挂超时。
+  closeAllHostWorkers()
+  closeAllFileWorkers()
+  for (const client of remotes.values()) closeControlWorker(client)
+  retryWaiting()
+}
+ipcMain.handle('remote:wake', e=>{requireWorkspaceWindow(e); recycleWorkersAndWake()})
 app.whenReady().then(()=>{
-  powerMonitor.on('resume',retryWaiting)
+  powerMonitor.on('resume', recycleWorkersAndWake)
+  powerMonitor.on('unlock-screen', recycleWorkersAndWake)
   const cfg = loadConfig()
   const defaultHost = cfg.newSessionHost
   if (typeof defaultHost === 'string' && validQuotaHost(defaultHost)) {
@@ -808,6 +822,7 @@ setupConfigIPC(applyBallSettingsFromConfig)
 setupCustomCommandsIPC()
 setupClaudeTeamsIPC()
 setupClaudeMonitorIPC()
+setupNotchBridgeIPC(() => getMainWindowSafe())
 app.once('will-quit', onVerifiedSessionContext(receiveVerifiedContext))
 // 远端用量中继：设置面板"复制安装命令"
 ipcMain.handle('relay:installCommand', () => buildInstallCommand(relaySource))

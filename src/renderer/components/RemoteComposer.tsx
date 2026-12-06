@@ -25,7 +25,7 @@ import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode} from '../u
 import type {ConversationOutbox} from './ConversationOutbox'
 
 export type TerminalPaste={source:'clipboard';nativeKey?:boolean}|{source:'files';paths:string[]}|{source:'reference';host:string;path:string}|{source:'text';text:string}
-interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
+interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
 type Attachment={path:string;label:'已上传'|'本地'|'远端'}
 type Transfer={id:string;name:string;size:number;done:number;state:'上传中'|'已就绪'|'失败';result?:string}
 type CommandReceipt={id:string;command:string;text:string;at:number}
@@ -33,7 +33,7 @@ type GuardConfirm={text:string;command:string;message:string;prevDraft:string;pr
 const exitsSession = (command:string) => /^\/(exit|quit)$/i.test(command)
 function amount(n:number){return n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'}
 
-export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,terminalPrompt,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
+export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,onControlBusy,terminalPrompt,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
   const [draft,setDraft]=useState('')
   const [draftTransferDismissed,setDraftTransferDismissed]=useState(false)
   const wrap=useRef<HTMLDivElement>(null)
@@ -140,6 +140,15 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   const requestId=next && head ? [head.id,next.id,next.after,next.forceToken?'立即':'顺序'].join('-') : undefined
   const control=useSessionControls(target,paneId,visible,popup==='model'||popup==='effort'?popup:undefined,()=>{setPopup('');openTerminal()},screenMode,raw,queueWaiting||verifyEnd,requestId,staleField=>setPopup(staleField),readLocalInput)
   useEffect(()=>{onExtendedKeys?.(control.extendedKeys)},[control.extendedKeys,onExtendedKeys])
+  const isControlBusy = connected && (control.phase === 'busy' || control.phase === 'approval')
+  useEffect(()=>{onControlBusy?.(isControlBusy)},[isControlBusy,onControlBusy])
+  const autoDetachNextAt = useRef(0)
+  useEffect(()=>{
+    if(!connected || !visible || !control.shared || !control.canControl || control.pending || control.menu)return
+    if(Date.now() < autoDetachNextAt.current)return
+    autoDetachNextAt.current = Date.now() + 8000
+    void control.detachOtherClients()
+  },[connected,visible,control.shared,control.canControl,control.pending,control.menu,control.detachOtherClients])
   useEffect(()=>{if(!raw)setDraftTransferDismissed(false)},[raw])
   useEffect(()=>{setDraftTransferDismissed(false)},[draft])
   const controlBarrier=control.hasPendingIntents || control.failedIntents.length>0
@@ -835,7 +844,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       />
       <div className="attach-chips">
         {selectedSkills.map(s=><span className="attach-chip skill-chip" key={s.command} title={s.description || s.command}><span className="skill-star" aria-hidden="true">✦</span><code>{s.name}</code><small>{s.plugin || SKILL_SOURCE_LABELS[s.source]}</small><button type="button" disabled={!managed && !connected} aria-label={'移除技能 '+s.name} onClick={()=>setSelectedSkills(list=>list.filter(v=>v.command!==s.command))}>×</button></span>)}
-        {attachments.map(a=><span className="attach-chip" key={a.path}><Icon name="clip"/><small>{a.label}</small><code title={a.path}>{a.path}</code><button disabled={!connected} aria-label={'移除 '+a.path} onClick={()=>setAttachments(list=>list.filter(v=>v!==a))}>×</button></span>)}
+        {(()=>{let imgSeq=0;return attachments.map(a=>{const name=a.path.split('/').pop()||a.path;const isPhoto=/\.(png|jpe?g|gif|webp|heic|heif|bmp|svg)$/i.test(name);const label=isPhoto?`图片${++imgSeq}`:name;return <span className="attach-chip" key={a.path}><Icon name="clip"/><small>{a.label}</small><code title={a.path}>{label}</code><button disabled={!connected} aria-label={'移除 '+a.path} onClick={()=>{setAttachments(list=>list.filter(v=>v!==a));if(pty!==null&&a.path.includes('/.tmp/'))void window.ttmux.attachments.remove?.(pty,a.path)}}>×</button></span>})})()}
       </div>
       <div className="compose-input"><b aria-hidden="true">❯</b><textarea ref={input} disabled={!managed && !connected} tabIndex={visible && !raw ? 0 : -1} rows={Math.min(4,draft.split('\n').length)} spellCheck={false} aria-label="CLI 对话输入框" placeholder={ghostSuggestion || (connected?"继续对话，/ 命令 · @ 调用技能或引用文件，或拖入文件…":managed?"连接恢复中，可继续输入草稿，发送将先入队…":"等待远端会话连接后输入…")} value={draft} onChange={e=>setDraft(e.target.value)}
         onContextMenu={e=>{e.preventDefault();void paste()}} onPaste={e=>{
