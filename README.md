@@ -144,7 +144,7 @@ Claude Remote 采用**自定义极简无边框窗体 + 三栏可伸缩工作台 
 安装前可用 PowerShell 核对 SHA-256 摘要：
 
 ```powershell
-Get-FileHash .\Claude-Remote-1.0.18-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Claude-Remote-1.0.20-x64-setup.exe -Algorithm SHA256
 ```
 
 ### 2. 前置准备
