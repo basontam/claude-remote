@@ -9,7 +9,7 @@ import { homedir } from 'os'
 import { isAbsolute, join, parse, resolve } from 'path'
 import * as pty from 'node-pty'
 import { RemoteAttach, probe, sshExecutable, type FreshLaunchSpec } from './remoteAttach'
-import { readTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved } from './conversation'
+import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved } from './conversation'
 import { discoverDirectory, setupRemoteFiles, warmFileWorker } from './remoteFiles'
 import { closeAllFileWorkers, closeFileWorkersByKey } from './remoteFileWorker'
 import { directoryReporter, managedDirectoryReporter, FileDirectories, manualOrigin, type FileOrigin } from './fileDiscovery'
@@ -32,7 +32,7 @@ import { setupVaultIPC } from './vault'
 import { setupUrlDetectorIPC } from './urlDetector'
 import { buildAppMenu, loadRecent, addRecent, clearRecent } from './appMenu'
 import { setupAutoUpdater, stopAutoUpdater } from './updater'
-import { createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
+import { applyBallSettingsFromConfig, createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
 import { setupQuakeHotkey, teardownQuakeHotkey } from './hotkey'
 import { mlog, logRendererFailure } from './log'
 import { buildInstallCommand } from './usageRelay'
@@ -451,12 +451,12 @@ ipcMain.handle('completion:getCommands', async () => {
 ipcMain.handle('recent:list', () => loadRecent())
 ipcMain.handle('recent:add', (_e, folderPath: string) => {
   const list = addRecent(folderPath)
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
   return list
 })
 ipcMain.handle('recent:clear', () => {
   clearRecent()
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
   return []
 })
 
@@ -689,6 +689,7 @@ ipcMain.handle('remote:subagent-transcript',(e,id:number,tool:string,childId:str
   return readSubagentTranscript(remotes.get(id),tool,childId,identity,offset)
 })
 ipcMain.handle('remote:transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return readTranscript(remotes.get(id),identity,offset)})
+ipcMain.handle('remote:peek-transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return peekTranscript(remotes.get(id),identity,offset)})
 ipcMain.handle('remote:earlierTranscript',(e,id:number,identity:string,before:number)=>{requireWorkspaceWindow(e);return readEarlierTranscript(remotes.get(id),identity,before)})
 ipcMain.handle('remote:directory', (e,id:number) => { requireWorkspaceWindow(e); return locateDirectory(id) })
 ipcMain.handle('remote:bindingRoot', (e,id:number,value:RemoteBinding) => {
@@ -714,9 +715,17 @@ setupRemoteFiles(async (id,key) => {
 ipcMain.handle('remote:status', (e,id:number) => {requireWorkspaceWindow(e); return remotes.get(id)?.status})
 ipcMain.handle('remote:retry', (e,id:number) => {requireWorkspaceWindow(e); remotes.get(id)?.request(true)})
 ipcMain.handle('remote:continue', (e,id:number,hostDirectory?:string) => {requireWorkspaceWindow(e); remotes.get(id)?.requestContinue(hostDirectory)})
-ipcMain.handle('remote:reclaim', (e,id:number,hostDirectory?:string) => {
+ipcMain.handle('remote:reclaim', (e,id:number,expectedPid:number,hostDirectory?:string) => {
   requireWorkspaceWindow(e)
-  return remotes.get(id)?.reclaimAndContinue(hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+  return remotes.get(id)?.reclaimAndContinue(expectedPid,hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+})
+ipcMain.handle('remote:resolve-conflict', (e,id:number,keepPid:number,terminatePids:number[],hostDirectory?:string) => {
+  requireWorkspaceWindow(e)
+  return remotes.get(id)?.resolveConflictAndContinue(keepPid,terminatePids,hostDirectory) ?? { ok: false, error: '远端连接尚未就绪' }
+})
+ipcMain.handle('remote:inspect-session', (e,id:number) => {
+  requireWorkspaceWindow(e)
+  return remotes.get(id)?.inspectSession() ?? Promise.resolve(undefined)
 })
 ipcMain.handle('remote:warmup', (e, host: string) => {
   requireWorkspaceWindow(e)
@@ -760,9 +769,17 @@ function retryWaiting() {
   for (const c of remotes.values()) if (c.preferred && c.status.phase==='waiting') c.request(true)
   for (const client of remotes.values()) if (client.status.phase === 'waiting') client.request()
 }
-ipcMain.handle('remote:wake', e=>{requireWorkspaceWindow(e); retryWaiting()})
+function recycleWorkersAndWake() {
+  // 系统休眠唤醒或解锁后主动清理可能半开的常驻 SSH 控制/文件 Worker，避免请求长挂超时。
+  closeAllHostWorkers()
+  closeAllFileWorkers()
+  for (const client of remotes.values()) closeControlWorker(client)
+  retryWaiting()
+}
+ipcMain.handle('remote:wake', e=>{requireWorkspaceWindow(e); recycleWorkersAndWake()})
 app.whenReady().then(()=>{
-  powerMonitor.on('resume',retryWaiting)
+  powerMonitor.on('resume', recycleWorkersAndWake)
+  powerMonitor.on('unlock-screen', recycleWorkersAndWake)
   const cfg = loadConfig()
   const defaultHost = cfg.newSessionHost
   if (typeof defaultHost === 'string' && validQuotaHost(defaultHost)) {
@@ -773,7 +790,7 @@ app.once('will-quit', closeAllHostWorkers)
 // V6-2：终端滚动缓冲的落盘/读取 IPC
 setupSessionBufferIPC()
 setupSmartPaste()
-setupConfigIPC()
+setupConfigIPC(applyBallSettingsFromConfig)
 setupCustomCommandsIPC()
 setupClaudeTeamsIPC()
 setupClaudeMonitorIPC()
@@ -863,7 +880,7 @@ app.whenReady().then(() => {
   const win = createWindow()
 
   // 构建应用菜单 (File / Edit / View / Window / Help)
-  buildAppMenu()
+  buildAppMenu(getMainWindowSafe)
 
   // ─── 自动更新检测 ───
   setupAutoUpdater(

@@ -5,7 +5,7 @@ import { quote, sshArgs, sshExecutable, type RemoteAttach } from './remoteAttach
 import { loadConfig } from './config'
 import { projectPath } from '../shared/remoteWorkspace'
 import {compareFiles,terminalAgentPhase,type AgentPhase,type ConversationEvent,type TranscriptPage} from '../shared/conversation'
-import {readLivePage} from './transcriptReader'
+import {readHistoryPage,readLivePage} from './transcriptReader'
 import {linkAgentPage,type AgentHistory} from './agentHistory'
 
 type Sample={edge:'start'|'end';event:string;root:string;directory:string;files:Record<string,string>}
@@ -46,7 +46,7 @@ const activeReads=new WeakMap<RemoteAttach,{key:string;promise:Promise<Transcrip
 function readPage(client:RemoteAttach,host:string,req:Record<string,unknown>) {
   const request=Buffer.from(JSON.stringify(req)).toString('base64')
   const reading=promisify(execFile)(sshExecutable,[...sshArgs(host,false),'python3 -I -B - '+quote(request)],
-    {timeout:18000,windowsHide:true,maxBuffer:8*1024*1024,signal:client.lifetime.signal})
+    {timeout:30000,windowsHide:true,maxBuffer:16*1024*1024,signal:client.lifetime.signal})
   reading.child.stdin?.on('error',()=>{}).end(source)
   return reading
 }
@@ -84,11 +84,12 @@ export async function readEarlierTranscript(client:RemoteAttach|undefined,identi
   const state=captures.get(remote)
   if(!state||state.key!==key+identity||before>state.offset)throw Error('会话记录已更换，请刷新后重试')
   let page:TranscriptPage
+  const req={sid,config,root,identity,before,historyTurns:3,turnBoundary:true,compactHistory:true}
   try{
-    const {stdout}=await readPage(remote,host,{sid,config,root,identity,before})
+    const {stdout}=await readHistoryPage(remote,host,key+remote.status.clientToken+':history',req)
     const {sample:_,...history}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
     page=history
-  }catch(error){throw Error(String((error as {stderr?:string}).stderr || '早期会话记录读取失败').trim().slice(-250))}
+  }catch(error){throw Error(String((error as {stderr?:string}).stderr || (error as Error).message || '早期会话记录读取失败').trim().slice(-250))}
   if(!current()||captures.get(remote)!==state||page.identity!==identity||page.reset)
     throw Error('会话记录已更换，请刷新后重试')
   if(typeof page.before!=='number'||!Number.isSafeInteger(page.before)||page.before<0||page.before>=before||page.offset!==before)
@@ -96,6 +97,16 @@ export async function readEarlierTranscript(client:RemoteAttach|undefined,identi
   // 前翻只补全子任务归属，实时游标和快照基线继续由追尾维护。
   page.events=linkAgentPage(state,page.events)
   trackActiveSubagents(remote,state,page.events)
+  return page
+}
+
+export async function peekTranscript(client:RemoteAttach|undefined,identity:string,offset:number):Promise<TranscriptPage>{
+  if(!client?.target.claudeSessionId)throw Error('缺少远端会话标识')
+  if(typeof identity!=='string'||identity.length>80||!Number.isSafeInteger(offset)||offset<0)throw Error('无效的会话游标')
+  const {host,claudeSessionId:sid,root}=client.target
+  const config=loadConfig().claudeConfigDirs?.[host] || '/opt/claude-code/home/.claude'
+  const {stdout}=await readPage(client,host,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,skipSnapshots:true})
+  const {sample:_,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
   return page
 }
 
@@ -117,7 +128,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
     const pending=prior?.key===key+identity&&prior.offset===offset?prior.pending:undefined
     const pendingAgents=prior?.key===key+identity?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[]
     try{
-      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
       const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
       if(!current())throw Error('会话目录或连接已切换')
       const captureKey=key+page.identity

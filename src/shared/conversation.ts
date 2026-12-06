@@ -18,6 +18,8 @@ export interface ConversationEvent {
   agentPhase?:AgentPhase
   stoppedAgentTask?:string
   tool?:string; name?:string; path?:string; before?:string; after?:string; code?:number|null; failed?:boolean; patch?:string
+  usage?:{input?:number;output?:number;cacheCreate?:number;cacheRead?:number;messageId?:string}
+  durationMs?:number
 }
 export interface FileChange {path:string;state:'新增'|'修改'|'删除'}
 export function compareFiles(before:Map<string,string|null>,after:Map<string,string|null>,complete:boolean):FileChange[]{

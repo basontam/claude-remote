@@ -141,4 +141,26 @@ export function registerAttachments(guard:(e:IpcMainInvokeEvent)=>void,origin:(i
       return '/workspace'+root.slice(mount.length)+'/.tmp/'+result.name
     } finally {controller.abort();jobs.delete(key)}
   })
+  ipcMain.handle('attachment:remove',async(e,id:number,remotePath:string)=>{
+    guard(e)
+    const target = await origin(id)
+    if (!target || typeof remotePath !== 'string') return false
+    const idx = remotePath.lastIndexOf('/.tmp/')
+    if (idx < 0) return false
+    const name = remotePath.slice(idx + '/.tmp/'.length)
+    if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || name === '.' || name === '..') return false
+    const root = (target.attachmentRoot===undefined?target.root:target.attachmentRoot) || '/opt/claude-code/workspace/claude'
+    const mount = '/opt/claude-code/workspace'
+    if (!root.startsWith(mount+'/') && root !== mount) return false
+    const spec = Buffer.from(JSON.stringify({op:'delete',root,name})).toString('base64')
+    try {
+      await new Promise<void>((resolve,reject)=>{
+        const child = spawn(sshExecutable,[...(target.options || []),...sshArgs(target.host,false),
+          'python3 -I -B -c '+quote(helper)+' '+quote(spec)],{windowsHide:true})
+        child.once('error',reject)
+        child.once('close',code=>code===0?resolve():reject(Error('删除远端附件失败')))
+      })
+      return true
+    } catch { return false }
+  })
 }

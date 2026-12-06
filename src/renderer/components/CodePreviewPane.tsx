@@ -127,6 +127,14 @@ export default function CodePreviewPane({
   const jumpInputRef = useRef<HTMLInputElement>(null)
   const rowRefs = useRef(new Map<number, HTMLDivElement>())
 
+  useEffect(() => window.ttmux?.menu?.on('menu:find', () => {
+    const editor = rootRef.current
+    const owner = editor?.closest('.chat-asset') ?? editor
+    if (!owner?.contains(document.activeElement)) return
+    searchInputRef.current?.focus()
+    searchInputRef.current?.select()
+  }), [])
+
   useEffect(() => {
     if (targetLine && targetLine > 0) setActiveLine(targetLine)
   }, [targetLine, filePath])

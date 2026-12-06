@@ -13,6 +13,7 @@ export interface GroupedConversation {
   net: Map<string, Event>
   endedTurns: Set<string>
   endTimes: Map<string, string>
+  endDurations: Map<string, number>
 }
 
 export function groupConversationRecords(records: Event[]): GroupedConversation {
@@ -22,6 +23,7 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
   const net = new Map<string, Event>()
   const endedTurns = new Set<string>()
   const endTimes = new Map<string, string>()
+  const endDurations = new Map<string, number>()
 
   for (const e of records) {
     if (e.kind === 'end') {
@@ -29,6 +31,9 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
       if (currentHead) {
         endedTurns.add(currentHead.id)
         if (e.time) endTimes.set(currentHead.id, e.time)
+        if (typeof e.durationMs === 'number' && Number.isFinite(e.durationMs) && e.durationMs > 0) {
+          endDurations.set(currentHead.id, e.durationMs)
+        }
       }
       continue
     }
@@ -66,13 +71,21 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
       turns.push([e])
       continue
     }
-    if (!turns.length || (e.kind === 'user' && turns.at(-1)![0].id.split(':')[0] !== e.id.split(':')[0])) {
+    const lastTurn = turns.at(-1)
+    const lastHead = lastTurn?.[0]
+    const lastHeadLocal = lastHead ? parseLocalCommandEvent(lastHead) : null
+    const isContinuationWork = e.kind === 'thinking' || e.kind === 'start' || e.kind === 'assistant'
+    if (
+      !turns.length ||
+      (e.kind === 'user' && lastHead && lastHead.id.split(':')[0] !== e.id.split(':')[0]) ||
+      (isContinuationWork && lastHead && (endedTurns.has(lastHead.id) || (lastHeadLocal && lastHeadLocal.kind !== 'caveat')))
+    ) {
       turns.push([])
     }
     turns[turns.length - 1].push(e)
   }
 
-  return { turns, results, snapshots, net, endedTurns, endTimes }
+  return { turns, results, snapshots, net, endedTurns, endTimes, endDurations }
 }
 
 export interface TurnCompletionInput {
@@ -325,4 +338,105 @@ export function summarizeWorkProcess(
     headline,
     durationLabel,
   }
+}
+
+export interface TurnStats {
+  finishedAt: number
+  durationMs: number
+  totalTokens: number
+}
+
+export function computeTurnStats(
+  turn: Event[],
+  results: Map<string, Event>,
+  endTime?: string,
+  endDurationMs?: number,
+): TurnStats | undefined {
+  let minTs = Infinity
+  let maxTs = -Infinity
+  const touch = (iso?: string) => {
+    if (!iso) return
+    const ts = Date.parse(iso)
+    if (!Number.isFinite(ts)) return
+    if (ts < minTs) minTs = ts
+    if (ts > maxTs) maxTs = ts
+  }
+  const seenMsgs = new Set<string>()
+  let totalTokens = 0
+  let hasAssistantOrWork = false
+  for (const e of turn) {
+    touch(e.time)
+    if (e.kind === 'assistant' || e.kind === 'thinking' || e.kind === 'start') hasAssistantOrWork = true
+    if (e.tool) {
+      const res = results.get(e.tool)
+      if (res) touch(res.time)
+    }
+    if (e.usage) {
+      const key = e.usage.messageId || e.id
+      if (!seenMsgs.has(key)) {
+        seenMsgs.add(key)
+        totalTokens +=
+          (e.usage.input || 0) +
+          (e.usage.output || 0) +
+          (e.usage.cacheCreate || 0) +
+          (e.usage.cacheRead || 0)
+      }
+    }
+  }
+  if (!hasAssistantOrWork) return undefined
+  if (endTime) touch(endTime)
+  const finishedAt = Number.isFinite(maxTs) ? maxTs : 0
+  const durationMs =
+    typeof endDurationMs === 'number' && Number.isFinite(endDurationMs) && endDurationMs > 0
+      ? endDurationMs
+      : Number.isFinite(minTs) && Number.isFinite(maxTs) && maxTs > minTs
+        ? maxTs - minTs
+        : 0
+  if (!finishedAt && !durationMs && !totalTokens) return undefined
+  return { finishedAt, durationMs, totalTokens }
+}
+
+export function formatTurnStats(stats: TurnStats, now = Date.now()): string {
+  const parts: string[] = []
+  if (stats.finishedAt > 0) {
+    const d = new Date(stats.finishedAt)
+    const cur = new Date(now)
+    const sameDay =
+      d.getFullYear() === cur.getFullYear() &&
+      d.getMonth() === cur.getMonth() &&
+      d.getDate() === cur.getDate()
+    const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+    parts.push(
+      sameDay
+        ? `${hm} 完成`
+        : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm} 完成`,
+    )
+  }
+  if (stats.durationMs > 0) {
+    if (stats.durationMs < 1000) {
+      parts.push('用时 < 1 秒')
+    } else {
+      const totalSec = Math.round(stats.durationMs / 1000)
+      if (totalSec < 60) parts.push(`用时 ${totalSec} 秒`)
+      else if (totalSec < 3600) {
+        const m = Math.floor(totalSec / 60)
+        const s = totalSec % 60
+        parts.push(s > 0 ? `用时 ${m} 分 ${s} 秒` : `用时 ${m} 分钟`)
+      } else {
+        const h = Math.floor(totalSec / 3600)
+        const m = Math.floor((totalSec % 3600) / 60)
+        parts.push(m > 0 ? `用时 ${h} 小时 ${m} 分` : `用时 ${h} 小时`)
+      }
+    }
+  }
+  if (stats.totalTokens > 0) {
+    const tok =
+      stats.totalTokens >= 1_000_000
+        ? `${(stats.totalTokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+        : stats.totalTokens >= 1_000
+          ? `${(stats.totalTokens / 1_000).toFixed(1).replace(/\.0$/, '')}k`
+          : String(stats.totalTokens)
+    parts.push(`消耗 ${tok} tokens`)
+  }
+  return parts.join(' · ')
 }

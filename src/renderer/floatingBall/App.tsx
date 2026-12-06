@@ -59,7 +59,7 @@ export default function FloatingBallApp() {
   const [customInput, setCustomInput] = useState('')
   // B1：非审批事件（error / done）
   const [dock,setDock]=useState<{edge:string,open:boolean}|null>(null)
-  const [layout,setLayout] = useState<{x?:number;y?:number;along?:number;region?:{x:number;y:number;width:number;height:number}}>({})
+  const [layout,setLayout] = useState<{x?:number;y?:number;size?:number;along?:number;region?:{x:number;y:number;width:number;height:number}}>({})
   useEffect(() => {
     const fb = (window as any).floatingBall
     fb.onDock((edge:string|null,open:boolean) => setDock(edge ? {edge,open} : null))
@@ -79,6 +79,7 @@ export default function FloatingBallApp() {
   const [settings, setSettings] = useState<BallSettings>({
     doNotDisturb: false, clickThrough: false, size: 64, dndActiveNow: false,
   })
+  const ballSize = layout.size ?? (settings.size || 64)
   useEffect(()=>{document.documentElement.style.colorScheme=settings.dark?'dark':'light'},[settings.dark])
   useEffect(() => {
     if (!settings.doNotDisturb || !settings.dndStart || !settings.dndEnd) return
@@ -236,8 +237,8 @@ export default function FloatingBallApp() {
     const draw = () => paintMeter(surface, !!settings.dark, 0, reduce.matches ? {angle:0,ripple:0} : water, used, material, shown)
     const tick = (now:number) => {
       frame = 0
-      const dt = Math.min(.08, (now-last)/1000), size = settings.size || 64
-      water.advance(dt, delta.current.x/size, delta.current.y/size)
+      const dt = Math.min(.08, (now-last)/1000)
+      water.advance(dt, delta.current.x/ballSize, delta.current.y/ballSize)
       delta.current = {x:0,y:0}; last = now
       draw()
       if (water.moving && !document.hidden && !reduce.matches) frame = requestAnimationFrame(tick)
@@ -253,7 +254,7 @@ export default function FloatingBallApp() {
     draw()
     reduce.addEventListener('change',draw)
     return () => { cancelAnimationFrame(frame); wakeWater.current = () => {}; reduce.removeEventListener('change',draw) }
-  },[used,shown,material,settings.size,settings.dark,shape,!!dock])
+  },[used,shown,material,ballSize,settings.dark,shape,!!dock])
   const panelKind: 'approval' | 'sessions' | 'event' | null =
     showPopup && pendingApprovals.length > 0 ? 'approval'
     : viewed ? 'event'
@@ -397,7 +398,6 @@ export default function FloatingBallApp() {
   const PANEL_BG='var(--panel)'
   const TEXT_MAIN='var(--ink)'
   const TEXT_DIM='var(--muted)'
-  const ballSize = settings.size || 64
   const direct=cloud.reading
   const remoteRows:ServiceQuotaRow[]=quotaPeriods.map(([period,label])=>{
     const {remaining,text,details}=remoteQuotaDisplay(direct,period,cloud.now,true,'remaining')
@@ -448,7 +448,8 @@ export default function FloatingBallApp() {
     if (dock) requestAnimationFrame(() => void (window as any).floatingBall.dockHover(false))
   }
   return (
-    <div className="ball-root" data-dark={!!settings.dark} data-material={material} onMouseEnter={handleMouseEnter} onMouseLeave={handleMouseLeave}
+    <div className="ball-root" style={{visibility: (dock ? layout.along == null : layout.x == null) ? 'hidden' : undefined}}
+      data-dark={!!settings.dark} data-material={material} onMouseEnter={handleMouseEnter} onMouseLeave={handleMouseLeave}
       onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); closePanel() } }}>
       <div className="ball-region" style={regionStyle}>
       {panelKind === 'sessions' && (
@@ -656,8 +657,8 @@ export default function FloatingBallApp() {
         onPointerUp={endDrag} onPointerCancel={endDrag} onLostPointerCapture={endDrag}
       >
         {dock ? <span className="edge-track" aria-label={contextLabel} data-tone={meterBand(used)} data-pending={used == null} style={{
-          '--level': (used ?? 0)+'%',
-        } as React.CSSProperties}><i /></span> :
+          '--fill': (used ?? 0)/100,
+        } as React.CSSProperties}>{used != null && <i />}</span> :
           <canvas ref={canvas} data-px={ballSize} data-kind={shape} data-tone={meterBand(used)} width={ballSize} height={ballSize}
             style={{width:ballSize,height:ballSize}} aria-label={contextLabel}/>}
         </button>

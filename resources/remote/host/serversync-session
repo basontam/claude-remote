@@ -13,15 +13,13 @@ import uuid
 
 TMUX = ["tmux", "-L", "default"]
 ROOT = Path("/opt/claude-code/workspace")
+CLIENT_ACTIVE_WINDOW = 30  # Seconds within which a tmux client is considered actively typing.
 
 
 def resolve_runner():
     override = os.environ.get("SERVERSYNC_MANAGED_RUNNER", "").strip()
     if override:
         return shlex.split(override)
-    for candidate in ("/usr/local/bin/run-managed-claude",):
-        if os.path.exists(candidate):
-            return ["sudo", "-n", candidate]
     return ["sudo", "-n", "/usr/local/bin/run-managed-claude"]
 
 
@@ -30,7 +28,7 @@ RUNNER = resolve_runner()
 # Run inside the same PID namespace, account and config directory as Claude.
 SCAN = r"""
 const fs = require('fs'), path = require('path'), id = process.argv[1];
-const registered = new Map(), metaByProc = new Map(), live = [], unknown = [];
+const regByProc = new Map(), live = [], unknown = [];
 const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME,'.claude'),'sessions');
 function vanished(e) {return e.code === 'ENOENT' || e.code === 'ESRCH'}
 let files;
@@ -41,14 +39,11 @@ for (const f of files.filter(f=>f.endsWith('.json'))) {
   if (Number.isInteger(r.pid) && r.procStart && r.sessionId) {
     const k = r.pid+':'+r.procStart;
     const sid = String(r.sessionId).toLowerCase();
-    registered.set(k,[...(registered.get(k)||[]), sid]);
-    const prev = metaByProc.get(k);
-    if (!prev || (typeof r.updatedAt === 'number' && r.updatedAt >= (prev.updatedAt || 0))) {
-      metaByProc.set(k, {
-        status: typeof r.status === 'string' ? r.status : null,
-        updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : null,
-      });
-    }
+    const updatedAt = typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : 0;
+    const status = typeof r.status === 'string' ? r.status : null;
+    const list = regByProc.get(k) || [];
+    list.push({ sid, status, updatedAt });
+    regByProc.set(k, list);
   }
 }
 for(const n of fs.readdirSync('/proc').filter(n=>/^\d+$/.test(n))) {
@@ -58,28 +53,56 @@ for(const n of fs.readdirSync('/proc').filter(n=>/^\d+$/.test(n))) {
     const stat=fs.readFileSync(base+'/stat','utf8'), fields=stat.slice(stat.lastIndexOf(')')+2).split(' ');
     if(fields[0]==='Z')continue;
     const procKey = n+':'+fields[19];
-    const regs=registered.get(procKey)||[];
+    const regEntries = regByProc.get(procKey) || [];
     const args=fs.readFileSync(base+'/cmdline','utf8').split('\0').filter(Boolean);
     const comm=fs.readFileSync(base+'/comm','utf8').trim();
-    if(!regs.length && comm!=='claude' && !/^(claude|claude\.exe)$/.test(path.basename(args[0]||'')) &&
+    if(!regEntries.length && comm!=='claude' && !/^(claude|claude\.exe)$/.test(path.basename(args[0]||'')) &&
        !(comm==='node' && /(?:@anthropic-ai\/claude-code\/cli\.js|\/bin\/claude)$/.test(args[1]||'')))continue;
-    const ids=new Set(regs);
+    const cliIds = new Set();
     for(let i=1;i<args.length;i++) {
       const m=args[i].match(/^(--session-id|--resume|-r)(?:=(.*))?$/);
-      if(m) {const v=(m[2]||args[i+1]||'').toLowerCase();if(/^[0-9a-f-]{36}$/.test(v))ids.add(v)}
+      if(m) {const v=(m[2]||args[i+1]||'').toLowerCase();if(/^[0-9a-f-]{36}$/.test(v))cliIds.add(v)}
     }
-    if(!ids.size){unknown.push(+n);continue}
-    if(!id){live.push({pid:+n,start:fields[19],ids:[...ids]});continue}
-    if(!ids.has(id))continue;
+    // Authoritative ownership: if sessions/*.json has live registry entries for this (pid, procStart),
+    // the latest updatedAt entry defines the CURRENT session (handling in-TUI `/resume` switches cleanly
+    // without letting stale launch cmdline UUIDs poison old sessions or mark switched procs ambiguous).
+    let activeIds = new Set();
+    let meta = { status: null, updatedAt: null };
+    let switched = false;
+    if (regEntries.length) {
+      let maxTs = -1;
+      for (const e of regEntries) {
+        if (e.updatedAt > maxTs) maxTs = e.updatedAt;
+      }
+      const newest = regEntries.filter(e => e.updatedAt === maxTs);
+      for (const e of newest) activeIds.add(e.sid);
+      const chosen = newest[newest.length - 1];
+      meta = { status: chosen.status, updatedAt: chosen.updatedAt || null };
+      if (activeIds.size === 1) {
+        const curSid = [...activeIds][0];
+        if (cliIds.size > 0 && !cliIds.has(curSid)) switched = true;
+        else if (cliIds.size === 0) switched = true;
+      }
+    } else {
+      activeIds = cliIds;
+    }
+    if(!activeIds.size){unknown.push(+n);continue}
+    if(!id){
+      const env=fs.readFileSync(base+'/environ','utf8').split('\0');
+      const val=k=>(env.find(e=>e.startsWith(k+'='))||'').slice(k.length+1);
+      live.push({pid:+n,start:fields[19],ids:[...activeIds],sid:val('SERVERSYNC_TMUX')||val('TMUX'),pane:val('SERVERSYNC_PANE')||val('TMUX_PANE'),status:meta.status||null,updatedAt:meta.updatedAt||null});
+      continue;
+    }
+    if(!activeIds.has(id))continue;
     const env=fs.readFileSync(base+'/environ','utf8').split('\0');
     const val=k=>(env.find(e=>e.startsWith(k+'='))||'').slice(k.length+1);
-    const meta = metaByProc.get(procKey) || {};
     live.push({
       pid:+n,
       start:fields[19],
       sid:val('SERVERSYNC_TMUX')||val('TMUX'),
       pane:val('SERVERSYNC_PANE')||val('TMUX_PANE'),
-      ambiguous:ids.size!==1,
+      ambiguous:activeIds.size!==1,
+      switched,
       status:meta.status||null,
       updatedAt:meta.updatedAt||null,
     });
@@ -105,26 +128,40 @@ const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
 if (fields[0] === 'Z') { console.log('gone'); process.exit(0); }
 if (fields[19] !== expectedStart) { console.error('proc start mismatch'); process.exit(3); }
 const args = fs.readFileSync(base + '/cmdline', 'utf8').split('\0').filter(Boolean);
-const ids = new Set();
+const cliIds = new Set();
 for (let i = 1; i < args.length; i++) {
   const m = args[i].match(/^(--session-id|--resume|-r)(?:=(.*))?$/);
-  if (m) { const v = (m[2] || args[i + 1] || '').toLowerCase(); if (/^[0-9a-f-]{36}$/.test(v)) ids.add(v); }
+  if (m) { const v = (m[2] || args[i + 1] || '').toLowerCase(); if (/^[0-9a-f-]{36}$/.test(v)) cliIds.add(v); }
 }
 const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME, '.claude'), 'sessions');
-let matchedStatus = null;
+const regEntries = [];
 try {
   for (const f of fs.readdirSync(dir).filter(x => x.endsWith('.json'))) {
     try {
       const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
       if (r.pid === targetPid && String(r.procStart) === expectedStart && r.sessionId) {
         const sid = String(r.sessionId).toLowerCase();
-        ids.add(sid);
-        if (sid === expectedSid && typeof r.status === 'string') matchedStatus = r.status;
+        const updatedAt = typeof r.updatedAt === 'number' && Number.isFinite(r.updatedAt) ? r.updatedAt : 0;
+        const status = typeof r.status === 'string' ? r.status : null;
+        regEntries.push({ sid, status, updatedAt });
       }
     } catch {}
   }
 } catch (e) { if (e.code !== 'ENOENT') throw e; }
-if (!ids.has(expectedSid)) { console.error('session id mismatch'); process.exit(4); }
+let activeIds = new Set();
+let matchedStatus = null;
+if (regEntries.length) {
+  let maxTs = -1;
+  for (const e of regEntries) if (e.updatedAt > maxTs) maxTs = e.updatedAt;
+  const newest = regEntries.filter(e => e.updatedAt === maxTs);
+  for (const e of newest) {
+    activeIds.add(e.sid);
+    if (e.sid === expectedSid && e.status) matchedStatus = e.status;
+  }
+} else {
+  activeIds = cliIds;
+}
+if (activeIds.size !== 1 || !activeIds.has(expectedSid)) { console.error('session id mismatch'); process.exit(4); }
 if (requireIdle && matchedStatus !== 'idle') { console.error('session not idle: ' + String(matchedStatus)); process.exit(5); }
 try { process.kill(targetPid, 'SIGTERM'); } catch (e) {
   if (e.code === 'ESRCH') { console.log('gone'); process.exit(0); }
@@ -170,9 +207,9 @@ def public_target(pane):
     return {k: pane[k] for k in ("key", "sid", "win", "pane", "dead", "name")}
 
 
-def has_unmapped_host_docker_exec(items, proc_root=Path("/proc")):
-    """Return True if any live host `docker exec` client runs outside current user's live tmux panes."""
-    live_pane_pids = {str(p.get("panePid") or "") for p in items if p.get("dead") == "0" and p.get("panePid")}
+def has_unmapped_host_docker_exec(items, ident, proc_root=Path("/proc")):
+    """A reachable exec client blocks auto-reclaim unless it belongs to another bound session."""
+    live_panes = {str(p["panePid"]): p for p in items if p.get("dead") == "0" and p.get("panePid")}
     self_pid = str(os.getpid())
 
     def ancestor_in_panes(pid_str):
@@ -181,8 +218,8 @@ def has_unmapped_host_docker_exec(items, proc_root=Path("/proc")):
         for _ in range(16):
             if not cur or cur == "0" or cur == "1" or cur in seen:
                 return False
-            if cur in live_pane_pids:
-                return True
+            if cur in live_panes:
+                return live_panes[cur]
             seen.add(cur)
             try:
                 stat = (proc_root / cur / "stat").read_text()
@@ -202,8 +239,10 @@ def has_unmapped_host_docker_exec(items, proc_root=Path("/proc")):
             continue
         try:
             raw = (entry / "cmdline").read_bytes()
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        except OSError:
+            return True
         if not raw:
             continue
         args = [a for a in raw.decode("utf-8", "replace").split("\0") if a]
@@ -224,7 +263,22 @@ def has_unmapped_host_docker_exec(items, proc_root=Path("/proc")):
             # Keep caution if a non-TTY docker exec runs claude directly; only skip obvious node -e probes.
             if "node" in tail and "-e" in tail and "claude" not in tail:
                 continue
-        if not ancestor_in_panes(pid_str):
+        pane = ancestor_in_panes(pid_str)
+        if pane:
+            # An unlabelled client in a tmux pane may still own this very process.
+            # Exclude only the canonical launcher for a different bound UUID.
+            for i, arg in enumerate(tail[:-2]):
+                if arg == "session" and i >= 3 and tail[i-3:i-1] == ["sh", "-c"]:
+                    sid = tail[i+2].lower()
+                    if (re.fullmatch(r"[0-9a-f-]{36}", sid) and sid != ident
+                            and pane.get("name") == "ttmux-claude--" + sid
+                            and tail[i-1] in ('cd -- "$1" && exec claude --session-id "$2"',
+                                              'cd -- "$1" && exec claude --session-id "$2" --name="$3"',
+                                              'cd -- "$1" && exec claude --resume "$2"')):
+                        break
+            else:
+                return True
+        else:
             return True
     return False
 
@@ -259,32 +313,97 @@ def probe(runtime, ident):
     return json.loads(r.stdout)
 
 
+def clients_by_pane():
+    r = run(TMUX + ["list-clients", "-F", "#{pane_id}\t#{client_activity}"])
+    if r.returncode:
+        return {}
+    result = {}
+    for line in r.stdout.splitlines():
+        parts = line.split("\t", 1)
+        if not parts or not parts[0]:
+            continue
+        pane_id = parts[0]
+        act = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        info = result.setdefault(pane_id, {"count": 0, "lastActivity": None})
+        info["count"] += 1
+        if act is not None and (info["lastActivity"] is None or act > info["lastActivity"]):
+            info["lastActivity"] = act
+    return result
+
+
 def snapshot(runtime, ident):
     data = probe(runtime, ident)
     items = panes()
+    pane_clients = clients_by_pane() if items else {}
+    now = time.time()
     external_exec = None
     instances = []
     for proc in data["live"]:
         candidates = [p for p in items if p["key"] == proc["sid"] and
                       (not proc["pane"] or p["pane"] == proc["pane"])]
         # A bare TMUX environment identifies a session, not one pane among many.
-        target = candidates[0] if len(candidates) == 1 and candidates[0]["dead"] == "0" and not proc["ambiguous"] else None
-        if not target and not proc["ambiguous"]:
-            target = attested_pane(runtime, ident, proc, data["ns"], items)
+        matched_pane = candidates[0] if len(candidates) == 1 and candidates[0]["dead"] == "0" and not proc.get("ambiguous") else None
+        if not matched_pane and not proc.get("ambiguous"):
+            matched_pane = attested_pane(runtime, ident, proc, data["ns"], items)
+        switched = bool(proc.get("switched"))
+        # Switched processes (e.g., `/resume` inside another session's pane) do not carry `--resume <ident>`
+        # in cmdline, so control-plane pane verification would reject them; keep target=None while preserving
+        # tmux attachment metadata so ensure() can safely converge idle duplicates without data loss.
+        target = None if switched else matched_pane
         entry = dict(pid=proc["pid"], start=proc["start"], target=public_target(target))
         if proc.get("status"):
             entry["status"] = proc["status"]
+        if proc.get("updatedAt") is not None:
+            entry["updatedAt"] = proc["updatedAt"]
         if proc.get("ambiguous"):
             entry["ambiguous"] = True
-        if not target and runtime == "managed" and not proc.get("ambiguous"):
+        if switched:
+            entry["switched"] = True
+        if matched_pane:
+            if not switched and matched_pane.get("name") == "ttmux-claude--" + ident:
+                entry["canonical"] = True
+            cinfo = pane_clients.get(matched_pane["pane"], {"count": 0, "lastActivity": None})
+            count = cinfo["count"]
+            entry["attachedClients"] = count
+            if count == 0:
+                entry["detachedTmux"] = True
+            elif cinfo["lastActivity"] is not None:
+                idle_sec = max(0, int(now - cinfo["lastActivity"]))
+                entry["clientIdleSec"] = idle_sec
+                if idle_sec >= CLIENT_ACTIVE_WINDOW:
+                    entry["quietClients"] = True
+        elif runtime == "managed" and not proc.get("ambiguous"):
             if external_exec is None:
-                external_exec = has_unmapped_host_docker_exec(items)
+                external_exec = has_unmapped_host_docker_exec(items, ident)
             if not external_exec:
                 entry["orphan"] = True
         instances.append(entry)
-    state = ("conflict" if len(instances) > 1 else "uncertain" if data["unknown"] else
-             "absent" if not instances else "active" if instances[0]["target"] else "unmapped")
+    has_canonical_active = (
+        len(instances) == 1
+        and bool(instances[0].get("target"))
+        and bool(instances[0].get("canonical"))
+    )
+    state = ("conflict" if len(instances) > 1 else
+             "active" if has_canonical_active else
+             "uncertain" if data["unknown"] else
+             "absent" if not instances else
+             "active" if instances[0]["target"] else "unmapped")
     return dict(state=state, instances=instances, unidentified=data["unknown"]), items
+
+
+def is_safe_idle_reclaimable(inst, *, allow_quiet_clients=False):
+    if inst.get("ambiguous") or inst.get("status") != "idle":
+        return False
+    if inst.get("orphan") or inst.get("detachedTmux"):
+        return True
+    if allow_quiet_clients and inst.get("quietClients"):
+        return True
+    return False
+
+
+def instance_updated_at(inst):
+    val = inst.get("updatedAt")
+    return val if isinstance(val, (int, float)) else 0
 
 
 def terminate_verified_instance(runtime, ident, pid, start, require_idle=True):
@@ -341,6 +460,74 @@ def create(runtime, ident, directory, fresh=False, name_title=None):
     run(TMUX + ["set-option", "-w", "-t", "=" + name + ":", "allow-passthrough", "on"])
 
 
+def converge_for_ensure(runtime, ident, report, items):
+    """Single-user sequential handoff convergence: never kill busy or actively-typed instances;
+    auto-reclaim unreachable/detached/quiet idle duplicates while preventing stale in-memory context."""
+    if report.get("unidentified"):
+        return report, items, False
+    instances = report["instances"]
+    # 1. Single unmapped idle orphan or detached-tmux switched process.
+    if report["state"] == "unmapped" and len(instances) == 1:
+        inst = instances[0]
+        if is_safe_idle_reclaimable(inst, allow_quiet_clients=bool(inst.get("switched"))):
+            reclaimed, _ = terminate_verified_instance(runtime, ident, inst["pid"], inst["start"], require_idle=True)
+            if reclaimed:
+                report, items = snapshot(runtime, ident)
+                return report, items, True
+        return report, items, False
+
+    if report["state"] != "conflict" or len(instances) < 2:
+        return report, items, False
+
+    # Refuse auto-convergence if any instance is truly ambiguous.
+    if any(i.get("ambiguous") for i in instances):
+        return report, items, False
+
+    busy = [i for i in instances if i.get("status") == "busy"]
+    if len(busy) > 1:
+        return report, items, False
+
+    to_reclaim = []
+    if len(busy) == 1:
+        # Preserve the sole busy instance; reclaim every other safely-idle duplicate.
+        keep_pid = busy[0]["pid"]
+        to_reclaim = [
+            i for i in instances
+            if i["pid"] != keep_pid and is_safe_idle_reclaimable(i, allow_quiet_clients=True)
+        ]
+    else:
+        # Zero busy instances: decide whether a unique mapped instance is up-to-date, or whether
+        # a newer unmapped/switched instance wrote fresher turns (making old mapped memory stale).
+        mapped = [i for i in instances if i.get("target") is not None]
+        max_ts = max(instance_updated_at(i) for i in instances)
+        if len(mapped) == 1 and instance_updated_at(mapped[0]) >= max_ts:
+            keep_pid = mapped[0]["pid"]
+            others = [i for i in instances if i["pid"] != keep_pid]
+            to_reclaim = [i for i in others if is_safe_idle_reclaimable(i, allow_quiet_clients=True)]
+        elif all(is_safe_idle_reclaimable(i, allow_quiet_clients=True) for i in instances):
+            # A newer switched/unmapped process wrote to JSONL and everyone is idle & quiet/detached:
+            # gracefully exit all stale/non-canonical processes so canonical `--resume` loads latest JSONL.
+            to_reclaim = list(instances)
+        else:
+            # At least one non-reclaimable process exists alongside idle junk; clean only safe idle junk.
+            to_reclaim = [
+                i for i in instances
+                if i.get("target") is None and is_safe_idle_reclaimable(i, allow_quiet_clients=False)
+            ]
+
+    if not to_reclaim:
+        return report, items, False
+
+    reclaimed_any = False
+    for inst in to_reclaim:
+        ok, _ = terminate_verified_instance(runtime, ident, inst["pid"], inst["start"], require_idle=True)
+        if ok:
+            reclaimed_any = True
+    if reclaimed_any:
+        report, items = snapshot(runtime, ident)
+    return report, items, reclaimed_any
+
+
 def ensure(runtime, ident, directory, fresh=False, name_title=None):
     state = Path.home() / ".local/state/serversync/session-locks"
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -349,18 +536,43 @@ def ensure(runtime, ident, directory, fresh=False, name_title=None):
         report, items = snapshot(runtime, ident)
         if report["state"] == "active":
             return report
-        # Auto-reclaim ONLY physically unreachable idle orphans (zero unmapped host docker exec clients).
-        if (not fresh and runtime == "managed" and report["state"] == "unmapped"
-                and not report["unidentified"] and len(report["instances"]) == 1):
-            inst = report["instances"][0]
-            if inst.get("orphan") and inst.get("status") == "idle" and not inst.get("ambiguous"):
-                reclaimed, _ = terminate_verified_instance(runtime, ident, inst["pid"], inst["start"], require_idle=True)
-                if reclaimed:
-                    report, items = snapshot(runtime, ident)
+        reclaimed_any = False
+        if not fresh and runtime == "managed":
+            report, items, reclaimed_any = converge_for_ensure(runtime, ident, report, items)
+            if report["state"] == "active":
+                return report
         if report["state"] != "absent":
             require_active(report)
         name = "ttmux-claude--" + ident
+        if reclaimed_any and any(p["name"] == name for p in items):
+            # Allow the host sudo/docker-exec wrapper pane a brief moment to reap after Claude exits.
+            for _ in range(12):
+                time.sleep(0.15)
+                items = panes()
+                if not any(p["name"] == name for p in items):
+                    break
+        # A live pane whose start command mentions `ident` may already have `/resume`-switched to a
+        # DIFFERENT verified UUID; do not treat it as "still starting ident" and rename its tmux session
+        # out of the way so `ident` can cleanly launch without interrupting that other session.
+        switched_away_panes = {}
+        if items:
+            try:
+                inv = probe(runtime, "")
+                for proc in inv.get("live", []):
+                    proc_ids = proc.get("ids") or []
+                    if proc_ids and ident not in proc_ids and proc.get("sid"):
+                        cands = [p for p in items if p["key"] == proc["sid"] and
+                                 (not proc.get("pane") or p["pane"] == proc["pane"]) and p["dead"] == "0"]
+                        if len(cands) == 1:
+                            switched_away_panes[cands[0]["pane"]] = proc["pid"]
+            except ValueError:
+                pass
         for p in items:
+            if p["pane"] in switched_away_panes:
+                if p["name"] == name:
+                    run(TMUX + ["rename-session", "-t", p["sid"], f"ttmux-claude-switched-{switched_away_panes[p['pane']]}"])
+                    p["name"] = f"ttmux-claude-switched-{switched_away_panes[p['pane']]}"
+                continue
             start = run(TMUX + ["display-message", "-p", "-t", p["pane"], "#{pane_start_command}"])
             if start.returncode or ident in start.stdout.lower():
                 raise ValueError("An existing terminal may still be starting this UUID; not starting again.")
@@ -390,6 +602,9 @@ def reclaim(runtime, ident, pid_str, start_str):
             return report
         if report["state"] == "active":
             raise ValueError("Session is already active in a live tmux terminal; refusing to reclaim.")
+        if (report["state"] != "unmapped" or len(report["instances"]) != 1
+                or report["unidentified"] or report["instances"][0].get("ambiguous")):
+            raise ValueError("Cannot verify a single unmapped process; refusing to reclaim.")
         matched = next((i for i in report["instances"]
                         if i["pid"] == target_pid and str(i["start"]) == start_str and not i.get("target")), None)
         if not matched:
@@ -399,6 +614,83 @@ def reclaim(runtime, ident, pid_str, start_str):
             raise ValueError(f"Could not reclaim PID {target_pid}: {detail}")
         after, _ = snapshot(runtime, ident)
         return after
+
+
+def resolve(runtime, ident, keep_pid_str, target_specs):
+    """Explicit user-confirmed conflict/unmapped resolution: verify each (pid, start) belongs to ident,
+    never terminate keep_pid (when >0), and gracefully SIGTERM the selected redundant instances."""
+    if not keep_pid_str.isdigit():
+        raise ValueError("Invalid keep_pid.")
+    keep_pid = int(keep_pid_str)
+    if keep_pid == 1 or not target_specs:
+        raise ValueError("Invalid resolve target specification.")
+    parsed = []
+    seen = set()
+    for spec in target_specs:
+        if ":" not in spec:
+            raise ValueError("Expected pid:start target pair.")
+        p_str, s_str = spec.split(":", 1)
+        if not p_str.isdigit() or not s_str.isdigit():
+            raise ValueError("Invalid pid or process start timestamp.")
+        pid = int(p_str)
+        if pid <= 1 or (keep_pid > 0 and pid == keep_pid) or pid in seen:
+            raise ValueError("Invalid or duplicate target PID.")
+        seen.add(pid)
+        parsed.append((pid, s_str))
+
+    state = Path.home() / ".local/state/serversync/session-locks"
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / ident).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        report, _ = snapshot(runtime, ident)
+        if report["state"] in ("absent", "active"):
+            return report
+        if report["unidentified"]:
+            raise ValueError("Unidentified Claude processes exist; refusing to resolve.")
+        if report["state"] not in ("conflict", "unmapped"):
+            raise ValueError(f'Session state {report["state"]} cannot be resolved.')
+        if keep_pid > 0 and not any(i["pid"] == keep_pid for i in report["instances"]):
+            raise ValueError(f"Primary PID {keep_pid} is no longer running; please re-inspect.")
+        verified = []
+        for pid, start_str in parsed:
+            inst = next((i for i in report["instances"] if i["pid"] == pid and str(i["start"]) == start_str), None)
+            if not inst:
+                raise ValueError(f"Process PID {pid} ({start_str}) changed or not found; please re-inspect.")
+            if inst.get("ambiguous"):
+                raise ValueError(f"Process PID {pid} has ambiguous identity; refusing to terminate.")
+            verified.append((pid, start_str))
+        for pid, start_str in verified:
+            ok, detail = terminate_verified_instance(runtime, ident, pid, start_str, require_idle=False)
+            if not ok:
+                raise ValueError(f"Could not terminate PID {pid}: {detail}")
+        after, _ = snapshot(runtime, ident)
+        return after
+
+
+def attach_target(runtime, ident):
+    """Resolve the active target for attach; if stale/detached idle duplicates exist alongside a
+    unique up-to-date mapped pane, clean only those unreachable idle duplicates without launching."""
+    report, items = snapshot(runtime, ident)
+    if report["state"] == "active":
+        return require_active(report)
+    if (runtime == "managed" and report["state"] == "conflict" and not report.get("unidentified")):
+        instances = report["instances"]
+        mapped = [i for i in instances if i.get("target") is not None and not i.get("ambiguous")]
+        busy = [i for i in instances if i.get("status") == "busy"]
+        if len(mapped) == 1 and (not busy or (len(busy) == 1 and busy[0]["pid"] == mapped[0]["pid"])):
+            max_ts = max(instance_updated_at(i) for i in instances)
+            others = [i for i in instances if i["pid"] != mapped[0]["pid"]]
+            if (busy or instance_updated_at(mapped[0]) >= max_ts) and all(
+                is_safe_idle_reclaimable(o, allow_quiet_clients=True) for o in others
+            ):
+                state = Path.home() / ".local/state/serversync/session-locks"
+                state.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with (state / ident).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    report, items = snapshot(runtime, ident)
+                    if report["state"] == "conflict":
+                        report, items, _ = converge_for_ensure(runtime, ident, report, items)
+    return require_active(report)
 
 
 def is_verified_client_args(args, runtime, ident, token, script_path=None):
@@ -479,7 +771,7 @@ def main(args):
         print(runtime + " " + ident)
         return 0
     if len(args) < 3:
-        raise ValueError("Expected inspect|ensure|new|attach|confirmed|reclaim managed|native UUID [argument].")
+        raise ValueError("Expected inspect|ensure|new|attach|confirmed|reclaim|resolve managed|native UUID [argument].")
     action, runtime, ident, *extra = args
     if runtime not in ("managed", "native") or str(uuid.UUID(ident)) != ident:
         raise ValueError("Invalid runtime or session UUID.")
@@ -503,10 +795,12 @@ def main(args):
         return launch(runtime, ident, extra[1], name_title=name_title)
     elif action == "reclaim" and len(extra) == 2:
         print(json.dumps(reclaim(runtime, ident, extra[0], extra[1])))
+    elif action == "resolve" and len(extra) >= 2:
+        print(json.dumps(resolve(runtime, ident, extra[0], extra[1:])))
     elif action in ("attach", "confirmed") and len(extra) == 1 and str(uuid.UUID(extra[0])) == extra[0]:
         if action == "confirmed":
             return 0 if confirmed(runtime, ident, extra[0]) else 1
-        target = require_active(snapshot(runtime, ident)[0])
+        target = attach_target(runtime, ident)
         run(TMUX + ["set-option", "-w", "-t", target["win"], "allow-passthrough", "on"])
         # Target immutable tmux IDs; never detach another client and never create on restore.
         return subprocess.call(TMUX + ["attach-session", "-t", target["sid"] + ":" + target["win"] + "." + target["pane"]])

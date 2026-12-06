@@ -77,6 +77,48 @@ class WorkspaceReferenceTest(unittest.TestCase):
         with patch.object(reader.time, "monotonic", side_effect=[0, 4]):
             self.assertEqual(self.find("report.json"), {"complete": False, "matches": []})
 
+    def test_bfs_finds_shallow_file_and_skips_heavy_dirs(self):
+        heavy = self.project / "node_modules/pkg"
+        heavy.mkdir(parents=True)
+        for i in range(120):
+            (heavy / f"f{i}.js").touch()
+        deep_dir = self.project / "a/b/c/d/e/f/g/h/i/j/k/l/m/n"
+        deep_dir.mkdir(parents=True)
+        (deep_dir / "deep.txt").touch()
+        res = self.find("Yunan Trip v3.html")
+        self.assertEqual(res["matches"], ["Yunan Trip v3.html"])
+        # Even when one branch exceeds depth limit, shallow sibling files are still found cleanly
+        self.assertFalse(res["complete"])
+        # node_modules is skipped so clean directory scan completes
+        import shutil
+        shutil.rmtree(self.project / "a")
+        res2 = self.find("Yunan Trip v3.html")
+        self.assertEqual(res2, {"complete": True, "matches": ["Yunan Trip v3.html"]})
+        self.assertEqual(self.find("not_generated_yet.html"), {"complete": True, "matches": []})
+
+    @unittest.skipIf(os.name == "nt", "测试需要 POSIX 目录描述符")
+    def test_exists_batch_checks_direct_and_bfs_without_following_symlinks(self):
+        (self.project / "link.html").symlink_to(self.project / "Yunan Trip v3.html")
+        reply = reader.handle({
+            "op": "exists-batch",
+            "root": self.project.as_posix(),
+            "path": "",
+            "items": [
+                {"key": "direct", "paths": ["Yunan Trip v3.html"], "name": "Yunan Trip v3.html"},
+                {"key": "bfs", "paths": ["wrong/report.json"], "name": "report.json"},
+                {"key": "missing", "paths": ["future_v2.html"], "name": "future_v2.html"},
+                {"key": "symlink", "paths": ["link.html"], "name": "link.html"},
+            ],
+        })
+        self.assertEqual(reply, {
+            "exists": {
+                "direct": True,
+                "bfs": True,
+                "missing": False,
+                "symlink": False,
+            }
+        })
+
     @unittest.skipIf(os.name == "nt", "测试需要 POSIX 目录描述符")
     def test_broad_root_requires_exact_project_scope_and_returns_grant_relative_paths(self):
         for root, scope in [(self.base, "claude/Yunan_Trip_Plan"), (self.base / "claude", "Yunan_Trip_Plan")]:

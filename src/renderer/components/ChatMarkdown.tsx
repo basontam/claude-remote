@@ -1,11 +1,15 @@
-import React,{useState} from 'react'
+import React,{useMemo,useState} from 'react'
 import Markdown,{type Components} from 'react-markdown'
 import gfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import 'katex/dist/katex.min.css'
 import {referencePattern,resolveReference,resolveSiblingReference,type Reference} from '../../shared/conversation'
 import {implicitValue} from '../utils/implicitPath'
 import {highlightCode} from '../utils/codeHighlight'
+import {preprocessMathMarkdown} from '../utils/mathMarkdown'
 
-export interface LinkContext {cwd:string;root:string;open:(ref:Reference)=>void}
+export interface LinkContext {cwd:string;root:string;open:(ref:Reference)=>void;canLink?:(ref:Reference)=>boolean;linkVersion?:number}
 export function CopyText({value,label='复制'}:{value:string;label?:string}){
   const [status,setStatus]=useState('')
   return <button className="chat-copy" title={label} aria-label={label} onClick={async()=>{
@@ -17,7 +21,9 @@ function resolveChatPath(token:string,cwd:string,root:string){
 }
 function fileLink(token:string,body:React.ReactNode,ctx:LinkContext,key?:number){
   const ref=resolveChatPath(token,ctx.cwd,ctx.root)
-  return ref?<button key={key} className="chat-path" title={token} onClick={()=>ctx.open(ref)}>{body}</button>:body
+  if(!ref)return body
+  if(ctx.canLink && !ctx.canLink(ref))return body
+  return <button key={key} className="chat-path" title={token} onClick={()=>ctx.open(ref)}>{body}</button>
 }
 export function linkedText(value:string,ctx:LinkContext){
   const parts:React.ReactNode[]=[]
@@ -39,8 +45,16 @@ function literal(child:React.ReactNode):string{
 export default function ChatMarkdown({value,ctx}:{value:string;ctx:LinkContext}){
   const opener=React.useRef(ctx.open)
   opener.current=ctx.open
+  const checker=React.useRef(ctx.canLink)
+  checker.current=ctx.canLink
+  const hasChecker=!!ctx.canLink
   const components=React.useMemo<Components>(()=>{
-  const current={cwd:ctx.cwd,root:ctx.root,open:(ref:Reference)=>opener.current(ref)}
+  const current:LinkContext={
+    cwd:ctx.cwd,
+    root:ctx.root,
+    open:(ref:Reference)=>opener.current(ref),
+    ...(hasChecker?{canLink:(ref:Reference)=>checker.current?checker.current(ref):true}:{}),
+  }
   const links=(children:React.ReactNode)=>React.Children.map(children,item=>typeof item==='string'?linkedText(item,current):item)
   return {
     p:({children})=><p>{links(children)}</p>, li:({children})=><li>{links(children)}</li>,
@@ -58,6 +72,7 @@ export default function ChatMarkdown({value,ctx}:{value:string;ctx:LinkContext})
       const lang=Array.isArray(cls)?String(cls.find(c=>String(c).startsWith('language-'))||'').replace(/^language-/,''):'';const code=literal(children).replace(/\n$/,'')
       const tokens=highlightCode(code,lang)
       return <div className="chat-code"><div className="chat-code-head"><span>{lang||'纯文本'}</span><CopyText value={code} label="复制代码"/></div><pre><code>{tokens.map((tok,i)=>tok.kind==='plain'?tok.text:<span key={i} className={'tok-'+tok.kind}>{tok.text}</span>)}</code></pre></div>},
-  }},[ctx.cwd,ctx.root])
-  return <div className="chat-md"><Markdown skipHtml urlTransform={url=>/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(url)?'':url} remarkPlugins={[gfm]} components={components}>{value}</Markdown></div>
+  }},[ctx.cwd,ctx.root,hasChecker,ctx.linkVersion])
+  const processedValue = useMemo(() => preprocessMathMarkdown(value), [value])
+  return <div className="chat-md"><Markdown skipHtml urlTransform={url=>/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(url)?'':url} remarkPlugins={[gfm,remarkMath]} rehypePlugins={[[rehypeKatex,{throwOnError:false,strict:'ignore',trust:false}]]} components={components}>{processedValue}</Markdown></div>
 }

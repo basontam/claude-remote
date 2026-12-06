@@ -258,7 +258,6 @@ export default function App() {
     const onConfigUpdated = (e: any) => {
       const cfg = e.detail
       if (cfg?.defaultAgent) setDefaultAgent(cfg.defaultAgent)
-      if (typeof cfg?.ballVisible === 'boolean') setBallVisible(cfg.ballVisible)
     }
     window.addEventListener('ttmux:config-updated', onConfigUpdated)
     const offBallVisibility = window.ttmux?.floatingBall?.onVisibilityChange?.((visible) => {
@@ -277,10 +276,7 @@ export default function App() {
   }, [])
 
   const handleToggleBall = useCallback((visible: boolean) => {
-    setBallVisible(visible)
-    void window.ttmux?.config?.save?.({ ballVisible: visible }).then((saved: any) => {
-      if (saved && typeof saved.ballVisible === 'boolean') setBallVisible(saved.ballVisible)
-    }).catch(() => {})
+    void window.ttmux.config.setBallVisible(visible).then(setBallVisible).catch(console.error)
   }, [])
 
   // ─── 会话持久化：启动时恢复工作区布局，不自动认领外部 Agent 会话 ───

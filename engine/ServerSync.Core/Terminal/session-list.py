@@ -1,8 +1,10 @@
 """Read-only fallback on servers with Python but no Node."""
+import hashlib
 import json
 import math
 import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +12,11 @@ config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 projects = config / "projects"
 uuid = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 rows = {}
+# A mobile caller can supply the revisions it still holds for this SSH connection.
+incremental = sys.argv[1:] == ["--known-revisions"]
+known = json.load(sys.stdin.buffer) if incremental else {}
+logs = {}
+
 
 
 def clean(text):
@@ -120,8 +127,35 @@ for directory, dirs, files in os.walk(projects):
         try:
             stat = path.stat()
             r = row(path.stem)
-            if not stat.st_size or stat.st_mtime < r.get("fileTime", 0):
+            if not stat.st_size:
                 continue
+            logs.setdefault(r["id"], []).append((path, stat))
+        except OSError:
+            pass
+
+try:
+    for e in events(config / "history.jsonl", 0, 2*1024*1024):
+        text = dialog(e.get("display"))
+        if text and (r := row(e.get("sessionId"))) is not None:
+            r["input"] = text
+            r["inputCwd"] = clean(e.get("project"))
+            r["mtime"] = max(r["mtime"], stamp(e.get("timestamp")))
+except OSError:
+    pass
+
+for r in rows.values():
+    files = logs.get(r["id"], [])
+    revision = ""
+    if incremental:
+        versions = [(str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) for p, st in files]
+        revision = hashlib.sha256(json.dumps([r, versions], sort_keys=True).encode()).hexdigest()
+        if known.get(r["id"]) == revision:
+            print(json.dumps(dict(id=r["id"], revision=revision, unchanged=True)))
+            continue
+    for path, stat in files:
+        if stat.st_mtime < r.get("fileTime", 0):
+            continue
+        try:
             meta = dict(custom="", ai="", nativeSummary="", prompt="", latest="", reply="", cwd="",
                         hasConversation=False, truncated=stat.st_size > (256 + 512) * 1024)
             for e in events(path, 256*1024, 512*1024):
@@ -137,7 +171,7 @@ for directory, dirs, files in os.walk(projects):
                             meta["hasConversation"] = True
                 msg = e["message"] if isinstance(e.get("message"), dict) else {}
                 if typ == "user" and not e.get("isMeta") and not e.get("isCompactSummary"):
-                    if has_user_content(msg.get("content")):
+                    if not meta["hasConversation"] and has_user_content(msg.get("content")):
                         meta["hasConversation"] = True
                     text = dialog(msg.get("content"))
                     meta["prompt"] = meta["prompt"] or text
@@ -147,26 +181,15 @@ for directory, dirs, files in os.walk(projects):
                     meta["latest"] = dialog(e["lastPrompt"])
                     meta["hasConversation"] = True
                 if typ == "assistant" and not e.get("isApiErrorMessage") and msg.get("model") != "<synthetic>":
-                    if has_assistant_content(msg.get("content")):
+                    if not meta["hasConversation"] and has_assistant_content(msg.get("content")):
                         meta["hasConversation"] = True
                     text = dialog(msg.get("content"))
                     if len(text) >= 8:
                         meta["reply"] = text
             r.update(meta, hasHistory=True, fileTime=stat.st_mtime, mtime=max(r["mtime"], stat.st_mtime))
         except OSError:
-            pass
-
-try:
-    for e in events(config / "history.jsonl", 0, 2*1024*1024):
-        text = dialog(e.get("display"))
-        if text and (r := row(e.get("sessionId"))) is not None:
-            r["input"] = text
-            r["inputCwd"] = clean(e.get("project"))
-            r["mtime"] = max(r["mtime"], stamp(e.get("timestamp")))
-except OSError:
-    pass
-
-for r in rows.values():
+            # Retry a transient read failure on the next refresh.
+            revision = ""
     reg = sorted(r["registry"])
     idx = r.get("index", {})
     if not (reg or idx or r["hasHistory"] or r.get("input")):
@@ -181,7 +204,7 @@ for r in rows.values():
     idx_count = idx.get("messageCount") if isinstance(idx, dict) else 0
     has_conversation = bool(r["hasHistory"] and (r.get("hasConversation") or (
         r.get("truncated") and ((isinstance(idx_count, (int, float)) and idx_count > 0) or bool(r.get("input"))))))
-    print(json.dumps(dict(id=r["id"], mtime=r["mtime"], summary=title, conversationSummary=brief,
+    print(json.dumps(dict(**({"revision":revision} if incremental else {}), id=r["id"], mtime=r["mtime"], summary=title, conversationSummary=brief,
         conversationExcerpt=excerpt, aliases=list(dict.fromkeys(filter(None, names[1:] + r["aliases"]))),
         cwd=r["cwd"] or next((c for d,t,n,c in reg if c), "") or idx.get("projectPath") or r.get("inputCwd"),
         hasHistory=r["hasHistory"], hasConversation=has_conversation, usesFallbackName=not any(titles)), ensure_ascii=False))

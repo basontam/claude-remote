@@ -1,6 +1,7 @@
 // 系统托盘 — 后台运行 + 快速操作
 import { Tray, Menu, BrowserWindow, app, nativeImage } from 'electron'
 import { join } from 'path'
+import { applyBallSettingsFromConfig, setFloatingBallVisible } from './floatingBall'
 import { loadConfig, saveConfig } from './config'
 
 let tray: Tray | null = null
@@ -70,14 +71,10 @@ export function createTray(getMainWindow: () => BrowserWindow | null) {
           {
             label: '显示悬浮球',
             type: 'checkbox',
+            id: 'ball-visible',
             checked: loadConfig().ballVisible !== false,
             click: (item) => {
-              // 走统一入口并持久化 ballVisible，关闭后重启或收到提示事件都不会再自动弹回
-              try {
-                const fb = require('./floatingBall')
-                if (item.checked) fb.showFloatingBall()
-                else fb.hideFloatingBall()
-              } catch {}
+              item.checked = setFloatingBallVisible(item.checked)
             },
           },
           { type: 'separator' },
@@ -90,7 +87,7 @@ export function createTray(getMainWindow: () => BrowserWindow | null) {
                 const cfg = loadConfig()
                 cfg.ballClickThrough = item.checked
                 saveConfig(cfg)
-                require('./floatingBall').applyBallSettingsFromConfig?.()
+                applyBallSettingsFromConfig()
               } catch {}
             },
           },
@@ -103,7 +100,7 @@ export function createTray(getMainWindow: () => BrowserWindow | null) {
                 const cfg = loadConfig()
                 cfg.ballDoNotDisturb = item.checked
                 saveConfig(cfg)
-                require('./floatingBall').applyBallSettingsFromConfig?.()
+                applyBallSettingsFromConfig()
               } catch {}
             },
           },
@@ -117,6 +114,10 @@ export function createTray(getMainWindow: () => BrowserWindow | null) {
         },
       },
     ])
+    menu.on('menu-will-show', () => {
+      const item = menu.getMenuItemById('ball-visible')
+      if (item) item.checked = loadConfig().ballVisible !== false
+    })
     tray?.setContextMenu(menu)
   }
 

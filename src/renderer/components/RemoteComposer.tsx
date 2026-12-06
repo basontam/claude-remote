@@ -25,14 +25,15 @@ import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode} from '../u
 import type {ConversationOutbox} from './ConversationOutbox'
 
 export type TerminalPaste={source:'clipboard';nativeKey?:boolean}|{source:'files';paths:string[]}|{source:'reference';host:string;path:string}|{source:'text';text:string}
-interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
+interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
 type Attachment={path:string;label:'已上传'|'本地'|'远端'}
 type Transfer={id:string;name:string;size:number;done:number;state:'上传中'|'已就绪'|'失败';result?:string}
 type CommandReceipt={id:string;command:string;text:string;at:number}
 type GuardConfirm={text:string;command:string;message:string;prevDraft:string;prevAttachments:Attachment[];prevSkills:RemoteSkillEntry[]}
+const exitsSession = (command:string) => /^\/(exit|quit)$/i.test(command)
 function amount(n:number){return n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'}
 
-export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,terminalPrompt,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
+export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,onControlBusy,terminalPrompt,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
   const [draft,setDraft]=useState('')
   const [draftTransferDismissed,setDraftTransferDismissed]=useState(false)
   const wrap=useRef<HTMLDivElement>(null)
@@ -51,6 +52,8 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   },[choice,pathChoice])
   const [attachments,setAttachments]=useState<Attachment[]>([])
   const [selectedSkills,setSelectedSkills]=useState<RemoteSkillEntry[]>([])
+  const draftOccupied=useRef(false)
+  useLayoutEffect(()=>{draftOccupied.current=Boolean(draft||attachments.length||selectedSkills.length)},[draft,attachments,selectedSkills])
   const [remoteCatalog,setRemoteCatalog]=useState<RemoteCommandCatalog>({skills:[],commands:[]})
   const [loadingCatalog,setLoadingCatalog]=useState(false)
   const catalogReqRef=useRef(0)
@@ -79,10 +82,32 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     receiptWatcherRef.current={}
     setPendingReceiptCmd('')
   },[])
-  useEffect(()=>{setCompletionDismissed(false);setPendingGuard(null)},[draft])
+  const commandSession=JSON.stringify([pty,connected,remote?.host,remote?.session,remote?.claudeSessionId,remote?.root,remote?.attachmentRoot,status?.identity,status?.clientToken])
+  const commandEpoch=useRef(0)
+  const commandView=useRef(false)
+  useLayoutEffect(()=>{commandView.current=visible&&!raw},[visible,raw])
+  useLayoutEffect(()=>{
+    setRemoteCatalog({skills:[],commands:[]})
+    setLoadingCatalog(false)
+    setSelectedSkills([])
+    setPendingGuard(null)
+    setCommandReceipts([])
+    setCopiedReceiptId('')
+    setNotice('')
+    completionItems.current=[]
+    setCompletionIndex(0)
+    return ()=>{
+      ++commandEpoch.current
+      ++catalogReqRef.current
+      stopReceiptWatcher()
+    }
+  },[commandSession,stopReceiptWatcher])
+  useEffect(()=>{setCompletionDismissed(false);setPendingGuard(null)},[draft,attachments,selectedSkills])
   useEffect(()=>()=>{clearTimeout(stopGuardTimer.current);stopReceiptWatcher()},[stopReceiptWatcher])
   const toolbar=useRef<HTMLDivElement>(null)
   const trigger=useRef<HTMLButtonElement|null>(null)
+  const mac = /Mac/.test(navigator.platform)
+  const sendNowShortcut = mac ? '⌘ Return' : 'Ctrl+Enter'
   const managed=!!remote?.claudeSessionId
   const loadRemoteCatalog=useCallback((force=false)=>{
     if(!managed || !connected || !remote?.host || !window.ttmux?.remote?.commands)return
@@ -99,16 +124,10 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   },[managed,connected,remote?.host,remote?.root])
   useEffect(()=>{
     if(managed && connected && visible && remote?.host)loadRemoteCatalog(false)
-  },[managed,connected,visible,remote?.host,remote?.root,loadRemoteCatalog])
+  },[managed,connected,visible,remote?.host,commandSession,loadRemoteCatalog])
   useEffect(()=>{
     if(raw)stopReceiptWatcher()
   },[raw,stopReceiptWatcher])
-  useEffect(()=>{
-    setSelectedSkills([])
-    setPendingGuard(null)
-    setCommandReceipts([])
-    stopReceiptWatcher()
-  },[pty,remote?.host,remote?.claudeSessionId,stopReceiptWatcher])
   const target=connected && pty!=null && remote?.claudeSessionId && status?.clientToken && status.identity?
     {id:pty,sid:remote.claudeSessionId,token:status.clientToken,identity:status.identity}:undefined
   const outgoing=React.useSyncExternalStore(outbox.subscribe,outbox.get)
@@ -121,6 +140,15 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   const requestId=next && head ? [head.id,next.id,next.after,next.forceToken?'立即':'顺序'].join('-') : undefined
   const control=useSessionControls(target,paneId,visible,popup==='model'||popup==='effort'?popup:undefined,()=>{setPopup('');openTerminal()},screenMode,raw,queueWaiting||verifyEnd,requestId,staleField=>setPopup(staleField),readLocalInput)
   useEffect(()=>{onExtendedKeys?.(control.extendedKeys)},[control.extendedKeys,onExtendedKeys])
+  const isControlBusy = connected && (control.phase === 'busy' || control.phase === 'approval')
+  useEffect(()=>{onControlBusy?.(isControlBusy)},[isControlBusy,onControlBusy])
+  const autoDetachNextAt = useRef(0)
+  useEffect(()=>{
+    if(!connected || !visible || !control.shared || !control.canControl || control.pending || control.menu)return
+    if(Date.now() < autoDetachNextAt.current)return
+    autoDetachNextAt.current = Date.now() + 8000
+    void control.detachOtherClients()
+  },[connected,visible,control.shared,control.canControl,control.pending,control.menu,control.detachOtherClients])
   useEffect(()=>{if(!raw)setDraftTransferDismissed(false)},[raw])
   useEffect(()=>{setDraftTransferDismissed(false)},[draft])
   const controlBarrier=control.hasPendingIntents || control.failedIntents.length>0
@@ -447,8 +475,8 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       const localSnap=readLocalInput?.()
       if(localSnap?.phase==='menu'){
         stopReceiptWatcher()
-        setNotice(`${command} 打开了终端交互界面，已自动切换至终端模式。`)
-        openTerminal()
+        setNotice(`${command} 打开了终端交互界面，请在终端模式中继续。`)
+        if(commandView.current)openTerminal()
         return
       }
       const currentLines=readTerminalLines()
@@ -489,36 +517,37 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       return
     }
     const beforeLines=behavior==='receipt'?(readTerminalLines?.()??[]):[]
+    const epoch=commandEpoch.current
     history.current.push(text)
     position.current=history.current.length;savedDraft.current=''
     setDraft('');setAttachments([]);setSelectedSkills([]);setPendingGuard(null)
+    draftOccupied.current=false
     clearTimeout(stopGuardTimer.current)
     setStopGuard(true)
     stopGuardTimer.current=setTimeout(()=>setStopGuard(false),400)
-    const restoreAll=()=>{
-      setDraft(cur=>cur?cur:restore.prevDraft)
-      setAttachments(cur=>cur.length?cur:restore.prevAttachments)
-      setSelectedSkills(cur=>cur.length?cur:restore.prevSkills)
-    }
     void window.ttmux.pty.submitMessageDetailed(target,text,'enter').then(result=>{
+      if(epoch!==commandEpoch.current)return
       if(result.status!=='written'){
-        restoreAll()
-        setNotice(result.reason || `无法发送 ${command}，请在终端模式核对。`)
+        if(result.status==='unavailable' && !draftOccupied.current){
+          setDraft(restore.prevDraft);setAttachments(restore.prevAttachments);setSelectedSkills(restore.prevSkills)
+        }
+        setNotice(result.reason || (result.status==='unavailable' ? `${command} 未发送。` : `${command} 可能已经发送，请在终端核对后再决定是否重试。`))
         return
       }
-      if(behavior==='terminal' || behavior==='guarded'){
+      if(exitsSession(command)){
+        setNotice(`已发送 ${command}。远端退出后，此会话的所有连接都会断开。`)
+      }else if(behavior==='terminal' || behavior==='guarded'){
         setNotice(`已发送 ${command}，请在终端中继续操作（完成后可切回会话模式）。`)
-        setTimeout(()=>openTerminal(),80)
+        if(commandView.current)openTerminal()
       }else if(behavior==='receipt'){
-        armReceiptWatcher(command,beforeLines)
+        if(commandView.current)armReceiptWatcher(command,beforeLines)
       }else{
         if(/^\/(?:clear|rename|add-dir|export|model|effort)\b/i.test(command)){
-          setTimeout(()=>void control.refresh(),450)
+          setTimeout(()=>{if(epoch===commandEpoch.current)void control.refresh()},450)
         }
       }
     },()=>{
-      restoreAll()
-      setNotice(`发送 ${command} 失败，已恢复草稿，可重试或在终端模式核对。`)
+      if(epoch===commandEpoch.current)setNotice(`未收到 ${command} 的发送回执，请先在终端核对。`)
     })
   }
   function applyCompletion(item:CompletionItem,start:number){
@@ -570,7 +599,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     if(managed){
       if(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text)){setNotice('消息包含终端控制字符，请移除后发送。');return}
       setNotice('')
-      // /btw 旁问直连已实现的受保护控制通道，不打断当前远端主任务；失败时若草稿仍为空则恢复原文。
+      // 旁问有独立的原生回执，超时后须在终端核对，避免重复发送。
       if(/^\/btw$/i.test(text)){
         setNotice('请在 /btw 后输入旁问内容，例如：/btw 这个配置在哪里定义？')
         return
@@ -579,19 +608,15 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(btwMatch && ready.current && target && window.ttmuxSessionControls){
         const query=btwMatch[1].trim()
         if(query){
+          const epoch=commandEpoch.current
           history.current.push(text)
           position.current=history.current.length;savedDraft.current=''
           setDraft('');setAttachments([]);setSelectedSkills([])
           setNotice('正在发送旁问（/btw）…')
-          const restoreDraft=()=>{
-            setDraft(cur=>cur?cur:prevDraft)
-            setAttachments(cur=>cur.length?cur:prevAttachments)
-            setSelectedSkills(cur=>cur.length?cur:prevSkills)
-          }
           void window.ttmuxSessionControls(target,{op:'btw',query}).then(reply=>{
-            if(reply.reason){restoreDraft();setNotice(reply.reason)}
-            else setNotice('旁问已发送（/btw），可在终端模式查看旁问浮窗。')
-          },()=>{restoreDraft();setNotice('旁问发送失败，已恢复草稿，可重试或在终端模式核对。')})
+            if(epoch!==commandEpoch.current)return
+            setNotice(reply.reason || (reply.receipt==='btw'?'旁问已发送（/btw），可在终端模式查看旁问浮窗。':'未收到旁问回执，请先在终端核对。'))
+          },()=>{if(epoch===commandEpoch.current)setNotice('未收到旁问回执，请先在终端核对。')})
           return
         }
       }
@@ -724,8 +749,13 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           <code>{card.command}</code>
           <small>{new Date(card.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})}</small>
           <span className="command-receipt-actions">
-            <button type="button" onClick={()=>{
-              void window.ttmux.copyText(card.text)
+            <button type="button" onClick={async()=>{
+              const epoch=commandEpoch.current
+              try{await window.ttmux.copyText(card.text)}catch{
+                if(epoch===commandEpoch.current)setNotice('复制回执失败。')
+                return
+              }
+              if(epoch!==commandEpoch.current)return
               setCopiedReceiptId(card.id)
               setTimeout(()=>setCopiedReceiptId(cur=>cur===card.id?'':cur),1500)
             }}>{copiedReceiptId===card.id?'已复制':'复制'}</button>
@@ -746,7 +776,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           const g=pendingGuard
           setPendingGuard(null)
           sendDirectSlashCommand(g.text,g.command,'guarded',{prevDraft:g.prevDraft,prevAttachments:g.prevAttachments,prevSkills:g.prevSkills})
-        }}>确认发送并去终端</button>
+        }}>{exitsSession(pendingGuard.command)?'确认退出远端会话':'确认发送并去终端'}</button>
         <button type="button" onClick={()=>{setPendingGuard(null);requestAnimationFrame(()=>input.current?.focus())}}>取消</button>
       </div>
     </div>}
@@ -798,6 +828,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(e.dataTransfer.files.length)void addFiles(Array.from(e.dataTransfer.files,f=>window.ttmux.paste.pathForFile(f)))
     }}>
       <ComposerCompletion
+        key={commandSession}
         draft={draft}
         pty={pty}
         connected={connected}
@@ -813,7 +844,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       />
       <div className="attach-chips">
         {selectedSkills.map(s=><span className="attach-chip skill-chip" key={s.command} title={s.description || s.command}><span className="skill-star" aria-hidden="true">✦</span><code>{s.name}</code><small>{s.plugin || SKILL_SOURCE_LABELS[s.source]}</small><button type="button" disabled={!managed && !connected} aria-label={'移除技能 '+s.name} onClick={()=>setSelectedSkills(list=>list.filter(v=>v.command!==s.command))}>×</button></span>)}
-        {attachments.map(a=><span className="attach-chip" key={a.path}><Icon name="clip"/><small>{a.label}</small><code title={a.path}>{a.path}</code><button disabled={!connected} aria-label={'移除 '+a.path} onClick={()=>setAttachments(list=>list.filter(v=>v!==a))}>×</button></span>)}
+        {(()=>{let imgSeq=0;return attachments.map(a=>{const name=a.path.split(/[\\/]/).pop()||a.path;const isPhoto=/\.(png|jpe?g|gif|webp|heic|heif|bmp|svg)$/i.test(name);const label=isPhoto?`图片${++imgSeq}`:name;return <span className="attach-chip" key={a.path}><Icon name="clip"/><small>{a.label}</small><code title={a.path}>{label}</code><button disabled={!connected} aria-label={'移除 '+a.path} onClick={()=>{setAttachments(list=>list.filter(v=>v!==a));if(pty!==null&&a.path.includes('/.tmp/'))void window.ttmux.attachments.remove?.(pty,a.path)}}>×</button></span>})})()}
       </div>
       <div className="compose-input"><b aria-hidden="true">❯</b><textarea ref={input} disabled={!managed && !connected} tabIndex={visible && !raw ? 0 : -1} rows={Math.min(4,draft.split('\n').length)} spellCheck={false} aria-label="CLI 对话输入框" placeholder={ghostSuggestion || (connected?"继续对话，/ 命令 · @ 调用技能或引用文件，或拖入文件…":managed?"连接恢复中，可继续输入草稿，发送将先入队…":"等待远端会话连接后输入…")} value={draft} onChange={e=>setDraft(e.target.value)}
         onContextMenu={e=>{e.preventDefault();void paste()}} onPaste={e=>{
@@ -939,7 +970,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           </button>
         ) : <>
           {managed && connected && control.phase==='busy' && hasComposerContent && (
-            <button className="send-now-command" aria-label="立即插队发送" title="立即插队发送（Ctrl+Enter），直接插入当前运行中的回合" disabled={busy || forceBlocked || control.shared} onClick={()=>submit(true)}>插队</button>
+            <button className="send-now-command" aria-label="立即插队发送" title={`立即插队发送（${sendNowShortcut}），直接插入当前运行中的回合`} disabled={busy || forceBlocked || control.shared} onClick={()=>submit(true)}>插队</button>
           )}
           <button className="send-command" aria-label="发送消息" title={managed && control.phase==='busy' ? '加入远端队列（Enter）' : '发送消息（Enter）'} disabled={(!managed && !connected) || busy || !hasComposerContent} onClick={()=>submit()}><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
         </>}
@@ -955,13 +986,13 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       <button type="button" onClick={()=>control.fallback('请在终端模式核对当前会话配置',control.reportedMode)}>在终端核对</button>
     </div>}
     {managed && (()=>{
-      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(control.phase==='busy'?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'Tab / → 采纳 Claude 建议':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:hasComposerContent?'Enter 加入远端队列 · Ctrl+Enter 立即插队':'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase])))
+      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(control.phase==='busy'?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'Tab / → 采纳 Claude 建议':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:hasComposerContent?`Enter 加入远端队列 · ${sendNowShortcut} 立即插队`:'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase])))
       const showGhostBtn=connected && !control.hint && !control.hasPendingIntents && !!ghostSuggestion && ['idle','busy'].includes(control.phase)
       const showDismissBtn=connected && !control.hint && !control.hasPendingIntents && !showGhostBtn && !hasDockedPrompt && control.phase==='menu' && control.canDismissMenu
       const showDetachBtn=connected && !control.hint && !control.hasPendingIntents && !showGhostBtn && !showDismissBtn && control.shared && control.canControl && control.phase==='idle'
       return <p className="session-hint" role="status">{hintText && <span className="session-hint-text" title={hintText}>{hintText}</span>}{showGhostBtn && <button type="button" className="ghost-accept-btn" onClick={acceptGhostSuggestion}>采纳</button>}{showDismissBtn && <button type="button" className="ghost-accept-btn" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}{showDetachBtn && <button type="button" className="ghost-accept-btn" disabled={control.pending} onClick={()=>void control.detachOtherClients()}>断开其他静默连接</button>}</p>
     })()}
-    <p className="compose-hint">Enter 提交　 ↑ ↓ 历史　 Alt + Enter 专注</p>
+    <p className="compose-hint">Enter 提交　 ↑ ↓ 历史　 {mac ? '⌥ Return' : 'Alt + Enter'} 专注</p>
     {capture && <CaptureRegion image={capture} finish={rect=>void finishCapture(rect)}/>}
   </div>
 }

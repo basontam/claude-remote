@@ -39,7 +39,8 @@ public static partial class WinPath
         var root = NormalizeForCompare(localRoot);
         var full = NormalizeForCompare(localFullPath);
 
-        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+        if (!full.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+            !full.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException(
                 $"路径不在同步根内。root={localRoot}, path={localFullPath}",

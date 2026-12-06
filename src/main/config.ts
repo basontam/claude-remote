@@ -104,7 +104,7 @@ export function saveConfig(config: Partial<Config>): void {
   }
 }
 
-export function setupConfigIPC() {
+export function setupConfigIPC(applyBallSettings: () => void) {
   ipcMain.handle('config:load', () => loadConfig())
   ipcMain.handle('config:save', (_event, config: Partial<Config>) => {
     saveConfig(config)
@@ -117,13 +117,9 @@ export function setupConfigIPC() {
       syncMcpToClaudeSettings(config.mcpServers)
     }
     // B4：悬浮球设置联动 —— 穿透/尺寸需立即作用于窗口，否则要重启才生效。
-    // 用 require 延迟加载，避免与 floatingBall.ts 形成模块级循环依赖。
     if ('theme' in config || 'ballVisible' in config || 'ballShape' in config || 'ballClickThrough' in config || 'ballSize' in config ||
         'ballDoNotDisturb' in config || 'ballDndStart' in config || 'ballDndEnd' in config) {
-      try {
-        const fb = require('./floatingBall')
-        fb.applyBallSettingsFromConfig?.()
-      } catch {}
+      applyBallSettings()
     }
     return loadConfig()
   })

@@ -6,6 +6,7 @@ import { pipeline } from 'stream/promises'
 import { join } from 'path'
 import { spawn } from 'child_process'
 import { createHash, randomUUID } from 'crypto'
+import type { UpdaterState } from '../shared/updater'
 import { mlog } from './log'
 
 interface UpdateInfo {
@@ -107,16 +108,7 @@ export function parseLatestYml(raw: string): ParsedLatestYml | null {
   return { version, path, sha512, ...(releaseDate ? { releaseDate } : {}) }
 }
 
-export interface UpdaterState {
-  status: 'idle' | 'available' | 'downloading' | 'downloaded' | 'installing' | 'error'
-  currentVersion: string
-  version?: string
-  releaseNotes?: string
-  releaseDate?: string
-  progress?: number
-  error?: string
-  justUpdated?: boolean
-}
+export type { UpdaterState }
 
 // 简单 semver 比较：返回 true 如果 remote > local
 function isNewerVersion(remote: string, local: string): boolean {
@@ -168,6 +160,7 @@ function digestKey(info: UpdateInfo | null | undefined): string {
 
 let notifiedVersion: string | null = null
 let checkInterval: ReturnType<typeof setInterval> | null = null
+let retryCheck: ReturnType<typeof setTimeout> | undefined
 let initialCheck:ReturnType<typeof setTimeout>|undefined
 let cleanupFocusListener: (() => void) | undefined
 
@@ -296,10 +289,16 @@ export function setupAutoUpdater(
     return checking
   }
 
-  async function checkForUpdates() {
+  const updateInProgress = () => downloading || installing || snapshot.status === 'downloaded'
+
+  async function checkForUpdates(allowRetry = true) {
+    if (updateInProgress()) return
+    clearTimeout(retryCheck)
     lastAutoCheckAt = Date.now()
     try {
       const info=await releaseInfo()
+      setSnapshot({autoCheck: {completedAt: Date.now(), failed: false}})
+      if (updateInProgress()) return
       if (!isNewerVersion(info.version, currentVersion)) {
         latestUpdateInfo=null
         notifiedVersion=null
@@ -335,6 +334,10 @@ export function setupAutoUpdater(
         })
       }
     } catch (e: any) {
+      setSnapshot({autoCheck: {completedAt: Date.now(), failed: true}})
+      if (allowRetry) {
+        retryCheck = setTimeout(() => void checkForUpdates(false), Math.max(60_000, retryAt - Date.now()))
+      }
       console.warn('[Updater] Check failed:', e.message)
     }
   }
@@ -483,6 +486,7 @@ export function setupAutoUpdater(
 
 export function stopAutoUpdater() {
   clearTimeout(initialCheck)
+  clearTimeout(retryCheck)
   if (checkInterval) {
     clearInterval(checkInterval)
     checkInterval = null

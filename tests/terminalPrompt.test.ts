@@ -274,6 +274,8 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
     ])
     expect(buildPromptKeystrokes(prompt, { type: 'submit' }).map(s => s.data)).toEqual(['\x1b[B', '\x1b[B', '\x1b[B', '\r'])
     expect(buildPromptKeystrokes(prompt, { type: 'cancel' }).map(s => s.data)).toEqual(['\x1b'])
+    expect(buildPromptKeystrokes(prompt, { type: 'prevTab' }).map(s => s.data)).toEqual(['\x1b[D'])
+    expect(buildPromptKeystrokes(prompt, { type: 'nextTab' }).map(s => s.data)).toEqual(['\x1b[C'])
 
     const written: string[] = []
     await dispatchPromptKeystrokes(
@@ -281,6 +283,80 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
       chunk => { written.push(chunk) },
     )
     expect(written).toEqual(['\x1b[B', '\r'])
+  })
+
+  it('识别新版 AskUserQuestion：跨越选项内部分割线、合并左竖线折叠题干并过滤上文用户提问', () => {
+    const prompt = parseTerminalPromptLines([
+      '❯ 我想要动画演示那种风格，而不是照搬幻灯片',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '←  ☐ 背景  ☐ 形式  ☐ 故事线  ☐ 第六部分  ✔ Submit  →',
+      '',
+      '│ 动画演示最有辨识度的是深色背景，上面是发光线条和白色公式。这',
+      '│ 次网页要不要用深色舞台？',
+      '',
+      '❯ 1. 深色舞台 (Recommended)',
+      '     近黑底配亮色线条和白色公式，最接近目标观感。',
+      '  2. 浅色背景',
+      '     保留动效语言，但用浅色纸面底，与文档风格一致。',
+      '  3. Type something.',
+      '────────────────────────────────────────────────────────────────────────────────',
+      '  4. Chat about this',
+      '',
+      'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+      '────────────────────────────────────────────────────────────────── 示例会话 ─',
+    ])
+    expect(prompt).toBeDefined()
+    expect(prompt!.kind).toBe('question')
+    expect(prompt!.badge).toBe('请选择')
+    expect(prompt!.title).toBe('动画演示最有辨识度的是深色背景，上面是发光线条和白色公式。这次网页要不要用深色舞台？')
+    expect(prompt!.contextLines).toEqual([])
+    expect(prompt!.tabs).toEqual([
+      { label: '背景', done: false, active: true },
+      { label: '形式', done: false, active: false },
+      { label: '故事线', done: false, active: false },
+      { label: '第六部分', done: false, active: false },
+      { label: 'Submit', done: true, active: false },
+    ])
+    expect(prompt!.options).toHaveLength(4)
+    expect(prompt!.options[0]).toMatchObject({
+      index: 0,
+      number: 1,
+      label: '深色舞台 (Recommended)',
+      description: '近黑底配亮色线条和白色公式，最接近目标观感。',
+      selected: true,
+      freeText: false,
+    })
+    expect(prompt!.options[2]).toMatchObject({ index: 2, number: 3, label: 'Type something.', freeText: true })
+    expect(prompt!.options[3]).toMatchObject({ index: 3, number: 4, label: 'Chat about this', freeText: false })
+    expect(prompt!.selectedIndex).toBe(0)
+    expect(prompt!.canCancel).toBe(true)
+    expect(prompt!.hint).toBe('Enter to select · Tab/Arrow keys to navigate · Esc to cancel')
+    expect(buildPromptKeystrokes(prompt!, { type: 'select', index: 3 }).map(s => s.data)).toEqual([
+      '\x1b[B',
+      '\x1b[B',
+      '\x1b[B',
+      '\r',
+    ])
+  })
+
+  it('识别带折叠行数提示 (↑ 61 more lines) 与后台代理提示的审批弹窗', () => {
+    const prompt = parseTerminalPromptLines([
+      ' │ Claude Code can\'t be sure it read this command the way the shell will.',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. No',
+      ' ↑ 61 more lines',
+      ' Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents',
+      '────────────────────────────────────────────────────────────────── 示例会话 ─',
+    ])
+    expect(prompt).toBeDefined()
+    expect(prompt!.kind).toBe('approval')
+    expect(prompt!.title).toBe('Do you want to proceed?')
+    expect(prompt!.options).toHaveLength(2)
+    expect(prompt!.options[0].label).toBe('Yes')
+    expect(prompt!.options[1].label).toBe('No')
+    expect(prompt!.canCancel).toBe(true)
   })
 
   it('detectAgent 剥离 ANSI 且不会因路径含 /workspace/claude 与 waiting 而误报等待输入', () => {

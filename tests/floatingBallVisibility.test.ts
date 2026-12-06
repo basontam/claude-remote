@@ -54,6 +54,7 @@ vi.mock('electron', () => {
     hide = vi.fn(() => { this.visible = false })
     focus = vi.fn()
     close = vi.fn(() => { this.destroyed = true; this.visible = false })
+    destroy = vi.fn(() => { this.destroyed = true; this.visible = false })
     setBounds = vi.fn((next: any) => { this.bounds = { ...next } })
     getBounds = vi.fn(() => ({ ...this.bounds }))
     setShape = vi.fn()

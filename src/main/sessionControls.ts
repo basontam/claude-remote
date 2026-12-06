@@ -1,6 +1,7 @@
 import { app, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { execFile } from 'node:child_process'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { SessionCatalog, catalogKey, lkgCatalogKey, validChoices, validModelTypes } from './sessionCatalog'
 import { canUsePersistentControlWorker, runPersistentControl } from './sessionControlWorker'
 import { deflateSync } from 'node:zlib'
@@ -15,6 +16,67 @@ import { controlUsage, knownPermissionMode, latestSessionContext, quotaSample, t
 const contextListeners=new Set<(reading:VerifiedSessionContext)=>void>()
 const nativeSendNow=new WeakMap<RemoteAttach,{token:string;identity:string;sid:string;generation:string;expires:number}>()
 const activeControls=new WeakSet<RemoteAttach>()
+const priorTokensCache = new Map<string, string[]>()
+let priorTokensLoaded = false
+
+function priorTokensPath(): string | undefined {
+  try {
+    const dir = app?.getPath?.('userData')
+    return dir ? join(dir, 'prior-tokens-v1.json') : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function loadPriorTokensStore(): void {
+  if (priorTokensLoaded) return
+  priorTokensLoaded = true
+  const file = priorTokensPath()
+  if (!file || !existsSync(file)) return
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (Array.isArray(v)) {
+          const valid = v.filter((t): t is string => typeof t === 'string' && t.length >= 16).slice(0, 12)
+          if (valid.length) priorTokensCache.set(k, valid)
+        }
+      }
+    }
+  } catch { /* ignore malformed cache */ }
+}
+
+function savePriorTokensStore(): void {
+  const file = priorTokensPath()
+  if (!file) return
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const obj: Record<string, string[]> = {}
+    for (const [k, v] of priorTokensCache) {
+      if (v.length) obj[k] = v.slice(0, 12)
+    }
+    writeFileSync(file, JSON.stringify(obj), 'utf8')
+  } catch { /* best-effort */ }
+}
+
+export function rememberAndGetPriorTokens(host: string, sid: string, currentToken: string): string[] {
+  if (!host || !sid || !currentToken) return []
+  loadPriorTokensStore()
+  const key = `${host}|${sid.toLowerCase()}`
+  const existing = priorTokensCache.get(key) ?? []
+  const priors = existing.filter(t => t !== currentToken)
+  if (existing[0] !== currentToken) {
+    const next = [currentToken, ...priors].slice(0, 12)
+    priorTokensCache.set(key, next)
+    while (priorTokensCache.size > 120) {
+      const oldest = priorTokensCache.keys().next().value
+      if (oldest) priorTokensCache.delete(oldest)
+      else break
+    }
+    savePriorTokensStore()
+  }
+  return priors
+}
 export function onVerifiedSessionContext(listener:(reading:VerifiedSessionContext)=>void) {
   contextListeners.add(listener)
   return ()=>{contextListeners.delete(listener)}
@@ -56,7 +118,9 @@ export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarg
     let requestObj:Record<string,unknown>
     let payload:string
     try{
+      const priors = rememberAndGetPriorTokens(client.target.host, target.sid, target.token)
       requestObj={op:'send-now',text,sid:target.sid,identity:target.identity,token:target.token,
+        ...(priors.length ? { priorTokens: priors } : {}),
         session:client.connectedSession,generation:proof.generation,
         config:loadConfig().claudeConfigDirs?.[client.target.host] || '/opt/claude-code/home/.claude'}
       payload=JSON.stringify(requestObj)
@@ -166,8 +230,11 @@ export function setupSessionControlsIPC(
       }
       const prevGeneration = generations.get(client)
       if(view.generation)generations.set(client,{token:target.token,generation:view.generation,since:view.modelSince??0})
-      if (['prompt','pre_tool','post_tool','approval'].includes(hook?.kind))
-        view.phase=hook.kind==='approval'?'approval':'busy'
+      if (['prompt','pre_tool','post_tool','approval'].includes(hook?.kind)) {
+        if (hook.kind === 'approval' || !(view.phase === 'idle' && view.nativeInput === 'idle')) {
+          view.phase=hook.kind==='approval'?'approval':'busy'
+        }
+      }
       if (view.nativeInput!==view.phase) delete view.nativeInput
       if (view.nativeInput!=='busy') delete view.sendNow
       else {
@@ -294,6 +361,7 @@ export function setupSessionControlsIPC(
     try {
       const wantsSnapshot = request.op==='select' || request.op==='apply' || request.op==='cycle' || request.op==='set-mode' || request.op==='detach-peers'
       const wantsExtendedKeys = request.op==='read' && extendedKeysChecked.get(client)?.token!==target.token
+      const priors = rememberAndGetPriorTokens(client.target.host, target.sid, target.token)
       const args = {op:request.op, ...(request.op==='btw'?{query:request.query.trim().replace(/\s+/gu,' ')}:{}), ...('field' in request?{field:request.field}:{}),
         ...(request.op==='select'?{scope:request.scope,model:prior?.model,label:request.label,choices:offered,modelTypes}:{}),
         ...(request.op==='cycle'?{expectedMode:request.expectedMode,confirmed:true}:{}),
@@ -309,6 +377,7 @@ export function setupSessionControlsIPC(
         }:{}),
         ...(wantsSnapshot?{includeSnapshot:true}:{}),
         ...(wantsExtendedKeys?{enableExtendedKeys:true}:{}),
+        ...(priors.length ? { priorTokens: priors } : {}),
         sid:target.sid, identity:target.identity, token:target.token, session:client.connectedSession, confirmation,
         config:loadConfig().claudeConfigDirs?.[client.target.host] || '/opt/claude-code/home/.claude'}
       const {stdout}=await runControl(client,args)

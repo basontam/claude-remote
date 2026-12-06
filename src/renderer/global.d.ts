@@ -1,3 +1,4 @@
+import type { UpdaterState } from '../shared/updater'
 // 全局类型声明 — window.ttmux API（由 preload 脚本暴露）
 export {}
 import type { FileDirectory, RemoteBinding, RemoteStatus } from '../shared/remoteWorkspace'
@@ -8,7 +9,7 @@ declare global {
     ttmux: {
       tokenActivity:(target:import('../shared/tokenActivity').ActivityTarget)=>Promise<import('../shared/tokenActivity').TokenActivity>
       remoteQuota: import('../shared/remoteQuota').RemoteQuotaAPI
-      attachments: { pick:()=>Promise<string[]>; capture:()=>Promise<string>; crop:(rect:{x:number;y:number;width:number;height:number}|null)=>Promise<string|null>;clipboard():Promise<{files:string[];image:boolean;imageId?:string;text:string}>;send(id:number,key:string,path:string):Promise<string>; cancel(key:string):Promise<void>}
+      attachments: { pick:()=>Promise<string[]>; capture:()=>Promise<string>; crop:(rect:{x:number;y:number;width:number;height:number}|null)=>Promise<string|null>;clipboard():Promise<{files:string[];image:boolean;imageId?:string;text:string}>;send(id:number,key:string,path:string):Promise<string>; cancel(key:string):Promise<void>; remove?:(id:number,remotePath:string)=>Promise<boolean> }
       workbench: {
         request(args: Record<string,unknown>): Promise<any>
         installQuotaProvider():Promise<void>
@@ -24,20 +25,23 @@ declare global {
         prefer(id:number|null,selectedHost?:string):Promise<void>
         subagentTranscript(id:number,tool:string,childId:string,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         transcript(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
+        peekTranscript?(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         earlierTranscript(id:number,identity:string,before:number):Promise<import('../shared/conversation').TranscriptPage>
         verifyFile(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string):Promise<{state:string;at?:number;relative?:string}>
         directory(id:number):Promise<FileDirectory|null>
         bindingRoot(id:number,target:RemoteBinding):Promise<void>
         revealDownload(id:number):Promise<void>
-        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'inspect'|'find'|'search',path:string,offset?:number,projectRoot?:string):Promise<any>
+        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'inspect'|'find'|'search'|'exists-batch',path:string,offset?:number,projectRoot?:string):Promise<any>
         cancel(req:string):Promise<void>
         onProgress(cb:(req:string,bytes:number,size:number)=>void):()=>void
         status(id:number): Promise<RemoteStatus | undefined>
         retry(id:number): Promise<void>
         continueSession(id:number, hostDirectory?:string): Promise<void>
-        reclaim?(id:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        reclaim?(id:number, expectedPid:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        resolveConflict?(id:number, keepPid:number, terminatePids:number[], hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
+        inspectSession?(id:number): Promise<import('../main/sessionProtocol').EnsureReport | undefined>
         warmup?(host:string): Promise<void>
-        prepareNewSession?(host:string): Promise<{ directLaunch?: boolean; initialControls?: import('../shared/remoteWorkspace').InitialControls }>
+        prepareNewSession?(host:string): Promise<{ directLaunch: boolean; initialControls?: import('../shared/remoteWorkspace').InitialControls }>
         commands?(host:string, projectDir?:string, force?:boolean): Promise<import('../shared/composerCommands').RemoteCommandCatalog>
         wake(): Promise<void>
         onStatus(cb:(id:number,s:RemoteStatus)=>void): ()=>void
@@ -112,6 +116,8 @@ declare global {
       config: {
         load: () => Promise<any>
         save: (config: any) => Promise<any>
+        setBallVisible: (visible: boolean) => Promise<boolean>
+        onBallVisibility: (cb: (visible: boolean) => void) => () => void
         path: () => Promise<string>
       }
       floatingBall?: {
@@ -169,12 +175,12 @@ declare global {
         on: (channel: string, cb: (...args: any[]) => void) => () => void
       }
       updater: {
-        state: () => Promise<{ status: 'idle'|'available'|'downloading'|'downloaded'|'installing'|'error'; currentVersion: string; version?: string; releaseNotes?: string; releaseDate?: string; progress?: number; error?: string; justUpdated?: boolean }>
+        state: () => Promise<UpdaterState>
         dismissUpdated: () => Promise<void>
         check: () => Promise<{ status: string; version?: string; publishedVersion?:string; message?: string }>
         download: () => Promise<{ success: boolean; error?: string }>
         install: (force?: boolean) => Promise<'busy'|'installing'|undefined>
-        onState: (cb: (state: { status: 'idle'|'available'|'downloading'|'downloaded'|'installing'|'error'; currentVersion: string; version?: string; releaseNotes?: string; releaseDate?: string; progress?: number; error?: string; justUpdated?: boolean }) => void) => () => void
+        onState: (cb: (state: UpdaterState) => void) => () => void
         onAvailable: (cb: (info: { version: string; releaseNotes: string; releaseDate: string }) => void) => () => void
         onProgress: (cb: (data: { percent: number }) => void) => () => void
         onDownloaded: (cb: (data: { path: string; version: string }) => void) => () => void

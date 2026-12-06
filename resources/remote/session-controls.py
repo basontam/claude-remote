@@ -245,7 +245,7 @@ def claude_process(pid, sid):
                     if flag in ("--session-id", "--resume", "-r") and value == sid:
                         if exe == "node" and not any("claude" in a for a in args[1:pos]):
                             continue
-                        if exe in ("claude-managed","run-managed-claude"):
+                        if exe in ("claude-managed", "run-managed-claude"):
                             wrapper = current
                             break
                         return current
@@ -261,10 +261,17 @@ def _client_proof_detail(req, target):
     fmt = "#{pid}:#{session_id}:#{session_created}|#{session_name}|#{client_pid}|#{pane_id}|#{client_tty}|#{client_activity}"
     rows = tmux("list-clients", "-t", target, "-F", fmt).splitlines()
     sid_lower = str(req.get("sid") or "").lower()
+    raw_priors = req.get("priorTokens")
+    self_tok_lower = str(req.get("token") or "").lower()
+    prior_tokens = {
+        tok.lower() for tok in (raw_priors[:12] if isinstance(raw_priors, list) else [])
+        if isinstance(tok, str) and re.fullmatch(r"[0-9a-fA-F-]{16,64}", tok) and tok.lower() != self_tok_lower
+    }
     matched_pane = None
     matched_pid = None
     matched_tty = ""
     peers = []
+    stale_self_ttys = []
     for row in rows:
         parts = row.split("|")
         if len(parts) < 4:
@@ -276,28 +283,44 @@ def _client_proof_detail(req, target):
         if identity != req["identity"] or name != req["session"]:
             continue
         is_self = False
-        if matched_pane is None:
-            try:
-                parent = Path("/proc", pid, "status").read_text().split("PPid:")[1].split()[0]
-                parent_args = arguments(parent)
-                ss_idx = next((i for i, a in enumerate(parent_args) if os.path.basename(a) == "serversync-session"), -1)
-                ss_tail = parent_args[ss_idx + 1:] if ss_idx >= 0 else []
+        is_stale_self = False
+        try:
+            parent = Path("/proc", pid, "status").read_text().split("PPid:")[1].split()[0]
+            parent_args = arguments(parent)
+            ss_idx = next((i for i, a in enumerate(parent_args) if os.path.basename(a) == "serversync-session"), -1)
+            ss_tail = parent_args[ss_idx + 1:] if ss_idx >= 0 else []
+            if matched_pane is None:
                 v1_match = (
                     (len(ss_tail) == 4 and ss_tail in (["attach", "managed", sid_lower, req["token"]], ["attach", "native", sid_lower, req["token"]]))
                     or (len(ss_tail) in (5, 6) and ss_tail[:4] in (["launch", "managed", sid_lower, req["token"]], ["launch", "native", sid_lower, req["token"]]))
                 )
                 is_self = ("serversync-client:" + req["token"] in parent_args) or v1_match
-            except (OSError, IndexError):
-                is_self = False
+            if not is_self and prior_tokens:
+                tok_val = ss_tail[3].lower() if (len(ss_tail) in (4, 5, 6) and ss_tail[0] in ("attach", "launch")
+                                                 and ss_tail[1] in ("managed", "native") and ss_tail[2].lower() == sid_lower) else ""
+                lowered_args = [a.lower() for a in parent_args]
+                if tok_val in prior_tokens or any(("serversync-client:" + t) in lowered_args for t in prior_tokens):
+                    is_stale_self = True
+        except (OSError, IndexError):
+            is_self = False
         if is_self:
             matched_pane = pane
             matched_pid = pid
             matched_tty = tty
+        elif is_stale_self:
+            if tty and re.fullmatch(r"/dev/(?:pts/\d+|tty[\w/-]+)", tty):
+                stale_self_ttys.append(tty)
         else:
             peers.append({"pid": pid, "tty": tty, "activity": activity})
     if matched_pane is None:
         raise NativeOnly("原终端连接已更换")
-    total = len(rows)
+    for stale_tty in stale_self_ttys:
+        if stale_tty != matched_tty:
+            try:
+                tmux("detach-client", "-t", stale_tty)
+            except (NativeOnly, OSError, subprocess.SubprocessError):
+                pass
+    total = 1 + len(peers)
     now = int(time.time())
     peer_idle_sec = None
     peers_quiet = total == 1
@@ -397,6 +420,95 @@ def read_samples(req):
     if not isinstance(hook, dict) or hook.get("sid") != sid:
         hook = {}
     return sample, hook
+
+
+def read_lifecycle_quota():
+    """读取受管宿主机实时额度快照（与桌面端 lifecycleQuota 校验规则一致，零额外往返）。"""
+    root = "/opt/claude-code/runtime/lifecycle/"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+    def read_file_json(name, limit):
+        try:
+            fd = os.open(root + name, flags)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                    return None
+                raw = stream.read(limit + 1)
+            if len(raw) <= limit:
+                return json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def parse_iso_sec(value):
+        if not isinstance(value, str) or len(value) > 40:
+            return None
+        try:
+            iso = value[:-1] + "+00:00" if value.endswith("Z") else value
+            # Python 3.8+ fromisoformat supports +00:00 and microseconds (strip nanoseconds if >6 digits)
+            iso = re.sub(r"(\.\d{6})\d+", r"\1", iso)
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                return None
+            return dt.timestamp()
+        except (ValueError, OverflowError):
+            return None
+
+    def check_ready(st):
+        if not isinstance(st, dict):
+            return None
+        if st.get("schema_version") != 1 or st.get("state") != "ready" or st.get("auth_ready") is not True:
+            return None
+        if parse_iso_sec(st.get("observed_at")) is None:
+            return None
+        binding = st.get("binding_sha256")
+        cid = st.get("container_id")
+        if (isinstance(binding, str) and re.fullmatch(r"[0-9a-fA-F]{64}", binding)
+                and isinstance(cid, str) and re.fullmatch(r"[0-9a-fA-F]{64}", cid)):
+            return (binding.lower(), cid.lower())
+        return None
+
+    before = check_ready(read_file_json("status.json", 8192))
+    raw = read_file_json("quota-status.json", 32768)
+    after = check_ready(read_file_json("status.json", 8192))
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1 or parse_iso_sec(raw.get("published_at")) is None:
+        return None
+    binding = raw.get("runtime_binding_sha256")
+    entry = raw.get("entry")
+    if (not isinstance(binding, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", binding)
+            or not isinstance(entry, dict) or entry.get("provider") != "claude"
+            or entry.get("source") != "claude_cli_usage" or entry.get("billing_mode") != "subscription"
+            or entry.get("status") != "available"):
+        return None
+    sampled_ts = parse_iso_sec(entry.get("observed_at"))
+    windows = entry.get("windows")
+    if sampled_ts is None or not isinstance(windows, list) or len(windows) > 16:
+        return None
+
+    def pick_win(kind, expected_mins):
+        matches = [w for w in windows if isinstance(w, dict) and w.get("kind") == kind]
+        if len(matches) != 1:
+            return None
+        w = matches[0]
+        used = w.get("used_percent")
+        resets_ts = parse_iso_sec(w.get("resets_at"))
+        if (w.get("duration_minutes") != expected_mins or w.get("status") != "available"
+                or type(used) not in (int, float) or not 0 <= used <= 100 or resets_ts is None):
+            return None
+        return {"used_pct": float(used), "resets_at": int(round(resets_ts))}
+
+    five_h = pick_win("five_hour", 300)
+    seven_d = pick_win("seven_day", 10080)
+    if not five_h and not seven_d:
+        return None
+    matched = bool(before and after and before[0] == binding.lower() and after[0] == binding.lower() and before[1] == after[1])
+    out = {"sampled_ts": sampled_ts, "matched": matched, "source": "服务器快照", "limits": {}}
+    if five_h:
+        out["limits"]["five_hour"] = five_h
+    if seven_d:
+        out["limits"]["seven_day"] = seven_d
+    return out
 
 
 def read_pending_approvals(req, now=None):
@@ -1108,18 +1220,45 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
               for line in controls)
           or (wrapped_control_tail and re.search(r"(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)", wrapped_control_tail, re.I))):
         state = "menu"
-    elif any(INTERRUPT_HINT.search(line.strip()) or
-             re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
-             for line in controls):
+    elif (any(INTERRUPT_HINT.search(line.strip()) or
+              re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
+              for line in controls)
+          or (wrapped_control_tail and INTERRUPT_HINT.search(wrapped_control_tail))):
         state = "busy"
     elif fenced:
         state = "idle" if x == 2 and prompt == "❯" else "draft"
     elif lines and ("Esc to " in lines[-1] or "Enter to " in lines[-1] or "Esc to " in wrapped_control_tail):
         state = "menu"
     result = {"phase": state}
+    bg_scan = list(controls) + (lines[max(0, y - 3):max(0, y - 1)] if fenced else []) + list(lines[-6:])
+    for row in bg_scan:
+        m = re.search(
+            r"\b(\d+)\s+(background\s+tasks?|background\s+agents?|local\s+agents?|agents?\s+running|shells?\s+running|tasks?\s+running|background\s+shells?)\b",
+            row,
+            re.I,
+        )
+        if m:
+            count = int(m[1])
+            kind = m[2].lower()
+            if count > 0:
+                if "agent" in kind:
+                    result["backgroundTasks"] = f"{count} 个后台子 Agent 运行中"
+                elif "shell" in kind:
+                    result["backgroundTasks"] = f"{count} 个后台命令运行中"
+                else:
+                    result["backgroundTasks"] = f"{count} 个后台任务运行中"
+                break
+    if "backgroundTasks" not in result:
+        for row in bg_scan:
+            if re.search(r"\b(?:stop\s+background\s+agents?|background\s+agents?\s+running)\b", row, re.I):
+                result["backgroundTasks"] = "后台子 Agent 运行中"
+                break
+            if re.search(r"\b(?:stop\s+background\s+tasks?|background\s+tasks?\s+running)\b", row, re.I):
+                result["backgroundTasks"] = "后台任务运行中"
+                break
     busy_empty = x == 2 and (prompt == "❯" or (
         styled is not None and y < len(styled) and dim_prompt_suggestion(styled[y], prompt)))
-    if (state == "busy" and fenced and re.fullmatch("─{5,}", lines[y-1].strip()) and busy_empty
+    if (state == "busy" and fenced and (expected_title is not None or re.fullmatch("─{5,}", lines[y-1].strip())) and busy_empty
             and any(INTERRUPT_HINT.search(line.strip()) for line in controls)
             and not any(re.fullmatch(r"\s*--\s*(?:NORMAL|VISUAL(?: LINE)?)\s*--\s*", line, re.I) for line in controls)):
         result["nativeInput"] = "busy"
@@ -1313,10 +1452,16 @@ def native_draft_matches(lines, cursor, text):
     top = next((i for i in range(y-1,-1,-1) if border(lines[i])), -1)
     if top < 0 or y+1 >= len(lines) or not border(lines[y+1]):
         return False
+    return native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True) and draft_echo_matches(lines, cursor, text, top)
+
+
+def draft_echo_matches(lines, cursor, text, top):
+    """Match the pasted text inside verified prompt borders, including wrapped rows."""
+    x, y = cursor
     if top+1 == y:
         collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines)?\]", lines[y])
         if collapsed and int(collapsed[1] or 0) == text.count("\n"):
-            return x == len(lines[y]) and native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True)
+            return x == len(lines[y])
     remaining = text
     for i in range(top+1, y+1):
         prefix = "❯ " if i == top+1 else "  "
@@ -1330,7 +1475,7 @@ def native_draft_matches(lines, cursor, text):
             remaining = remaining.lstrip(" ")[1:]
     width = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W","F") else 1
                 for ch in row)
-    return not remaining and x == width and native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True)
+    return not remaining and x == width
 
 
 def sample_time(sample, sid):
@@ -2470,8 +2615,12 @@ class Control:
             if view["phase"] != "approval":
                 view.update(phase="approval", canCycle=False)
                 view.pop("nativeInput", None)
-        return {"view": view, "sample": sample, "hook": hook, "exclusive": self.clients == 1,
-                "quotaStartedAt": int(getattr(self, "started", 0)) * 1000}
+        payload = {"view": view, "sample": sample, "hook": hook, "exclusive": self.clients == 1,
+                   "quotaStartedAt": int(getattr(self, "started", 0)) * 1000}
+        lifecycle_quota = read_lifecycle_quota()
+        if lifecycle_quota:
+            payload["lifecycleQuota"] = lifecycle_quota
+        return payload
 
     def attach_snapshot(self, reply, lines, view):
         if self.req.get("includeSnapshot") is not True:

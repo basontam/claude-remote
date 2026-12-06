@@ -94,6 +94,19 @@ export interface RemoteBinding {
   claudeSessionId?: string
   initialControls?: InitialControls
 }
+export interface RemoteBlockInstance {
+  pid: number
+  start?: string
+  status?: string | null
+  updatedAt?: number | null
+  canonical?: boolean
+  switched?: boolean
+  orphan?: boolean
+  detachedTmux?: boolean
+  quietClients?: boolean
+  attachedClients?: number
+  target?: { key: string; sid: string; win: string; pane: string; dead: string; name: string } | null
+}
 export interface RemoteStatus {
   phase: 'connecting' | 'connected' | 'waiting' | 'paused'
   reason?: string
@@ -102,6 +115,7 @@ export interface RemoteStatus {
   missingTmux?: true
   blockKind?: 'unmapped' | 'conflict' | 'uncertain'
   blockPids?: number[]
+  blockInstances?: RemoteBlockInstance[]
 }
 export function terminalReady(pane?:{ptyId:number|null;remote?:RemoteBinding;remoteStatus?:RemoteStatus}|null):boolean{
   if(!pane||pane.ptyId==null)return false

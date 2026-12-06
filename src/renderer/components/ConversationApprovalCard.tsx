@@ -48,11 +48,13 @@ export default function ConversationApprovalCard({ item, onRespond, onOpenTermin
   const [submitting, setSubmitting] = useState<ApprovalAction | null>(null)
   const [showDenyReason, setShowDenyReason] = useState(false)
   const [denyReason, setDenyReason] = useState('')
+  const [detailOpen, setDetailOpen] = useState(false)
   const [error, setError] = useState('')
 
   const summary = summarizeInput(item)
   const isQuestion = item.tool === 'AskUserQuestion'
   const canAlways = Array.isArray(item.permissionSuggestions) && item.permissionSuggestions.length > 0
+  const bodyCodeHeavy = Boolean(summary.body && (summary.body.length > 160 || summary.body.split('\n').length > 4 || /^\s*[\[{]/.test(summary.body)))
 
   async function trigger(action: ApprovalAction, reason?: string, switchToTerminal = true) {
     if (submitting) return
@@ -71,11 +73,19 @@ export default function ConversationApprovalCard({ item, onRespond, onOpenTermin
     <section className="chat-approval-card" role="region" aria-label="远端工具审批">
       <header className="chat-approval-head">
         <span className="chat-approval-badge">{item.tool}</span>
-        <strong>{summary.title}</strong>
         {item.cwd && <small title={item.cwd}>{item.cwd.split('/').filter(Boolean).pop() || item.cwd}</small>}
+        <button type="button" className="terminal-prompt-link" onClick={onOpenTerminal}>
+          查看终端
+        </button>
       </header>
+      <h3 className="chat-approval-title">{summary.title}</h3>
       {summary.path && <code className="chat-approval-path">{summary.path}</code>}
-      {summary.body && <pre className="chat-approval-body">{summary.body}</pre>}
+      {summary.body && (!bodyCodeHeavy || detailOpen) && <pre className="chat-approval-body">{summary.body}</pre>}
+      {bodyCodeHeavy && (
+        <button type="button" className="terminal-prompt-expand" onClick={() => setDetailOpen(v => !v)}>
+          {detailOpen ? '收起原始参数' : '查看原始参数详情'}
+        </button>
+      )}
       {summary.diff && (
         <pre className="chat-inline-diff chat-approval-diff">
           {summary.diff.map((line, i) => (
@@ -130,24 +140,7 @@ export default function ConversationApprovalCard({ item, onRespond, onOpenTermin
               />
             </div>
           )}
-          <div className="chat-approval-actions">
-            <button
-              type="button"
-              className="primary"
-              disabled={!!submitting}
-              onClick={() => void trigger('allow')}
-            >
-              {submitting === 'allow' ? '正在提交…' : item.tool === 'ExitPlanMode' ? '批准执行计划' : '允许'}
-            </button>
-            {canAlways && (
-              <button
-                type="button"
-                disabled={!!submitting}
-                onClick={() => void trigger('always_allow')}
-              >
-                {submitting === 'always_allow' ? '正在提交…' : '本会话允许'}
-              </button>
-            )}
+          <div className="chat-approval-actions chat-approval-equal-row">
             <button
               type="button"
               className="danger"
@@ -162,13 +155,22 @@ export default function ConversationApprovalCard({ item, onRespond, onOpenTermin
             >
               {submitting === 'deny' ? '正在拒绝…' : showDenyReason ? '确认拒绝' : '拒绝'}
             </button>
+            {canAlways && (
+              <button
+                type="button"
+                disabled={!!submitting}
+                onClick={() => void trigger('always_allow')}
+              >
+                {submitting === 'always_allow' ? '正在提交…' : '本会话允许'}
+              </button>
+            )}
             <button
               type="button"
-              className="ghost"
+              className="primary"
               disabled={!!submitting}
-              onClick={() => void trigger('fallback')}
+              onClick={() => void trigger('allow')}
             >
-              在终端处理
+              {submitting === 'allow' ? '正在提交…' : item.tool === 'ExitPlanMode' ? '批准执行计划' : '允许'}
             </button>
           </div>
         </>

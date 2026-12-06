@@ -307,3 +307,47 @@ test('主进程维护更新状态快照、支持强制重启参数与 --updated 
     rmSync(dir,{recursive:true,force:true})
   }
 })
+
+test('Windows 自动检测失败后 60 秒重试，成功更新 autoCheck 且手动检测不覆盖自动检查时间', async () => {
+  const dir = h.directory = mkdtempSync(join(tmpdir(), 'win-auto-check-'))
+  vi.useFakeTimers()
+  let offline = true
+  const version = '2.1.0'
+  const sha512 = createHash('sha512').update('installer').digest('base64')
+  const yml = [
+    `version: ${version}`,
+    'files:',
+    `  - url: Claude-Remote-${version}-x64-setup.exe`,
+    `    sha512: ${sha512}`,
+    '    size: 9',
+    `path: Claude-Remote-${version}-x64-setup.exe`,
+    `sha512: ${sha512}`,
+  ].join('\n')
+  const fetcher = vi.fn(async (url: string) => {
+    if (offline) throw new Error('offline')
+    return url.endsWith('latest.yml') ? new Response(yml) : Response.json({ body: 'Win fixes' })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const send = vi.fn()
+  const win = Object.assign(new EventEmitter(), { isDestroyed: () => false, webContents: { send } })
+  const state = () => h.handlers.get('updater:state')!()
+  try {
+    setupAutoUpdater(() => win as any, async () => true)
+    expect(state().autoCheck).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(state().autoCheck).toEqual({ completedAt: Date.now(), failed: true })
+    offline = false
+    await vi.advanceTimersByTimeAsync(60000)
+    const completedAt = Date.now()
+    expect(state()).toMatchObject({ autoCheck: { completedAt, failed: false }, status: 'available', version })
+    expect(send.mock.calls.some(([channel]) => channel === 'updater:available')).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    await h.handlers.get('updater:check')!()
+    expect(state().autoCheck.completedAt).toBe(completedAt)
+  } finally {
+    stopAutoUpdater()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

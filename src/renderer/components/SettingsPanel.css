@@ -74,3 +74,11 @@
   .settings-times { flex-wrap:wrap; justify-content:flex-end; }
 }
 
+.client-update-heading { padding:12px 0; color:var(--muted); font-size:13px; }
+.client-update-heading strong { display:block; color:var(--ink); font-size:15px; font-weight:600; }
+.client-update-heading [role=status] { display:block; margin-top:4px; overflow-wrap:anywhere; }
+.client-update-footer { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px; padding:10px 0; border-top:1px solid var(--edge); color:var(--muted); font-size:12px; }
+.client-update-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-inline-start:auto; }
+.client-update-actions button { white-space:nowrap; flex:none; min-height:28px; }
+.settings-control.client-update-actions .update-primary { background:var(--link); border-color:var(--link); color:var(--surface); }
+

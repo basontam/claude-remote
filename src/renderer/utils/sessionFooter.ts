@@ -188,13 +188,44 @@ export function isPromptFrame(top:string,bottom:string,cols:number):boolean {
   return bottom.length===cols && terminalTextWidth(top)===cols
 }
 
+const nativeStatusRow = /^(?:((?:opus|sonnet|haiku|fable)-\d+(?:-\d+)+(?:\[1m\])?)(?: · ctx (100|[1-9]?\d)%)?|ctx (100|[1-9]?\d)%)(?: · \$\d+\.\d{2})?(?: · 5h (?:100|[1-9]?\d)%)?$/i
+
+function promptFrameReader(term: Pick<Terminal,'buffer'|'rows'|'cols'>) {
+  const buf = term.buffer.active
+  let cols = term.cols
+  const row = (y:number, end=cols) =>
+    buf.getLine(buf.baseY+y)?.translateToString(true,0,end).trimEnd() ?? ''
+
+  function match(top:number,bottom:number):boolean {
+    const upper = row(top), lower = row(bottom)
+    const width = /^─{5,}/.exec(lower)?.[0].length
+    // tmux 可以比本地 xterm 窄。只有上下边框同宽、且框内有原生底栏作证时，
+    // 才按窗格的单元格列数裁切，避免右侧旧画面混入输入和状态。
+    if (width && width < term.cols) {
+      const paneTop = row(top,width)
+      const sameWidth = terminalTextWidth(paneTop) === width && !(paneTop === '─'.repeat(width) && upper[width] === '─')
+      if (sameWidth && isPromptFrame(paneTop,lower.slice(0,width),width)) {
+        for (let y=bottom+1; y<Math.min(term.rows,bottom+12); y++) {
+          const footer = row(y,width).trim()
+          if (shortcutHint.test(footer) || footerMode.test(footer) || nativeStatusRow.test(footer)) {
+            cols = width
+            return true
+          }
+        }
+      }
+    }
+    return isPromptFrame(upper,lower,term.cols)
+  }
+  return {row,match}
+}
+
 // tmux 重画时，外层终端光标可能停在状态栏最右列。只采纳同屏输入框下的原生状态栏。
 export function sessionFooter(term:Pick<Terminal,'buffer'|'rows'|'cols'>):SessionFooter|undefined {
   const buf=term.buffer.active
-  const row=(n:number)=>buf.getLine(buf.baseY+n)?.translateToString(true).trimEnd() || ''
+  const {row,match}=promptFrameReader(term)
   const framed=(n:number)=>{
     if(n<=0 || n+1>=term.rows || !row(n).startsWith('❯'))return false
-    return isPromptFrame(row(n-1),row(n+1),term.cols)
+    return match(n-1,n+1)
   }
   let y=buf.cursorY
   const parked=!framed(y)
@@ -231,7 +262,7 @@ export function sessionFooter(term:Pick<Terminal,'buffer'|'rows'|'cols'>):Sessio
     if(mode)seenModes.add(modes[mode[1].toLowerCase()])
     const effort=/\b(low|medium|high|xhigh|max) · \/effort$/.exec(text)
     if(effort)result.effort=effort[1]
-    const match=/^(?:((?:opus|sonnet|haiku|fable)-\d+(?:-\d+)+(?:\[1m\])?)(?: · ctx (100|[1-9]?\d)%)?|ctx (100|[1-9]?\d)%)(?: · \$\d+\.\d{2})?(?: · 5h (?:100|[1-9]?\d)%)?$/i.exec(text)
+    const match=nativeStatusRow.exec(text)
     if (!match) continue
     statusRows++
     if(match[1])result.model='claude-'+match[1]
@@ -261,10 +292,10 @@ const footerSevenDayPattern=/(?:^|·\s*|\s{2,})(?:7d|week)[:\s]+(100|[1-9]?\d)%(
 /** 从已验证的 Claude 提示框底栏提取终端显示的 5h / 7d 额度百分比，用作未安装中继时的即时镜像来源。 */
 export function readTerminalQuota(term:Pick<Terminal,'buffer'|'rows'|'cols'>):TerminalQuotaSample|undefined {
   const buf=term.buffer.active
-  const row=(n:number)=>buf.getLine(buf.baseY+n)?.translateToString(true).trimEnd() || ''
+  const {row,match}=promptFrameReader(term)
   const framed=(n:number)=>{
     if(n<=0 || n+1>=term.rows || !row(n).startsWith('❯'))return false
-    return isPromptFrame(row(n-1),row(n+1),term.cols)
+    return match(n-1,n+1)
   }
   let y=buf.cursorY
   if(!framed(y)){
@@ -329,13 +360,7 @@ export function steerSequenceForHint(hint: SendNowKeyHint | undefined, extendedK
  */
 export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 'cols'>): LocalTerminalInput {
   const buf = term.buffer.active
-  const row = (n: number) => buf.getLine(buf.baseY + n)?.translateToString(true).trimEnd() || ''
-  const isTopBorder = (n: number) => {
-    if (n < 0 || n >= term.rows) return false
-    const top = row(n)
-    return /^─{5,}$/.test(top) || (titledBorder.test(top) && terminalTextWidth(top) === term.cols)
-  }
-  const isBottomBorder = (n: number) => n > 0 && n < term.rows && /^─{5,}$/.test(row(n))
+  const {row,match} = promptFrameReader(term)
 
   // 从光标所在行向上查找最近的提示框（支持单行和多行草稿）
   let anchorY = buf.cursorY
@@ -345,10 +370,12 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
 
   const findBoxContaining = (y: number): [number, number] | undefined => {
     for (let t = y - 1; t >= Math.max(0, y - 12); t--) {
-      if (!isTopBorder(t)) continue
+      if (!row(t).startsWith('─────')) continue
       if (t + 1 >= term.rows || !row(t + 1).startsWith('❯')) continue
-      for (let b = Math.max(y + 1, t + 2); b < Math.min(term.rows, t + 16); b++) {
-        if (isBottomBorder(b) && isPromptFrame(row(t), row(b), term.cols)) {
+      for (let b = t + 2; b < Math.min(term.rows, t + 16); b++) {
+        if (!row(b).startsWith('─────')) continue
+        if (b <= y) break
+        if (match(t,b)) {
           return [t, b]
         }
       }
@@ -454,7 +481,7 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
     if (!sendNowHint) sendNowHint = parseSendNowKeyHint(raw)
     const mode = footerMode.exec(text)
     if (mode) seenModes.add(modes[mode[1].toLowerCase()])
-    const match = /^(?:((?:opus|sonnet|haiku|fable)-\d+(?:-\d+)+(?:\[1m\])?)(?: · ctx (100|[1-9]?\d)%)?|ctx (100|[1-9]?\d)%)(?: · \$\d+\.\d{2})?(?: · 5h (?:100|[1-9]?\d)%)?$/i.exec(text)
+    const match = nativeStatusRow.exec(text)
     if (match) statusRows++
   }
 

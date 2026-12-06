@@ -232,6 +232,37 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
     }finally{term.dispose()}
   })
 
+  it('tmux 窄窗格重绘时只读取两条边框以内的建议、草稿和底栏',async()=>{
+    const term=new Terminal({allowProposedApi:true,cols:105,rows:10})
+    const title='会话', width=85
+    const top='─'.repeat(width-7)+' '+title+' ─'
+    const hint='核对本月汇总表', model='fable-5-2 · ctx 0%'
+    const write=(s:string)=>new Promise<void>(resolve=>term.write(s,resolve))
+    try{
+      await write('\x1b[?1049h'+[top,'❯ \x1b[2m'+hint+'\x1b[0m','─'.repeat(width),model].join('\r\n'))
+      // 右边旧画面的普通字随着 tmux 重绘出现在不同行，不属于 Claude 窗格。
+      for(const [border,y] of [[top,2],['─'.repeat(width),2],[top,4],[top,2]] as const){
+        await write('\x1b[1;1H'+border)
+        await write('\x1b[2;86H\x1b[K\x1b[4;86H\x1b[K'+`\x1b[${y};86H`+'old output\x1b[2;3H')
+        expect(readTerminalInputState(term)).toMatchObject({phase:'idle',nativeInput:'idle',suggestionText:hint})
+        expect(readTerminalInputState(term).draftText).toBeUndefined()
+        expect(sessionFooter(term)).toMatchObject({phase:'idle',model:'claude-fable-5-2'})
+      }
+      // 在备用屏幕收窄 xterm 后，不可见的列仍留在底层 buffer line。
+      term.resize(width,10)
+      expect(term.buffer.active.getLine(1)?.translateToString(true)).toContain('old output')
+      expect(readTerminalInputState(term)).toMatchObject({phase:'idle',suggestionText:hint})
+      expect(sessionFooter(term)?.phase).toBe('idle')
+      await write('\x1b[2;3H'+hint+'\x1b[2;15H')
+      expect(readTerminalInputState(term)).toMatchObject({phase:'draft',draftText:hint})
+      expect(sessionFooter(term)?.phase).toBe('draft')
+      await write('\x1b[2;3H\x1b[2m'+hint+'\x1b[0m真输入\x1b[2;3H')
+      expect(readTerminalInputState(term)).toMatchObject({phase:'draft',draftText:hint+'真输入'})
+      await write('\x1b[5;1HEsc to deny\x1b[2;3H')
+      expect(readTerminalInputState(term).phase).toBe('approval')
+    }finally{term.dispose()}
+  })
+
   it('仅在确认 extendedKeys=true 时发 CSI-u Ctrl+Enter，否则回落到通用 Ctrl+X Ctrl+S',()=>{
     expect(steerSequenceForHint('ctrl+enter',true)).toBe('\x1b[13;5u')
     expect(steerSequenceForHint('ctrl+enter',false)).toBe('\x18\x13')

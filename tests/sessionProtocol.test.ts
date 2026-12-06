@@ -10,6 +10,8 @@ import {
   newSessionCommand,
   normalizeHostDirectory,
   reclaimCommand,
+  recommendConflictResolution,
+  resolveCommand,
   SESSION_ENTRY,
   versionCommand,
 } from '../src/main/sessionProtocol'
@@ -72,6 +74,29 @@ describe('共享会话协议 v1 命令构造与错误分类', () => {
     )
     expect(() => reclaimCommand('managed', sid, 1, '123')).toThrow()
     expect(() => reclaimCommand('managed', sid, 303, 'bad-start')).toThrow()
+
+    expect(resolveCommand('managed', sid.toUpperCase(), 101, [{ pid: 202, start: '999' }])).toBe(
+      `${SESSION_ENTRY} resolve 'managed' '${sid}' '101' '202:999'`,
+    )
+    expect(resolveCommand('managed', sid, 0, [{ pid: 101, start: '111' }, { pid: 202, start: '222' }])).toBe(
+      `${SESSION_ENTRY} resolve 'managed' '${sid}' '0' '101:111' '202:222'`,
+    )
+    expect(() => resolveCommand('managed', sid, 101, [{ pid: 101, start: '111' }])).toThrow()
+    expect(() => resolveCommand('managed', sid, 0, [])).toThrow()
+
+    const recBusy = recommendConflictResolution([
+      { pid: 101, status: 'busy', updatedAt: 1000, target: { key: 'k', sid: '$1', win: '@1', pane: '%1', dead: '0', name: canonical } },
+      { pid: 202, status: 'idle', updatedAt: 5000, target: null, switched: true },
+    ])
+    expect(recBusy.keepPid).toBe(101)
+    expect(recBusy.terminatePids).toEqual([202])
+
+    const recNewerSwitched = recommendConflictResolution([
+      { pid: 101, status: 'idle', updatedAt: 1000, target: { key: 'k', sid: '$1', win: '@1', pane: '%1', dead: '0', name: canonical } },
+      { pid: 202, status: 'idle', updatedAt: 5000, target: null, switched: true },
+    ])
+    expect(recNewerSwitched.keepPid).toBe(0)
+    expect(recNewerSwitched.terminatePids).toEqual([101, 202])
 
     const absent = classifyProtocolError('ServerSync: Session absent; PIDs []. No second Claude was started.')
     expect(absent.missingTmux).toBe(true)
@@ -369,7 +394,8 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
       36,
     )
     try {
-      const res = await client.reclaimAndContinue('/opt/claude-code/workspace')
+      client.status = { phase: 'paused', blockKind: 'unmapped', blockPids: [209104] }
+      const res = await client.reclaimAndContinue(209104, '/opt/claude-code/workspace')
       expect(res).toEqual({ ok: true })
       await vi.advanceTimersByTimeAsync(20)
       expect(client.status.phase).toBe('connected')
@@ -380,6 +406,23 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
     } finally {
       client.close()
       vi.useRealTimers()
+    }
+  })
+
+  it('确认后 PID 改变时要求重新确认，旧请求不会结束新进程', async () => {
+    const probe = vi.fn(async () => JSON.stringify({
+      state: 'unmapped', instances: [{ pid: 304, start: '201', target: null }], unidentified: [],
+    }))
+    const client = new RemoteAttach({ host: 'demo-host', session: canonical, claudeSessionId: sid },
+      { protocol: 'v1', probe, spawn: vi.fn() }, () => {}, () => {}, 120, 36)
+    try {
+      client.status = { phase: 'paused', blockKind: 'unmapped', blockPids: [303] }
+      expect((await client.reclaimAndContinue(303)).ok).toBe(false)
+      expect(client.status.blockPids).toEqual([304])
+      expect((await client.reclaimAndContinue(303)).ok).toBe(false)
+      expect(probe).toHaveBeenCalledTimes(1)
+    } finally {
+      client.close()
     }
   })
 
@@ -411,7 +454,8 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
       36,
     )
     try {
-      const res = await client.reclaimAndContinue('/opt/claude-code/workspace')
+      client.status = { phase: 'paused', blockKind: 'unmapped', blockPids: [209104] }
+      const res = await client.reclaimAndContinue(209104, '/opt/claude-code/workspace')
       expect(res.ok).toBe(false)
       expect(client.status.phase).toBe('paused')
       expect(client.status.blockKind).toBe('conflict')
@@ -496,6 +540,35 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
     }
   })
 
+  it('新建前的版本探测断线，重试后只创建一次原 UUID', async () => {
+    vi.useFakeTimers()
+    const offline = Object.assign(new Error('Connection timed out'), { code: 255 })
+    const hostVersion = vi.fn().mockRejectedValueOnce(offline)
+      .mockResolvedValue({ version: '1', supportsLaunch: true })
+    const spawn = vi.fn(() => ({
+      write: vi.fn(), resize: vi.fn(), kill: vi.fn(), onData: vi.fn(), onExit: vi.fn(),
+    }))
+    const client = new RemoteAttach({ host: 'demo-host', session: canonical, claudeSessionId: sid }, {
+      protocol: 'v1', hostVersion, probe: vi.fn().mockRejectedValue(offline), spawn,
+      hostConfirm: vi.fn(async () => ({ confirmed: true, identity, session: canonical })),
+    }, () => {}, () => {}, 120, 36, undefined, undefined, { title: '重试会话' })
+    try {
+      client.request()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(client.status.phase).toBe('waiting')
+      expect(spawn).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1800)
+      expect(client.status.phase).toBe('connected')
+      expect(spawn).toHaveBeenCalledTimes(1)
+      expect(spawn).toHaveBeenCalledWith(expect.arrayContaining([
+        launchCommand('managed', sid, client.status.clientToken!, '/opt/claude-code/workspace', '重试会话'),
+      ]), 120, 36)
+    } finally {
+      client.close()
+      vi.useRealTimers()
+    }
+  })
+
   it('远端不支持 launch 时，新建会话自动回退到 serversync-session new -> attach', async () => {
     vi.useFakeTimers()
     const probes: string[] = []
@@ -533,6 +606,67 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
       expect(client.status.phase).toBe('connected')
       expect(probes).toEqual([`${SESSION_ENTRY} new 'managed' '${sid}' '/opt/claude-code/workspace' '--name=旧版主机测试'`])
       expect(spawns[0]).toBe(`${SESSION_ENTRY} attach 'managed' '${sid}' '${client.status.clientToken}'`)
+    } finally {
+      client.close()
+      vi.useRealTimers()
+    }
+  })
+
+  it('resolveConflictAndContinue 支持先只读 inspect 刷新进程列表，再二次确认调用 resolve 并自动恢复连接', async () => {
+    vi.useFakeTimers()
+    const probes: string[] = []
+    let resolved = false
+    const conflictInspect = JSON.stringify({
+      state: 'conflict',
+      instances: [
+        { pid: 1001, start: '100', status: 'idle', updatedAt: 2000, canonical: true, target: { key: 'k', sid: '$9', win: '@9', pane: '%9', dead: '0', name: canonical } },
+        { pid: 2002, start: '200', status: 'idle', updatedAt: 1500, switched: true, detachedTmux: true, target: null },
+      ],
+      unidentified: [],
+    })
+    const deps: AttachDeps = {
+      protocol: 'v1',
+      probe: vi.fn(async (args) => {
+        const cmd = args.at(-1)!
+        probes.push(cmd)
+        if (cmd === `${SESSION_ENTRY} inspect 'managed' '${sid}'`) return conflictInspect
+        if (cmd === `${SESSION_ENTRY} resolve 'managed' '${sid}' '1001' '2002:200'`) {
+          resolved = true
+          return activeReport
+        }
+        if (cmd === `${SESSION_ENTRY} version`) return '1\n'
+        if (cmd.startsWith(`${SESSION_ENTRY} ensure `)) {
+          expect(resolved).toBe(true)
+          return activeReport
+        }
+        if (cmd.startsWith(`${SESSION_ENTRY} confirmed `)) return ''
+        if (cmd.includes('list-clients')) return `${identity}\t${canonical}\n`
+        throw Error('unexpected probe: ' + cmd)
+      }),
+      spawn: vi.fn(() => ({
+        write: vi.fn(), resize: vi.fn(), kill: vi.fn(), onData: vi.fn(), onExit: vi.fn(),
+      })),
+    }
+    const client = new RemoteAttach(
+      { host: 'demo-host', session: canonical, root: '/opt/claude-code/workspace', claudeSessionId: sid },
+      deps,
+      () => {},
+      () => {},
+      120,
+      36,
+    )
+    try {
+      client.status = { phase: 'paused', blockKind: 'conflict', blockPids: [1001, 2002] }
+      const prep = await client.resolveConflictAndContinue(-1, [], '/opt/claude-code/workspace')
+      expect(prep).toEqual({ ok: true })
+      expect(client.status.phase).toBe('paused')
+      expect(client.status.blockInstances).toHaveLength(2)
+
+      const res = await client.resolveConflictAndContinue(1001, [2002], '/opt/claude-code/workspace')
+      expect(res).toEqual({ ok: true })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(client.status.phase).toBe('connected')
+      expect(probes).toContain(`${SESSION_ENTRY} resolve 'managed' '${sid}' '1001' '2002:200'`)
     } finally {
       client.close()
       vi.useRealTimers()

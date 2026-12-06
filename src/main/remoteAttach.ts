@@ -19,6 +19,7 @@ import {
   parseEnsureReport,
   PROTOCOL_VERSION,
   reclaimCommand,
+  resolveCommand,
   versionCommand,
 } from './sessionProtocol'
 
@@ -354,7 +355,7 @@ export class RemoteAttach {
     phase: RemoteStatus['phase'],
     reason?: string,
     missingTmux = false,
-    block?: { blockKind?: RemoteStatus['blockKind']; blockPids?: number[] },
+    block?: { blockKind?: RemoteStatus['blockKind']; blockPids?: number[]; blockInstances?: RemoteStatus['blockInstances'] },
   ) {
     this.status = {
       phase,
@@ -364,8 +365,22 @@ export class RemoteAttach {
       ...(missingTmux ? { missingTmux: true } : {}),
       ...(block?.blockKind ? { blockKind: block.blockKind } : {}),
       ...(block?.blockPids?.length ? { blockPids: block.blockPids } : {}),
+      ...(block?.blockInstances?.length ? { blockInstances: block.blockInstances } : {}),
     }
     this.update(this.status)
+  }
+  /** 仅限只读查询当前会话远端进程状态（用于冲突/外部忙碌旁观态自动检测空闲接管）。 */
+  async inspectSession(): Promise<ReturnType<typeof parseEnsureReport> | undefined> {
+    if (this.stopped || !this.usesProtocolV1() || !this.target.claudeSessionId) return undefined
+    try {
+      const out = await this.deps.probe(
+        [...sshArgs(this.target.host, false), inspectCommand('managed', this.target.claudeSessionId.toLowerCase())],
+        this.lifetime.signal,
+      )
+      return parseEnsureReport(out)
+    } catch {
+      return undefined
+    }
   }
   /** 仅限用户手动点击「继续 / 恢复」时调用：先非交互 ensure，成功后再 attach + confirmed。 */
   requestContinue(hostDirectory?: string) {
@@ -376,7 +391,7 @@ export class RemoteAttach {
     this.request(true)
   }
   /** 仅限用户在界面显式二次确认后调用：核验 (uuid, pid, start) 后向残留 unmapped 进程发 SIGTERM 并继续恢复。 */
-  async reclaimAndContinue(hostDirectory?: string): Promise<{ ok: boolean; error?: string }> {
+  async reclaimAndContinue(expectedPid: number, hostDirectory?: string): Promise<{ ok: boolean; error?: string }> {
     if (this.stopped || this.proc || this.resolving || !this.usesProtocolV1()) {
       return { ok: false, error: '当前连接状态不可执行接管' }
     }
@@ -384,6 +399,10 @@ export class RemoteAttach {
     const runtime = 'managed' as const
     const dir = hostDirectory || this.target.attachmentRoot || this.target.root || DEFAULT_MANAGED_ROOT
     const prevPids = this.status.blockPids
+    if (this.status.phase !== 'paused' || this.status.blockKind !== 'unmapped' ||
+        !Number.isSafeInteger(expectedPid) || expectedPid <= 1 || prevPids?.length !== 1 || prevPids[0] !== expectedPid) {
+      return { ok: false, error: '会话状态已变化，请重新检测并确认进程' }
+    }
     let shouldContinue = false
     this.resolving = true
     this.state('connecting', '正在核对远端残留进程…')
@@ -405,6 +424,16 @@ export class RemoteAttach {
         return { ok: false, error: failure.reason }
       }
       const inst = report.instances[0]
+      if (inst.ambiguous || report.unidentified?.length || inst.target) {
+        const msg = '远端进程的会话身份无法唯一核验，已停止接管'
+        this.state('paused', msg, false, { blockKind: 'uncertain', blockPids: [inst.pid] })
+        return { ok: false, error: msg }
+      }
+      if (inst.pid !== expectedPid) {
+        const msg = '远端进程已变化，请核对新的 PID 后重新确认'
+        this.state('paused', msg, false, { blockKind: 'unmapped', blockPids: [inst.pid] })
+        return { ok: false, error: msg }
+      }
       if (!inst.start) {
         const msg = '远端未返回可核验的进程启动标识，已停止接管'
         this.state('paused', msg, false, { blockKind: 'unmapped', blockPids: [inst.pid] })
@@ -425,6 +454,122 @@ export class RemoteAttach {
         ? '远端 /usr/local/bin/serversync-session 版本较旧，暂不支持在线接管（请先更新远端脚本或手动退出该进程）'
         : classifyProtocolError(text, killed ? 255 : code).reason
       this.state('paused', msg, false, { blockKind: 'unmapped', blockPids: prevPids })
+      return { ok: false, error: msg }
+    } finally {
+      this.resolving = false
+      if (shouldContinue && !this.stopped) this.requestContinue(dir)
+    }
+  }
+  /**
+   * 多 PID 冲突/未映射接管：
+   * - keepPid === -1 时仅只读 inspect 刷新每个 PID 的实时活跃状态（busy/idle/canonical/updatedAt）供界面二次确认；
+   * - keepPid >= 0 且传入显式 terminatePids 时，先 inspect 核对全部 (pid, start) 再调用 serversync-session resolve 优雅清理并自动接回。
+   */
+  async resolveConflictAndContinue(
+    keepPid: number,
+    terminatePids: number[],
+    hostDirectory?: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (this.stopped || this.proc || this.resolving || !this.usesProtocolV1()) {
+      return { ok: false, error: '当前连接状态不可执行冲突处理' }
+    }
+    const id = this.target.claudeSessionId!.toLowerCase()
+    const runtime = 'managed' as const
+    const dir = hostDirectory || this.target.attachmentRoot || this.target.root || DEFAULT_MANAGED_ROOT
+    const prevKind = this.status.blockKind
+    const prevPids = this.status.blockPids
+    const prevInstances = this.status.blockInstances
+    if (this.status.phase !== 'paused' || (prevKind !== 'conflict' && prevKind !== 'unmapped')) {
+      return { ok: false, error: '会话状态已变化，请重新检测进程状态' }
+    }
+    const inspectOnly = keepPid === -1
+    if (!inspectOnly) {
+      if (!Number.isSafeInteger(keepPid) || keepPid < 0 || keepPid === 1 || !Array.isArray(terminatePids) || !terminatePids.length) {
+        return { ok: false, error: '无效的冲突处理参数' }
+      }
+      if (terminatePids.some(p => !Number.isSafeInteger(p) || p <= 1 || (keepPid > 0 && p === keepPid))) {
+        return { ok: false, error: '待清理 PID 列表无效' }
+      }
+    }
+    let shouldContinue = false
+    this.resolving = true
+    this.state('connecting', inspectOnly ? '正在核对远端冲突进程详情…' : '正在核对并清理冲突进程…')
+    try {
+      const inspectOut = await this.deps.probe(
+        [...sshArgs(this.target.host, false), inspectCommand(runtime, id)],
+        this.lifetime.signal,
+      )
+      if (this.stopped) return { ok: false, error: '连接已关闭' }
+      const report = parseEnsureReport(inspectOut)
+      if (report.state === 'active' || report.state === 'absent') {
+        shouldContinue = true
+        return { ok: true }
+      }
+      const pids = [...report.instances.map(i => i.pid), ...(report.unidentified ?? [])]
+      const failure = classifyProtocolError(`Session ${report.state}; PIDs ${JSON.stringify(pids)}`)
+      if (inspectOnly) {
+        this.state('paused', failure.reason, failure.missingTmux, {
+          blockKind: failure.blockKind,
+          blockPids: failure.blockPids,
+          blockInstances: report.instances,
+        })
+        return { ok: true }
+      }
+      if ((report.state !== 'conflict' && report.state !== 'unmapped') || report.unidentified?.length) {
+        this.state('paused', failure.reason, failure.missingTmux, {
+          blockKind: failure.blockKind,
+          blockPids: failure.blockPids,
+          blockInstances: report.instances,
+        })
+        return { ok: false, error: failure.reason }
+      }
+      if (keepPid > 0 && !report.instances.some(i => i.pid === keepPid)) {
+        const msg = `拟保留的主进程 PID ${keepPid} 已变化，请重新核对进程列表`
+        this.state('paused', msg, false, {
+          blockKind: report.state,
+          blockPids: pids,
+          blockInstances: report.instances,
+        })
+        return { ok: false, error: msg }
+      }
+      const targets: Array<{ pid: number; start: string }> = []
+      for (const pid of terminatePids) {
+        const inst = report.instances.find(i => i.pid === pid)
+        if (!inst || !inst.start) {
+          const msg = `远端进程 PID ${pid} 已变化或缺少启动标识，请重新核对后确认`
+          this.state('paused', msg, false, {
+            blockKind: report.state,
+            blockPids: pids,
+            blockInstances: report.instances,
+          })
+          return { ok: false, error: msg }
+        }
+        if (inst.ambiguous) {
+          const msg = `远端进程 PID ${pid} 身份不唯一，已停止清理`
+          this.state('paused', msg, false, {
+            blockKind: 'uncertain',
+            blockPids: pids,
+            blockInstances: report.instances,
+          })
+          return { ok: false, error: msg }
+        }
+        targets.push({ pid: inst.pid, start: inst.start })
+      }
+      this.state('connecting', `正在向冲突进程 PID ${targets.map(t => t.pid).join(', ')} 发送优雅退出信号…`)
+      await this.deps.probe(
+        [...sshArgs(this.target.host, false), resolveCommand(runtime, id, keepPid, targets)],
+        this.lifetime.signal,
+      )
+      if (this.stopped) return { ok: false, error: '连接已关闭' }
+      shouldContinue = true
+      return { ok: true }
+    } catch (e) {
+      if (this.stopped) return { ok: false, error: '连接已关闭' }
+      const { text, code, killed } = errorDiagnostic(e)
+      const msg = /Invalid session command/i.test(text)
+        ? '远端 /usr/local/bin/serversync-session 版本较旧，暂不支持在线处理多进程冲突（请先更新远端脚本）'
+        : classifyProtocolError(text, killed ? 255 : code).reason
+      this.state('paused', msg, false, { blockKind: prevKind, blockPids: prevPids, blockInstances: prevInstances })
       return { ok: false, error: msg }
     } finally {
       this.resolving = false
@@ -484,11 +629,10 @@ export class RemoteAttach {
   }
   private async connectV1(token: string) {
     const id = this.target.claudeSessionId!.toLowerCase()
-    // 显式手动「继续」的 ensureDir 与新建会话的 freshLaunch 均仅消费一次；断网自动重连绝不再次调用 ensure / launch / new。
+    // 只读能力探测可重试。创建请求一旦发出，重连只接回同一 UUID。
     const ensureDir = this.pendingEnsureDir
     const freshLaunch = this.pendingFreshLaunch
     this.pendingEnsureDir = undefined
-    this.pendingFreshLaunch = undefined
     this.first = undefined
     const runtime = 'managed' as const
     let supportsLaunch = false
@@ -547,6 +691,7 @@ export class RemoteAttach {
           return
         }
         try {
+          this.pendingFreshLaunch = undefined
           const newOut = await this.deps.probe(
             [...sshArgs(this.target.host, false), cmd],
             this.lifetime.signal,
@@ -556,7 +701,7 @@ export class RemoteAttach {
           if (report.state !== 'active') {
             const pids = [...report.instances.map(i => i.pid), ...(report.unidentified ?? [])]
             const failure = classifyProtocolError(`Session ${report.state}; PIDs ${JSON.stringify(pids)}`)
-            this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
+            this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids, blockInstances: report.instances })
             return
           }
         } catch (e) {
@@ -575,27 +720,65 @@ export class RemoteAttach {
           this.state('paused', err instanceof Error ? err.message : String(err))
           return
         }
-        try {
-          const ensureOut = await this.deps.probe(
-            [...sshArgs(this.target.host, false), cmd],
-            this.lifetime.signal,
-          )
-          if (this.stopped) return
-          const report = parseEnsureReport(ensureOut)
-          if (report.state !== 'active') {
+        let ensureOk = false
+        for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
+          try {
+            const ensureOut = await this.deps.probe(
+              [...sshArgs(this.target.host, false), cmd],
+              this.lifetime.signal,
+            )
+            if (this.stopped) return
+            const report = parseEnsureReport(ensureOut)
+            const canonicalActive =
+              report.state === 'active' &&
+              report.instances.length === 1 &&
+              (!report.unidentified?.length || report.instances[0].canonical === true)
+            if (canonicalActive) {
+              ensureOk = true
+              break
+            }
+            if (ensureAttempt === 0) {
+              const inspected = await this.inspectSession()
+              if (this.stopped) return
+              if (
+                inspected &&
+                inspected.state === 'active' &&
+                inspected.instances.length === 1 &&
+                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
+              ) {
+                const alive = await sleepAbortable(220, this.lifetime.signal)
+                if (!alive || this.stopped) return
+                continue
+              }
+            }
             const pids = [...report.instances.map(i => i.pid), ...(report.unidentified ?? [])]
             const failure = classifyProtocolError(`Session ${report.state}; PIDs ${JSON.stringify(pids)}`)
-            this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
+            this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids, blockInstances: report.instances })
+            return
+          } catch (e) {
+            if (this.stopped) return
+            const { text, code, killed } = errorDiagnostic(e)
+            const failure = classifyProtocolError(text, killed ? 255 : code)
+            if (ensureAttempt === 0 && (failure.blockKind === 'uncertain' || failure.blockKind === 'conflict' || failure.blockKind === 'unmapped')) {
+              const inspected = await this.inspectSession()
+              if (this.stopped) return
+              if (
+                inspected &&
+                inspected.state === 'active' &&
+                inspected.instances.length === 1 &&
+                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
+              ) {
+                const alive = await sleepAbortable(220, this.lifetime.signal)
+                if (!alive || this.stopped) return
+                continue
+              }
+            }
+            if (failure.transient) this.lost(255, text || 'Connection timed out')
+            else this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
             return
           }
-        } catch (e) {
-          if (this.stopped) return
-          const { text, code, killed } = errorDiagnostic(e)
-          const failure = classifyProtocolError(text, killed ? 255 : code)
-          if (failure.transient) this.lost(255, text || 'Connection timed out')
-          else this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
-          return
         }
+        if (!ensureOk) return
       }
     } finally {
       this.resolving = false
@@ -625,6 +808,7 @@ export class RemoteAttach {
       this.state('paused', '无法启动 OpenSSH')
       return
     }
+    this.pendingFreshLaunch = undefined
     this.proc = proc
     const check = (this.check = new AbortController())
     let diagnostic = ''

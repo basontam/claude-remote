@@ -11,8 +11,9 @@ vi.mock('electron',async()=>{
     destroy=vi.fn()
     constructor(){super();tracker.tray=this}
   }
-  return {Tray,Menu:{buildFromTemplate:(items:unknown)=>items},app:{isPackaged:false,getName:()=> 'Claude Remote'},nativeImage:{createFromPath:()=>({isEmpty:()=>false})}}
+  return {Tray,Menu:{buildFromTemplate:(items:unknown[])=>Object.assign(new EventEmitter(),{items})},app:{isPackaged:false,getName:()=> 'Claude Remote'},nativeImage:{createFromPath:()=>({isEmpty:()=>false})}}
 })
+vi.mock('../src/main/floatingBall',()=>({applyBallSettingsFromConfig:vi.fn(),setFloatingBallVisible:vi.fn()}))
 vi.mock('../src/main/config',()=>({loadConfig:()=>({}),saveConfig:vi.fn()}))
 import {createTray,destroyTray} from '../src/main/tray'
 
@@ -23,7 +24,7 @@ it('托盘左键恢复并聚焦主窗，右键单独打开菜单',()=>{
   const tray=tracker.tray
   expect(tray).toBeInstanceOf(EventEmitter)
   expect(tray.setToolTip).toHaveBeenCalledWith('Claude Remote')
-  expect(tray.setContextMenu.mock.lastCall[0][0].label).toBe('显示 Claude Remote')
+  expect(tray.setContextMenu.mock.lastCall[0].items[0].label).toBe('显示 Claude Remote')
   tray.emit('click')
   expect(win.restore).toHaveBeenCalledOnce()
   expect(win.show).toHaveBeenCalledOnce()

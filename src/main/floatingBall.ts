@@ -72,29 +72,23 @@ export function pushBallEvent(evt: NewNotification): number {
   const cfg = loadConfig()
   if (settings.dndActiveNow || !cfg.enableNotifications) return event.id
   const openMain = () => {
-    const target = noticeHost?.()
-    if (!target || target.isDestroyed()) return false
+    const main = noticeHost?.()
+    if (!main || main.isDestroyed()) return
     markNotificationRead(event.id)
-    if (target.isMinimized()) target.restore()
-    target.show()
-    target.focus()
-    target.webContents.send('notify:open', event)
-    return true
+    if (main.isMinimized()) main.restore()
+    main.show()
+    main.focus()
+    main.webContents.send('notify:open', event)
   }
   const open = () => {
-    if (userHiddenBall && openMain()) return
-    if (!floatingBallWin || floatingBallWin.isDestroyed()) return
-    showFloatingBall()
+    if (!floatingBallWin?.isVisible()) { openMain(); return }
     floatingBallWin.focus()
     floatingBallWin.webContents.send('ball:detail', event)
   }
   const main = noticeHost?.()
   if (main?.isVisible() && !main.isMinimized()) showAppNotice(main, { event, dark: settings.dark }, open)
   if (!main?.isVisible() || main.isMinimized() || (!main.isFocused() && !floatingBallWin?.isFocused())) {
-    showToast(event.title, event.detail || '', () => {
-      if (event.approvalId && !userHiddenBall) { open(); return }
-      if (!openMain()) open()
-    }, !cfg.notificationSound)
+    showToast(event.title, event.detail || '', event.approvalId ? open : openMain, !cfg.notificationSound)
   }
   return event.id
 }
@@ -116,18 +110,12 @@ function broadcastBallVisibility(visible: boolean): void {
 }
 
 function applyBallVisibility(visible: boolean, persist: boolean): void {
+  if (persist) {
+    saveConfig({ ballVisible: visible })
+    visible = loadConfig().ballVisible !== false
+  }
   const changed = userHiddenBall === visible
   userHiddenBall = !visible
-  if (persist) {
-    try {
-      const cfg = loadConfig()
-      if ((cfg.ballVisible !== false) !== visible) {
-        saveConfig({ ballVisible: visible })
-      }
-    } catch (e) {
-      console.warn('[FloatingBall] failed to persist visibility:', e)
-    }
-  }
   if (floatingBallWin && !floatingBallWin.isDestroyed()) {
     try {
       if (visible) {
@@ -140,6 +128,11 @@ function applyBallVisibility(visible: boolean, persist: boolean): void {
     } catch {}
   }
   if (changed || persist) broadcastBallVisibility(visible)
+}
+
+export function setFloatingBallVisible(visible: boolean): boolean {
+  applyBallVisibility(visible, true)
+  return !userHiddenBall
 }
 
 export function isFloatingBallVisible(): boolean {
@@ -269,7 +262,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
         freeShape = key
       }
     }
-    win.webContents.send('ball:layout', { x: ball.x, y: ball.y, region })
+    win.webContents.send('ball:layout', { x: ball.x, y: ball.y, size: ballPx, region })
   }
 
   function snap(cursor?: Electron.Point) {
@@ -368,9 +361,12 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
     }
   })
 
-  // 隐藏悬浮球（渲染端右键菜单外的 IPC 入口，如设置面板）
-  ipcMain.handle('floatingBall:hide', () => {
-    hideFloatingBall()
+  ipcMain.handle('floatingBall:setVisible', (event, visible: boolean) => {
+    if (event.sender !== getMainWindow()?.webContents || typeof visible !== 'boolean') return
+    return setFloatingBallVisible(visible)
+  })
+  ipcMain.handle('floatingBall:hide', event => {
+    if (event.sender === win.webContents) setFloatingBallVisible(false)
   })
 
   ipcMain.handle('floatingBall:resize', (e, expanded: boolean, size?: { w: number; h: number }) => {
@@ -521,7 +517,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
 
   ipcMain.handle('ball:showSources', e => {
     if (e.sender !== win.webContents) return
-    showFloatingBall()
+    if (!win.isVisible()) return
     win.focus()
   })
   ipcMain.handle('ball:getSettings', () => readBallSettings())
@@ -597,7 +593,7 @@ export function createFloatingBall(getMainWindow: () => BrowserWindow | null) {
       { type: 'separator' },
       {
         label: '隐藏悬浮球',
-        click: () => hideFloatingBall(),
+        click: () => setFloatingBallVisible(false),
       },
     ]
     Menu.buildFromTemplate(template).popup({ window: floatingBallWin })
@@ -875,6 +871,7 @@ export function destroyFloatingBall() {
   }
   // 先移除 IPC handlers 防止退出时 renderer 还在调用
   ipcMain.removeHandler('floatingBall:focusMain')
+  ipcMain.removeHandler('floatingBall:setVisible')
   ipcMain.removeHandler('floatingBall:hide')
   ipcMain.removeHandler('floatingBall:resize')
   ipcMain.removeHandler('floatingBall:dismissToMain')
@@ -894,7 +891,7 @@ export function destroyFloatingBall() {
   ipcMain.removeHandler('ball:setSetting')
   ipcMain.removeHandler('ball:showMenu')
   if (floatingBallWin && !floatingBallWin.isDestroyed()) {
-    floatingBallWin.close()
+    floatingBallWin.destroy()
   }
   floatingBallWin = null
 }

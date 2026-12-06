@@ -4,7 +4,7 @@ import {unified} from 'unified'
 import remarkParse from 'remark-parse'
 import gfm from 'remark-gfm'
 import type {Nodes} from 'mdast'
-import {implicitValue} from '../utils/implicitPath'
+import {implicitValue,isCommandWithArgs} from '../utils/implicitPath'
 let copied: {host:string;path:string}|undefined
 export async function copyRemoteReference(host:string,path:string){
   await window.ttmux.copyText(path)
@@ -248,7 +248,7 @@ export function deliveryMessage(value:string,cwd:string,root:string) {
       return
     }
     if(node.type==='inlineCode'){
-      if(!looksLikePath(node.value)||implicitValue(node.value))return
+      if(!looksLikePath(node.value)||implicitValue(node.value)||isCommandWithArgs(node.value))return
       const ref=add(node.value),existing=resolveReference(node.value,renderCwd,root)??resolveSiblingReference(node.value,root)
       if(ref?.root!==existing?.root || ref?.path!==existing?.path || ref?.line!==existing?.line)
         edits.push({start,end,text:'['+label(node.value)+']('+link(ref)+')'})
