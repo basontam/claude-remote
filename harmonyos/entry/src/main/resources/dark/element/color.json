@@ -5,6 +5,10 @@
       "value": "#83b9ee"
     },
     {
+      "name": "launch_bg",
+      "value": "#000000"
+    },
+    {
       "name": "conversation_surface",
       "value": "#191919"
     },

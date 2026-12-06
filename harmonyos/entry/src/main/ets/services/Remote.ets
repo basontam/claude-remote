@@ -17,6 +17,7 @@ import asset from '@ohos.security.asset';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { request } from 'libremote.so';
+import { appLog } from './AppLog';
 
 const CONFIG = '/opt/claude-code/home/.claude';
 export const WORKSPACE = '/opt/claude-code/workspace';
@@ -47,21 +48,34 @@ export interface Identity { id: string; publicKey: string }
 export interface Session { revision?:string; unchanged?:boolean; id: string; summary: string; cwd: string; conversationExcerpt?: string; hasConversation?: boolean; mtime?: number }
 export interface Approval { id: string; tool: string; toolInput: Object }
 export interface FileItem { name: string; kind: string; size: number }
+export interface ExistsBatchItem { key: string; paths: string[]; name: string }
+interface ExistsBatchReply { exists?: Record<string, boolean> }
 export interface Files { entries: FileItem[]; more: boolean }
 export interface FilePreview { text?: string; image?: string; error?: string }
 interface Uploaded {name:string;bytes:number;sha256:string}
 interface FileStat { size:number; version:string }
-interface Meter { used_pct?: number }
+interface Meter { used_pct?: number; resets_at?: number }
 interface Limits { five_hour?: Meter; seven_day?: Meter }
+export interface LifecycleQuota { sampled_ts?: number; matched?: boolean; source?: string; limits?: Limits }
 interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
 interface Hook { kind?: string }
 export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string }
-export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
+export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
 export interface Menu { choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
 interface Envelope { ok: boolean; data: ControlData }
 export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
 export function validateMessage(text:string):void {
   if (!text.trim() || text.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw Error('消息为空、过长或含控制字符');
+}
+
+export function isSshTransportError(msg: string): boolean {
+  if (!msg) return false;
+  return /SSH|断开|已结束|已切换|已更换|读取中断|写入中断|远端命令超时|Socket|disconnected|Timeout|timed out|reset|refused|unreachable|EOF|Broken pipe|Channel|Write failed|Connection|screen lock|无法分配 SSH/i.test(msg);
+}
+
+export function isPreSendDropError(msg: string): boolean {
+  if (!msg) return false;
+  return /^(SSH 已断开|SSH 连接已更换或已断开|请先连接远端主机)$/.test(msg.trim());
 }
 
 export function writablePrompt(view: Screen | undefined, exclusive: boolean): boolean {
@@ -93,7 +107,7 @@ function buildConflictFromReport(s: Session, report: EnsureReport, fallbackReaso
 function requireActiveReport(raw:string):EnsureReport {
   const report=parseEnsureReport(raw);
   if (!Array.isArray(report.instances)) throw Error('远端会话报告缺少进程列表');
-  if (report.state==='active' && report.instances.length===1 && !report.unidentified?.length) return report;
+  if (report.state==='active' && report.instances.length===1 && (!report.unidentified?.length || report.instances[0].canonical === true)) return report;
   const pids=report.instances.map((item) => item.pid).concat(report.unidentified || []);
   const state=report.instances.length>1 ? 'conflict' : report.state==='active' ? 'uncertain' : report.state;
   throw Error(classifyProtocolError('Session '+state+'; PIDs '+JSON.stringify(pids)).reason);
@@ -102,6 +116,9 @@ function requireActiveReport(raw:string):EnsureReport {
 function applyHook(data: ControlData): void {
   const kind = data.hook?.kind;
   if (data.view && kind && ['prompt','pre_tool','post_tool','approval'].includes(kind)) {
+    if (kind !== 'approval' && data.view.phase === 'idle' && data.view.nativeInput === 'idle') {
+      return;
+    }
     data.view.phase = kind === 'approval' ? 'approval' : 'busy';
   }
 }
@@ -125,29 +142,55 @@ export class Remote {
   controls: string = '';
   private catalogProgram:string='';
   private transcriptProgram:string='';
+  private workspaceReadProgram:string='';
   private catalogRows:Map<string,Session>=new Map();
+  private verifiedProtocolOwner:string='';
+  private priorTokensBySid:Map<string,string[]>=new Map();
+  private keySecretCache:Map<string,string>=new Map();
 
   constructor(ctx: common.UIAbilityContext) {
     this.context = ctx;
     this.store = preferences.getPreferencesSync(ctx, { name: 'claude_remote' });
+    appLog.init(ctx);
   }
   get(key: string): string { return this.store.getSync(key, '') as string; }
   async save(key: string, value: string): Promise<void> { this.store.putSync(key, value); await this.store.flush(); }
   async raw(name: string): Promise<string> { return this.decoder.decodeToString(await this.context.resourceManager.getRawFileContent(name)); }
   async keySecret(id: string, create: boolean): Promise<string> {
+    if (!create) {
+      const cached = this.keySecretCache.get(id);
+      if (cached) return cached;
+    }
     const attrs: asset.AssetMap = new Map();
     attrs.set(asset.Tag.ALIAS, this.encoder.encodeInto('claude-remote-' + id));
     if (create) {
       const pass = util.generateRandomUUID() + util.generateRandomUUID();
       attrs.set(asset.Tag.SECRET, this.encoder.encodeInto(pass));
-      attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+      attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
       await asset.add(attrs);
+      this.keySecretCache.set(id, pass);
       return pass;
     }
     attrs.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
-    const rows = await asset.query(attrs);
-    if (!rows.length) throw Error('设备密钥的解锁凭据不可用');
-    return this.decoder.decodeToString(rows[0].get(asset.Tag.SECRET) as Uint8Array);
+    let lastErr: Error | undefined = undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const rows = await asset.query(attrs);
+        if (!rows.length) throw Error('设备密钥的解锁凭据不可用');
+        const secret = this.decoder.decodeToString(rows[0].get(asset.Tag.SECRET) as Uint8Array);
+        this.keySecretCache.set(id, secret);
+        return secret;
+      } catch (e) {
+        const err = e as Error;
+        lastErr = err;
+        if (/screen lock/i.test(err.message || '') && attempt < 2) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 450));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr || Error('设备密钥的解锁凭据不可用');
   }
   async makeKey(algorithm: string, importing: boolean, password: string): Promise<Identity> {
     let pem = '';
@@ -188,6 +231,7 @@ export class Remote {
   async probe(h: Host): Promise<string> { return request('probe', this.endpoint(h)); }
   async authorize(h: Host, key: Identity, password: string): Promise<void> { await request('authorize', this.endpoint(h).concat([h.pin, password, key.publicKey])); }
   async connect(h: Host, key: Identity, preserveCursor: boolean = false): Promise<void> {
+    const t0 = Date.now();
     const prevSid = preserveCursor ? this.sid : '';
     const prevPeek = preserveCursor ? this.peekSid : '';
     const prevTranscript = preserveCursor ? this.transcript : '';
@@ -195,11 +239,20 @@ export class Remote {
     const prevAtTail = preserveCursor ? this.atTail : false;
     const next = util.generateRandomUUID();
     await request('login', this.endpoint(h).concat([h.pin, this.context.filesDir + '/' + key.id, await this.keySecret(key.id, false), next]));
-    this.catalogRows.clear(); this.owner = next; this.resetSession();
+    this.catalogRows.clear(); this.owner = next; this.verifiedProtocolOwner = ''; this.resetSession();
     if (preserveCursor) {
       this.sid = prevSid; this.peekSid = prevPeek; this.transcript = prevTranscript;
       this.cursor = prevCursor; this.atTail = prevAtTail;
     }
+    appLog.info('SSH', 'Connected host=' + h.name + ' preserveCursor=' + String(preserveCursor) + ' in ' + String(Date.now() - t0) + 'ms');
+  }
+  restoreCursor(sid: string, transcriptId: string, tailOffset: number, root: string): void {
+    if (!sid || !transcriptId || tailOffset < 0) return;
+    this.peekSid = sid;
+    this.transcript = transcriptId;
+    this.cursor = tailOffset;
+    this.atTail = true;
+    try { this.root = directory(root || WORKSPACE); } catch { this.root = WORKSPACE; }
   }
   resetSession(): void { this.sid = ''; this.identity = ''; this.session = ''; this.token = ''; this.cursor = 0; this.transcript = ''; this.peekSid = ''; this.atTail=false; }
   boundTo(sid:string):boolean {
@@ -209,14 +262,34 @@ export class Remote {
     if (this.owner && this.token) await request('detach',[this.owner,this.token]);
     this.resetSession();
   }
+  async abort(): Promise<void> {
+    const owner = this.owner;
+    if (!owner) return;
+    try { await request('abort', [owner]); } catch { /* best effort */ }
+  }
   async online():Promise<boolean> {
-    if (!this.owner) return false;
-    return (await request('online',[this.owner])) === 'online';
+    const owner = this.owner;
+    if (!owner) return false;
+    try {
+      const ok = (await request('online',[owner])) === 'online';
+      if (!ok && this.owner === owner) this.owner = '';
+      return ok;
+    } catch {
+      if (this.owner === owner) this.owner = '';
+      return false;
+    }
   }
   async keepalive():Promise<boolean> {
-    if (!this.owner) return false;
-    try { return (await request('keepalive',[this.owner])) === 'online'; }
-    catch { return false; }
+    const owner = this.owner;
+    if (!owner) return false;
+    try {
+      const ok = (await request('keepalive',[owner])) === 'online';
+      if (!ok && this.owner === owner) this.owner = '';
+      return ok;
+    } catch {
+      if (this.owner === owner) this.owner = '';
+      return false;
+    }
   }
   async close(): Promise<void> {
     const old = this.owner;
@@ -246,9 +319,38 @@ export class Remote {
     this.catalogRows=next;
     return sessions;
   }
+  private loadPriorTokens(sid: string): string[] {
+    if (!sid) return [];
+    if (!this.priorTokensBySid) this.priorTokensBySid = new Map();
+    const cached = this.priorTokensBySid.get(sid);
+    if (cached) return cached;
+    try {
+      const raw = this.store ? this.get('prior-tokens-' + sid) : '';
+      const parsed = raw ? JSON.parse(raw) as string[] : [];
+      const valid = Array.isArray(parsed) ? parsed.filter((v: string) => typeof v === 'string' && v.length >= 16).slice(0, 12) : [];
+      this.priorTokensBySid.set(sid, valid);
+      return valid;
+    } catch {
+      return [];
+    }
+  }
+  private async rememberAttachToken(sid: string, token: string): Promise<void> {
+    if (!sid || !token) return;
+    if (!this.priorTokensBySid) this.priorTokensBySid = new Map();
+    const prev = this.loadPriorTokens(sid);
+    const next = [token].concat(prev.filter((t: string) => t !== token)).slice(0, 12);
+    this.priorTokensBySid.set(sid, next);
+    try {
+      if (this.store) await this.save('prior-tokens-' + sid, JSON.stringify(next));
+    } catch { /* best effort */ }
+  }
   private async rpc(op: string, fields: Record<string,Object>): Promise<Envelope> {
     fields['op'] = op; fields['sid'] = this.sid; fields['runtime'] = 'managed'; fields['token'] = this.token;
     fields['identity'] = this.identity; fields['session'] = this.session; fields['config'] = CONFIG;
+    if (this.sid) {
+      const priors = this.loadPriorTokens(this.sid).filter((t: string) => t !== this.token);
+      if (priors.length) fields['priorTokens'] = priors;
+    }
     if (!this.controls) this.controls = await this.raw('controls.txt');
     const script = "import base64,zlib,sys;n={'__name__':'mobile'};exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),n);n['serve']()";
     const reply = JSON.parse(await this.exec('python3 -I -B -c ' + quote(script), this.controls + '\n' + JSON.stringify(fields) + '\n')) as Envelope;
@@ -356,36 +458,53 @@ export class Remote {
     const savedTranscript = keepCursor ? this.transcript : '';
     const savedCursor = keepCursor ? this.cursor : 0;
     const savedAtTail = keepCursor ? this.atTail : false;
+    const t0 = Date.now();
     this.lastConflict = undefined;
     const root = directory(s.cwd || WORKSPACE);
-    const version = (await this.exec(ENTRY + ' version')).trim();
-    if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
+    if (this.verifiedProtocolOwner !== this.owner) {
+      const version = (await this.exec(ENTRY + ' version')).trim();
+      if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
+      this.verifiedProtocolOwner = this.owner;
+    }
     if (create && (s.summary.length > 120 || /[\x00-\x1f\x7f]/.test(s.summary))) throw Error('会话标题无效');
     const cmd = ENTRY + (create ? ' new managed ' : ' ensure managed ') + s.id + ' ' + quote(root) + (create && s.summary ? ' ' + quote('--name=' + s.summary) : '');
-    let raw:string;
-    try { raw=await this.exec(cmd); }
-    catch (e) {
-      const failure = classifyProtocolError((e as Error).message);
-      if (failure.blockKind === 'conflict' || failure.blockKind === 'unmapped' || failure.blockKind === 'uncertain') {
-        try {
-          const inspected = await this.inspectSession(s.id);
-          this.lastConflict = buildConflictFromReport(s, inspected, failure.reason);
-        } catch {
-          const fallbackInstances: ProcessInstance[] = (failure.blockPids || []).map((pid: number): ProcessInstance => ({ pid: pid }));
-          this.lastConflict = {
-            session: s,
-            kind: failure.blockKind,
-            reason: failure.reason,
-            instances: fallbackInstances,
-            unidentified: failure.blockKind === 'uncertain' ? (failure.blockPids || []) : [],
-            keepPid: 0,
-            terminatePids: failure.blockPids || [],
-            planReason: '清理远端冲突或残留进程并接回',
-            busyExternal: false
-          };
+    let raw:string = '';
+    for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
+      try {
+        raw = await this.exec(cmd);
+        break;
+      } catch (e) {
+        const failure = classifyProtocolError((e as Error).message);
+        if (failure.blockKind === 'conflict' || failure.blockKind === 'unmapped' || failure.blockKind === 'uncertain') {
+          let inspected: EnsureReport | undefined = undefined;
+          try {
+            inspected = await this.inspectSession(s.id);
+          } catch { /* fallback below */ }
+          if (inspected && inspected.state === 'active' && inspected.instances.length === 1 &&
+              (!inspected.unidentified?.length || inspected.instances[0].canonical === true) && ensureAttempt === 0) {
+            appLog.info('Session', 'Transient ' + failure.blockKind + ' cleared on inspect; retrying ensure sid=' + s.id.slice(0, 8));
+            await new Promise<void>((resolve) => setTimeout(resolve, 220));
+            continue;
+          }
+          if (inspected) {
+            this.lastConflict = buildConflictFromReport(s, inspected, failure.reason);
+          } else {
+            const fallbackInstances: ProcessInstance[] = (failure.blockPids || []).map((pid: number): ProcessInstance => ({ pid: pid }));
+            this.lastConflict = {
+              session: s,
+              kind: failure.blockKind,
+              reason: failure.reason,
+              instances: fallbackInstances,
+              unidentified: failure.blockKind === 'uncertain' ? (failure.blockPids || []) : [],
+              keepPid: 0,
+              terminatePids: failure.blockPids || [],
+              planReason: '清理远端冲突或残留进程并接回',
+              busyExternal: false
+            };
+          }
         }
+        throw Error(failure.reason);
       }
-      throw Error(failure.reason);
     }
     try {
       requireActiveReport(raw);
@@ -397,6 +516,7 @@ export class Remote {
       throw e as Error;
     }
     const token=util.generateRandomUUID();
+    await this.rememberAttachToken(s.id, token);
     await request('attach',[this.owner, ENTRY + ' attach managed ' + s.id + ' ' + token, token]);
     // The native channel is replaced only after attach succeeds.
     this.resetSession();
@@ -411,6 +531,7 @@ export class Remote {
         const proof = await this.control('host-confirm');
         if (proof.confirmed && proof.identity && proof.session) {
           this.identity = proof.identity; this.session = proof.session; this.lastConflict = undefined;
+          appLog.info('Session', 'Opened sid=' + s.id.slice(0, 8) + ' keepCursor=' + String(keepCursor) + ' in ' + String(Date.now() - t0) + 'ms');
           return;
         }
         await new Promise<void>((resolve) => setTimeout(resolve, 350));
@@ -448,6 +569,9 @@ export class Remote {
       'identity': this.transcript,
       'offset': this.cursor,
       'recent': true,
+      'recentTurns': 2,
+      'turnBoundary': true,
+      'fastForward': true,
       'skipSnapshots': true
     });
     this.transcript = page.identity;
@@ -467,21 +591,34 @@ export class Remote {
       if (token===this.token && (e as Error).message.includes('远端会话已结束或已切换')) await this.detach();
       throw e as Error;
     }
-    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'skipSnapshots':true});
+    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':2,'turnBoundary':true,'fastForward':true,'skipSnapshots':true});
     this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more; return page;
   }
   async earlier(before:number,historyTurns:number):Promise<Page> {
     const log=this.transcript, session=this.sid || this.peekSid, token=this.token;
     if (!session || !log || before<=0 || before>this.cursor) throw Error('历史位置已变化，请重新读取');
-    const page=await this.transcriptPage({'sid':session,'config':CONFIG,'root':this.root,'identity':log,'before':before,'historyTurns':historyTurns,'skipSnapshots':true});
+    const page=await this.transcriptPage({'sid':session,'config':CONFIG,'root':this.root,'identity':log,'before':before,'historyTurns':historyTurns,'turnBoundary':true,'compactHistory':true,'skipSnapshots':true});
     if ((this.sid || this.peekSid)!==session || this.token!==token || this.transcript!==log || page.identity!==log || page.reset ||
         page.before===undefined || !Number.isSafeInteger(page.before) || page.before<0 || page.before>=before || page.offset!==before) {
       throw Error('会话记录已变化，请重新读取');
     }
     return page;
   }
+  async fetchLifecycleQuota(): Promise<LifecycleQuota | undefined> {
+    if (!this.owner) return undefined;
+    if (!this.controls) this.controls = await this.raw('controls.txt');
+    const script = "import base64,zlib,sys,json;n={'__name__':'mobile'};exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),n);print(json.dumps(n['read_lifecycle_quota']()))";
+    try {
+      const out = (await this.exec('python3 -I -B -c ' + quote(script), this.controls + '\n')).trim();
+      if (!out || out === 'null') return undefined;
+      return JSON.parse(out) as LifecycleQuota;
+    } catch (e) {
+      appLog.warn('Quota', 'fetchLifecycleQuota failed: ' + ((e as Error).message || String(e)));
+      return undefined;
+    }
+  }
   async fileCall(op: string, path: string, offset: number = 0, root: string = this.root, query: string = ''): Promise<string> {
-    if (!this.identity) throw Error('请先接回会话');
+    if (!this.owner) throw Error('请先连接远端主机');
     const req: Record<string,Object> = { 'op':op, 'root':directory(root), 'query':query, 'path':path, 'offset':offset, 'inlineLimit':524288 };
     const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
     let cmd = 'python3 -I -B - ' + quote(param);
@@ -500,18 +637,34 @@ export class Remote {
   }
   get projectRoot():string { return projectFileRoot(this.root); }
   async locate(ref: FileRef, baseRoot:string=this.projectRoot, lookup:boolean=true): Promise<Located> {
-    return findDelivery(ref, async (path:string, root?:string):Promise<Info> =>
-      {
-        try { return JSON.parse(await this.fileCall('inspect',path,0,root || baseRoot)) as Info; }
-        catch (e) { throw Error((e as Error).message.trim()); }
-      },
-      lookup ? async (name:string, root?:string):Promise<Matches> => {
-        const scoped = root || baseRoot;
-        return JSON.parse(await this.fileCall('find',projectQueryPath(scoped,ref.path,name),0,scoped)) as Matches;
-      } : undefined);
+    try {
+      return await findDelivery(ref, async (path:string, root?:string):Promise<Info> =>
+        {
+          try { return JSON.parse(await this.fileCall('inspect',path,0,root || baseRoot)) as Info; }
+          catch (e) { throw Error((e as Error).message.trim()); }
+        },
+        lookup ? async (name:string, root?:string):Promise<Matches> => {
+          const scoped = root || baseRoot;
+          return JSON.parse(await this.fileCall('find',projectQueryPath(scoped,ref.path,name),0,scoped)) as Matches;
+        } : undefined);
+    } catch (e) {
+      const msg = (e as Error).message || '';
+      if (msg.endsWith('TTMUX_PATH_MISSING')) {
+        throw Error('远端未找到该文件（可能尚未生成或已被移动）');
+      }
+      throw e as Error;
+    }
   }
   async search(query:string,root:string):Promise<Matches> {
     return JSON.parse(await this.fileCall('search','',0,root,query)) as Matches;
+  }
+  async existsBatch(items: ExistsBatchItem[], root: string = this.projectRoot): Promise<Record<string, boolean>> {
+    if (!items.length || !this.owner || !root) return {};
+    const req: Record<string, Object> = { 'op': 'exists-batch', 'root': directory(root), 'path': '', 'items': items };
+    const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
+    const raw = await this.exec('python3 -I -B - ' + quote(param), await this.raw('workspace-read.py'));
+    const parsed = JSON.parse(raw) as ExistsBatchReply;
+    return parsed.exists || {};
   }
   async upload(uri:string,name:string,id:string):Promise<string> {
     if (!this.identity) throw Error('请先接回会话');
@@ -531,14 +684,76 @@ export class Remote {
       return '/workspace' + root.slice(WORKSPACE.length) + '/.tmp/' + result.name;
     } finally { fs.closeSync(file); }
   }
+  async deleteUploadedAttachment(remotePath: string): Promise<void> {
+    if (!this.owner || !remotePath) return;
+    const idx = remotePath.lastIndexOf('/.tmp/');
+    if (idx < 0) return;
+    const name = remotePath.slice(idx + '/.tmp/'.length);
+    if (!name || /[\/\\\x00-\x1f\x7f]/.test(name) || name === '.' || name === '..') return;
+    const rawRoot = remotePath.slice(0, idx);
+    let root = this.root;
+    try {
+      if (rawRoot.startsWith('/workspace')) root = directory(rawRoot);
+    } catch { /* fallback to this.root */ }
+    if (!root) return;
+    const spec = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify({ 'op': 'delete', 'root': root, 'name': name })));
+    try {
+      await this.exec('python3 -I -B - ' + quote(spec), await this.raw('workspace-upload.py'));
+      appLog.info('Attachment', 'Deleted remote .tmp/' + name);
+    } catch (e) {
+      appLog.warn('Attachment', 'Delete .tmp/' + name + ' failed: ' + ((e as Error).message || String(e)));
+    }
+  }
   async uploadProgress(id:string):Promise<number> { return Number(await request('upload-progress',[id])); }
   async cancelUpload(id:string):Promise<void> { await request('upload-cancel',[id]); }
   async download(path:string,root:string,target:string):Promise<void> {
     const meta = JSON.parse(await this.fileCall('stat',path,0,root)) as FileStat;
+    await this.downloadWithMeta(path, root, target, meta);
+  }
+  private async downloadWithMeta(path:string,root:string,target:string,meta:FileStat):Promise<void> {
+    const t0 = Date.now();
     const req: Record<string,Object> = {'op':'read','path':path,'root':directory(root),'version':meta.version};
     const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
-    await request('download',[this.owner,'python3 -I -B - ' + quote(param),await this.raw('workspace-read.py'),target]);
-    if (fs.statSync(target).size !== meta.size) throw Error('下载长度与远端文件不一致');
+    if (!this.workspaceReadProgram) this.workspaceReadProgram = await this.raw('workspace-read.py');
+    await request('download',[this.owner,'python3 -I -B - ' + quote(param),this.workspaceReadProgram,target]);
+    const got = fs.statSync(target).size;
+    if (got !== meta.size) throw Error('下载长度与远端文件不一致');
+    appLog.info('Download', 'Downloaded ' + (path.split('/').pop() || path) + ' size=' + String(got) + 'B in ' + String(Date.now() - t0) + 'ms');
+  }
+  async downloadCached(path:string,root:string,cacheRoot:string,onProgress?:(sizeBytes:number,cached:boolean)=>void):Promise<string> {
+    const name = path.split('/').pop() || '';
+    if (!name || name === '.' || name === '..') throw Error('文件名无效');
+    const meta = JSON.parse(await this.fileCall('stat',path,0,root)) as FileStat;
+    const keySource = directory(root) + '|' + path + '|' + meta.version;
+    let h = 2166136261;
+    for (let i = 0; i < keySource.length; i++) {
+      h ^= keySource.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const bucket = 'dl-' + (h >>> 0).toString(16) + '-' + String(meta.size);
+    try { fs.mkdirSync(cacheRoot); } catch { /* exists */ }
+    const dir = cacheRoot + '/' + bucket;
+    try { fs.mkdirSync(dir); } catch { /* exists */ }
+    const local = dir + '/' + name;
+    try {
+      const st = fs.statSync(local);
+      if (st.size === meta.size) {
+        onProgress?.(meta.size, true);
+        appLog.info('Download', 'Cache hit ' + name + ' size=' + String(meta.size) + 'B');
+        return local;
+      }
+    } catch { /* cache miss */ }
+    onProgress?.(meta.size, false);
+    const part = dir + '/.' + util.generateRandomUUID() + '.part';
+    try {
+      await this.downloadWithMeta(path, root, part, meta);
+      try { fs.unlinkSync(local); } catch { /* none */ }
+      fs.renameSync(part, local);
+      return local;
+    } catch (e) {
+      try { fs.unlinkSync(part); } catch { /* ignore */ }
+      throw e as Error;
+    }
   }
   async answer(shown: Question, action: QuestionAction, generation: string): Promise<void> {
     const target = this.token;

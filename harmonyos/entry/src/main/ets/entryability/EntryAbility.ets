@@ -1,33 +1,65 @@
-import { UIAbility } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, EnvironmentCallback, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { appLog } from '../services/AppLog';
+import { backgroundKeepAlive } from '../services/BackgroundKeepAlive';
+import { liveViewActivity } from '../services/LiveViewActivity';
+import { taskNotifier } from '../services/Notifier';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow?: window.Window;
-  private suspendDelayId: number = -1;
   private resumeSeq: number = 0;
   private foldListenerActive: boolean = false;
+  private envCallbackId: number = -1;
+
+  private syncColorMode(colorMode?: ConfigurationConstant.ColorMode): void {
+    const mode = colorMode !== undefined ? colorMode : this.context.config.colorMode;
+    AppStorage.setOrCreate('darkMode', mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+  }
+
+  private captureNotificationWant(want?: Want): void {
+    const sid = want?.parameters?.['openSid'];
+    if (typeof sid === 'string' && sid.length > 0) {
+      AppStorage.setOrCreate('notifyOpenSid', sid);
+      appLog.info('Ability', 'Open from notification sid=' + sid.slice(0, 8));
+    }
+  }
+
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.captureNotificationWant(want);
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    this.captureNotificationWant(want);
+  }
 
   private updateFoldStatus = (status?: display.FoldStatus): void => {
     try {
       const s = status !== undefined ? status : (display.isFoldable() ? display.getFoldStatus() : display.FoldStatus.FOLD_STATUS_UNKNOWN);
-      AppStorage.setOrCreate('folded', s === display.FoldStatus.FOLD_STATUS_FOLDED);
+      const isFolded = s === display.FoldStatus.FOLD_STATUS_FOLDED;
+      AppStorage.setOrCreate('folded', isFolded);
+      appLog.info('Display', 'foldStatus=' + String(s) + ' folded=' + String(isFolded));
     } catch {
       AppStorage.setOrCreate('folded', false);
     }
   };
 
-  private cancelSuspendDelay(): void {
-    const id = this.suspendDelayId;
-    this.suspendDelayId = -1;
-    if (id >= 0) {
-      try { backgroundTaskManager.cancelSuspendDelay(id); } catch { /* Already expired or cancelled. */ }
-    }
-  }
+  private updateWindowMetrics = (): void => {
+    const main = this.mainWindow;
+    if (!main) return;
+    try {
+      const rect = main.getWindowProperties().windowRect;
+      const ui = main.getUIContext();
+      if (rect.width > 0 && rect.height > 0) {
+        AppStorage.setOrCreate('winWidthVp', ui.px2vp(rect.width));
+        AppStorage.setOrCreate('winHeightVp', ui.px2vp(rect.height));
+      }
+    } catch { /* ignore */ }
+  };
 
   private updateInsets = (): void => {
     const main = this.mainWindow;
     if (!main) return;
+    this.updateWindowMetrics();
     const bars = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
     const cut = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
     const nav = main.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
@@ -39,12 +71,35 @@ export default class EntryAbility extends UIAbility {
   };
 
   async onWindowStageCreate(stage: window.WindowStage): Promise<void> {
+    appLog.init(this.context);
+    backgroundKeepAlive.init(this.context);
+    liveViewActivity.init(this.context);
+    appLog.info('Ability', 'onWindowStageCreate');
     this.mainWindow = stage.getMainWindowSync();
     await this.mainWindow.setWindowLayoutFullScreen(true);
     await this.mainWindow.setWindowSystemBarProperties({ statusBarColor:'#00000000', navigationBarColor:'#00000000' });
     AppStorage.setOrCreate('appForeground', true);
     AppStorage.setOrCreate('appResumeSeq', 0);
+    this.syncColorMode();
+    try {
+      const envCb: EnvironmentCallback = {
+        onConfigurationUpdated: (cfg: Configuration) => {
+          this.syncColorMode(cfg.colorMode);
+        },
+        onMemoryLevel: () => {}
+      };
+      this.envCallbackId = this.context.getApplicationContext().on('environment', envCb);
+    } catch { /* ignore */ }
     this.updateFoldStatus();
+    try {
+      const rect = this.mainWindow.getWindowProperties().windowRect;
+      if (rect.width > 0 && rect.height > 0) {
+        const d = display.getDefaultDisplaySync();
+        const density = d.densityPixels > 0 ? d.densityPixels : 3;
+        AppStorage.setOrCreate('winWidthVp', rect.width / density);
+        AppStorage.setOrCreate('winHeightVp', rect.height / density);
+      }
+    } catch { /* fallback to onAreaChange */ }
     try {
       if (display.isFoldable()) {
         display.on('foldStatusChange', this.updateFoldStatus);
@@ -55,28 +110,30 @@ export default class EntryAbility extends UIAbility {
     this.updateInsets();
     this.mainWindow.on('avoidAreaChange', this.updateInsets);
     this.mainWindow.on('windowSizeChange', this.updateInsets);
+    setTimeout(() => {
+      void taskNotifier.ensurePermission(this.context);
+    }, 900);
   }
   onForeground(): void {
-    this.cancelSuspendDelay();
+    backgroundKeepAlive.onForeground();
     this.updateFoldStatus();
+    this.updateWindowMetrics();
     AppStorage.setOrCreate('appForeground', true);
     this.resumeSeq += 1;
     AppStorage.setOrCreate('appResumeSeq', this.resumeSeq);
+    appLog.info('Ability', 'onForeground seq=' + String(this.resumeSeq));
   }
   onBackground(): void {
     AppStorage.setOrCreate('appForeground', false);
-    this.cancelSuspendDelay();
-    try {
-      const info = backgroundTaskManager.requestSuspendDelay('Keep SSH connection alive', () => {
-        this.cancelSuspendDelay();
-      });
-      this.suspendDelayId = info.requestId;
-    } catch {
-      // Best-effort transient background window; foreground resume transparently restores SSH if suspended.
-    }
+    backgroundKeepAlive.onBackground();
   }
   onWindowStageDestroy(): void {
-    this.cancelSuspendDelay();
+    backgroundKeepAlive.destroy();
+    void liveViewActivity.stopAll();
+    if (this.envCallbackId >= 0) {
+      try { this.context.getApplicationContext().off('environment', this.envCallbackId); } catch { /* ignore */ }
+      this.envCallbackId = -1;
+    }
     if (this.foldListenerActive) {
       try { display.off('foldStatusChange', this.updateFoldStatus); } catch { /* ignore */ }
       this.foldListenerActive = false;

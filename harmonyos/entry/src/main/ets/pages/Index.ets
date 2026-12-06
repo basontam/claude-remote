@@ -1,21 +1,269 @@
 import { CHAT_BODY_SIZE, ChatMarkdown } from '../components/ChatMarkdown';
-import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWithAttachments, attachmentMessage, cacheThumbnail } from '../services/Attachments';
+import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWithAttachments, attachmentMessage, attachmentDisplayName, cacheThumbnail } from '../services/Attachments';
 import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
-import { conversationRows, parseTerminalPromptLines, Question, QuestionAction, Option, Message } from '../desktop/interactions';
+import { conversationRows, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
 import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { validateMessage, writablePrompt, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict } from '../services/Remote';
+import { validateMessage, writablePrompt, isSshTransportError, isPreSendDropError, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem } from '../services/Remote';
 import { ProcessInstance } from '../desktop/sessionProtocol';
+import { LocalStore, LocalDbStats } from '../services/LocalStore';
+import { appLog, LogEntry } from '../services/AppLog';
+import { backgroundKeepAlive } from '../services/BackgroundKeepAlive';
+import { taskNotifier } from '../services/Notifier';
+import { describeLiveTool, liveViewActivity, LiveWorkPhase } from '../services/LiveViewActivity';
 
 interface MessageFileCache {body:string;cwd:string;path?:string;refs:FileRef[]}
 interface ReaderState {path:string;root:string;preview:FilePreview;line:number;reading:boolean;offset:number}
-interface UsageMeter { label:string; percent:number }
+interface UsageMeter { label:string; percent:number; resetText?:string }
 interface HistoryPageSize { rows:number; turns:number }
+
+const ACCENT_ORANGE: string = '#EA7C24';
+const ACCENT_BRAND: string = '#C97552';
+
+function pad2Num(n: number): string {
+  return n < 10 ? '0' + String(n) : String(n);
+}
+
+function formatClockElapsed(startMs: number | undefined, nowMs: number): string {
+  const base = startMs && startMs > 0 ? startMs : nowMs;
+  const sec = Math.max(0, Math.floor((nowMs - base) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return pad2Num(m) + ':' + pad2Num(s);
+}
+
+function formatStepDurationMs(ms?: number): string {
+  if (!ms || ms < 100) return '';
+  if (ms < 1000) return '<1s';
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return String(sec) + 's';
+  return String(Math.floor(sec / 60)) + 'm' + String(sec % 60) + 's';
+}
+
+interface DiffStat {
+  added: number;
+  removed: number;
+}
+
+function computePatchStats(patch?: string): DiffStat {
+  let added = 0;
+  let removed = 0;
+  if (!patch) return { added: 0, removed: 0 };
+  const lines = patch.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.startsWith('+') && !ln.startsWith('+++')) added++;
+    else if (ln.startsWith('-') && !ln.startsWith('---')) removed++;
+  }
+  return { added: added, removed: removed };
+}
+
+interface CleanPromptDisplay {
+  title: string;
+  summaryLines: string[];
+  detailLines: string[];
+}
+
+function isLikelyCodeLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  if (/^(?:```|diff --git|@@\s|---|\+\+\+|\$ |cd |python|node |bash |sh |npm |git |curl |sed |awk |grep |cat |rm |cp |mv |mkdir |chmod |import |export |const |let |var |function |def |class |return |\{|\}|\[|\])/.test(t)) {
+    return true;
+  }
+  if (/^\d+\s*[│|]/.test(t) || /^[+-]\s*\S/.test(t)) return true;
+  if ((t.includes('&&') || t.includes('||') || t.includes('<<') || t.includes('=>') || t.includes('::')) && t.length > 24) return true;
+  if (/\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+/.test(t) && t.length > 42) return true;
+  return false;
+}
+
+function formatCleanPromptDisplay(q: Question): CleanPromptDisplay {
+  let title = (q.title || '').replace(/^[│┃\s]+/, '').trim();
+  const ctx = (q.contextLines || []).map((l: string) => l.replace(/^[│┃]\s?/, '').trimEnd()).filter((l: string) => l.trim().length > 0);
+  const summaryLines: string[] = [];
+  const detailLines: string[] = [];
+  let toolName = '';
+  for (let i = 0; i < ctx.length; i++) {
+    const line = ctx[i].trim();
+    if (i === 0 && /^(?:Bash|Edit|Write|MultiEdit|Read|WebFetch|WebSearch|NotebookEdit|Agent|MCP)(?:\s+(?:command|file|tool))?$/i.test(line)) {
+      toolName = line.split(/\s+/)[0];
+      continue;
+    }
+    if (isLikelyCodeLine(line) || line.length > 110 || detailLines.length > 0) {
+      detailLines.push(ctx[i]);
+    } else if (summaryLines.length < 2) {
+      summaryLines.push(line);
+    } else {
+      detailLines.push(ctx[i]);
+    }
+  }
+  if (/^do you want to proceed\??$/i.test(title)) {
+    if (/^bash$/i.test(toolName) || /终端|bash/i.test(q.badge || '')) title = '是否允许执行终端命令？';
+    else if (/^edit|multiedit$/i.test(toolName)) title = '是否允许编辑文件？';
+    else if (/^write$/i.test(toolName)) title = '是否允许写入文件？';
+    else if (/^webfetch|websearch$/i.test(toolName)) title = '是否允许访问网络？';
+    else title = '是否允许继续执行？';
+  } else {
+    const editMatch = /^do you want to (?:make this edit to|edit|overwrite|create) (.+?)\??$/i.exec(title);
+    if (editMatch) {
+      title = '是否允许修改文件 ' + editMatch[1].trim() + '？';
+    }
+  }
+  if (!summaryLines.length && detailLines.length > 0) {
+    const firstCmd = detailLines[0].trim().replace(/\s+/g, ' ');
+    if (firstCmd.length > 0) {
+      summaryLines.push((/^bash$/i.test(toolName) ? '命令：' : '内容：') + (firstCmd.length > 64 ? firstCmd.slice(0, 64) + '…' : firstCmd));
+    }
+  }
+  return { title: title || '请确认是否继续', summaryLines: summaryLines, detailLines: detailLines };
+}
+
+interface YesNoOptionPair {
+  yesOpt: Option;
+  noOpt: Option;
+  yesLabel: string;
+  noLabel: string;
+}
+
+function extractYesNoPair(q: Question, choices: Option[]): YesNoOptionPair | undefined {
+  if (q.multiSelect || (q.tabs && q.tabs.length > 1)) return undefined;
+  if (choices.length !== 2) return undefined;
+  if (choices.some((o: Option) => !!(o.description && o.description.trim().length > 0))) return undefined;
+  const isYes = (s: string): boolean => /^(?:yes|y|是(?:\s*\(Y\))?|允许|同意|批准|确认|继续)(?:\b|$)/i.test(s.trim());
+  const isNo = (s: string): boolean => /^(?:no|n|否(?:\s*\(N\))?|拒绝|不同意|取消)(?:\b|$)/i.test(s.trim());
+  const a = choices[0];
+  const b = choices[1];
+  if (isYes(a.label) && isNo(b.label)) {
+    return {
+      yesOpt: a,
+      noOpt: b,
+      yesLabel: /^yes(?:\b|$)/i.test(a.label.trim()) || /^是/.test(a.label.trim()) ? '是' : a.label.trim(),
+      noLabel: /^no(?:\b|$)/i.test(b.label.trim()) || /^否/.test(b.label.trim()) ? '否' : b.label.trim()
+    };
+  }
+  if (isNo(a.label) && isYes(b.label)) {
+    return {
+      yesOpt: b,
+      noOpt: a,
+      yesLabel: /^yes(?:\b|$)/i.test(b.label.trim()) || /^是/.test(b.label.trim()) ? '是' : b.label.trim(),
+      noLabel: /^no(?:\b|$)/i.test(a.label.trim()) || /^否/.test(a.label.trim()) ? '否' : a.label.trim()
+    };
+  }
+  return undefined;
+}
+
+function summarizeApprovalCard(a: Approval): CleanPromptDisplay {
+  const tool = (a.tool || '').trim();
+  let title = '是否允许执行 ' + (tool || '工具操作') + '？';
+  if (tool === 'Bash') title = '是否允许执行终端命令？';
+  else if (tool === 'Edit' || tool === 'MultiEdit' || tool === 'NotebookEdit') title = '是否允许编辑文件？';
+  else if (tool === 'Write') title = '是否允许写入文件？';
+  else if (tool === 'Read') title = '是否允许读取文件？';
+  else if (tool === 'WebFetch' || tool === 'WebSearch') title = '是否允许联网查询？';
+  const summaryLines: string[] = [];
+  const rawJson = JSON.stringify(a.toolInput, null, 2);
+  const inputObj = a.toolInput as Record<string, Object>;
+  if (inputObj) {
+    const desc = typeof inputObj['description'] === 'string' ? (inputObj['description'] as string).trim() : '';
+    const filePath = typeof inputObj['file_path'] === 'string' ? (inputObj['file_path'] as string).trim() : '';
+    const cmd = typeof inputObj['command'] === 'string' ? (inputObj['command'] as string).trim().replace(/\s+/g, ' ') : '';
+    if (desc) summaryLines.push(desc);
+    if (filePath) summaryLines.push('文件：' + filePath.replace(/^\/(?:opt\/claude-code\/)?workspace\/claude\//, '').replace(/^\/workspace\//, ''));
+    else if (!desc && cmd) summaryLines.push('命令：' + (cmd.length > 68 ? cmd.slice(0, 68) + '…' : cmd));
+  }
+  return { title: title, summaryLines: summaryLines, detailLines: rawJson ? [rawJson] : [] };
+}
+
+function formatLocalTzLabel(): string {
+  const offsetMin = -new Date().getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMin);
+  const h = Math.floor(abs / 60);
+  const m = abs % 60;
+  return 'UTC' + sign + String(h) + (m ? ':' + pad2Num(m) : '');
+}
+
+function formatLocalResetTime(epochSec?: number): string {
+  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) return '';
+  const target = new Date(epochSec * 1000);
+  const now = new Date();
+  const diffSec = Math.max(0, Math.round(epochSec - now.getTime() / 1000));
+  let remain = '';
+  if (diffSec < 60) remain = '即将重置';
+  else if (diffSec < 3600) remain = '剩余 ' + String(Math.ceil(diffSec / 60)) + ' 分钟';
+  else if (diffSec < 86400) {
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    remain = mins > 0 ? ('剩余 ' + String(hrs) + ' 小时 ' + String(mins) + ' 分') : ('剩余 ' + String(hrs) + ' 小时');
+  } else {
+    const days = Math.floor(diffSec / 86400);
+    const hrs = Math.floor((diffSec % 86400) / 3600);
+    remain = hrs > 0 ? ('剩余 ' + String(days) + ' 天 ' + String(hrs) + ' 小时') : ('剩余 ' + String(days) + ' 天');
+  }
+  const sameDay = target.getFullYear() === now.getFullYear() && target.getMonth() === now.getMonth() && target.getDate() === now.getDate();
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const isTomorrow = target.getFullYear() === tomorrow.getFullYear() && target.getMonth() === tomorrow.getMonth() && target.getDate() === tomorrow.getDate();
+  const hm = pad2Num(target.getHours()) + ':' + pad2Num(target.getMinutes());
+  const datePart = sameDay ? ('今天 ' + hm) : isTomorrow ? ('明天 ' + hm) : (String(target.getMonth() + 1) + '月' + String(target.getDate()) + '日 ' + hm);
+  return datePart + ' 重置（' + remain + '）';
+}
+
+function formatClockTime(epochSec: number): string {
+  if (!epochSec || epochSec <= 0) return '';
+  const d = new Date(epochSec * 1000);
+  return pad2Num(d.getHours()) + ':' + pad2Num(d.getMinutes()) + ':' + pad2Num(d.getSeconds());
+}
+
+function formatTurnStatsText(stats: TurnStats): string {
+  const parts: string[] = [];
+  if (stats.finishedAt > 0) {
+    const d = new Date(stats.finishedAt);
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    const hm = pad2Num(d.getHours()) + ':' + pad2Num(d.getMinutes());
+    parts.push((sameDay ? hm : (pad2Num(d.getMonth() + 1) + '-' + pad2Num(d.getDate()) + ' ' + hm)) + ' 完成');
+  }
+  if (stats.durationMs > 0) {
+    if (stats.durationMs < 1000) {
+      parts.push('用时 < 1 秒');
+    } else {
+      const totalSec = Math.round(stats.durationMs / 1000);
+      if (totalSec < 60) parts.push('用时 ' + String(totalSec) + ' 秒');
+      else if (totalSec < 3600) {
+        const m = Math.floor(totalSec / 60);
+        const s = totalSec % 60;
+        parts.push(s > 0 ? ('用时 ' + String(m) + ' 分 ' + String(s) + ' 秒') : ('用时 ' + String(m) + ' 分钟'));
+      } else {
+        const h = Math.floor(totalSec / 3600);
+        const m = Math.floor((totalSec % 3600) / 60);
+        parts.push(m > 0 ? ('用时 ' + String(h) + ' 小时 ' + String(m) + ' 分') : ('用时 ' + String(h) + ' 小时'));
+      }
+    }
+  }
+  if (stats.totalTokens > 0) {
+    let tok = '';
+    if (stats.totalTokens >= 1000000) tok = (stats.totalTokens / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+    else if (stats.totalTokens >= 1000) tok = (stats.totalTokens / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+    else tok = String(stats.totalTokens);
+    parts.push('消耗 ' + tok + ' tokens');
+  }
+  return parts.join(' · ');
+}
+
+function isRecommendedChoice(opt: Option, all: Option[], idx: number, multiSelect: boolean): boolean {
+  if (opt.isSubmit) return true;
+  const label = opt.label || '';
+  if (/推荐|recommended|^yes\b|^是$|允许|同意|批准|确认|继续|proceed|approve|allow/i.test(label)) return true;
+  if (multiSelect) return !!opt.checked;
+  const anyExplicit = all.some((o: Option) => o.isSubmit || /推荐|recommended|^yes\b|^是$|允许|同意|批准|确认|继续|proceed|approve|allow/i.test(o.label || ''));
+  if (!anyExplicit && all.length <= 3 && idx === 0 && !/拒绝|取消|否|^no\b|deny|cancel|reject/i.test(label)) return true;
+  return false;
+}
 
 class HistoryLayoutFrame extends FrameCallback {
   private readonly done:() => void;
@@ -26,20 +274,73 @@ class HistoryLayoutFrame extends FrameCallback {
 @Component
 struct MacWorkMotion {
   @Prop marker: string = '';
-  @Prop tint: string = '#C97552';
-  @State activePhase: boolean = false;
+  @Prop tint: string = '#D97757';
+  @Prop boxSize: number = 18;
+  @State d0x: number = 0;
+  @State d0y: number = 0;
+  @State d0d: number = 4.6;
+  @State d0o: number = 1;
+  @State d1x: number = 0;
+  @State d1y: number = 0;
+  @State d1d: number = 3.8;
+  @State d1o: number = 0.86;
+  @State d2x: number = 0;
+  @State d2y: number = 0;
+  @State d2d: number = 3.1;
+  @State d2o: number = 0.74;
   private pulseTimer: number = -1;
+  private startAt: number = 0;
+
+  private updateDots(phase: number): void {
+    const p = ((phase % 1) + 1) % 1;
+    const twoPi = Math.PI * 2;
+    const third = twoPi / 3;
+    const orbitR = this.boxSize * 0.31;
+    const baseD = this.boxSize * 0.27;
+    const tx = 0.68 + 0.42 * Math.sin(twoPi * p);
+    const ty = 0.52 * Math.cos(twoPi * p);
+    const tz = twoPi * p;
+    const cosTx = Math.cos(tx);
+    const sinTx = Math.sin(tx);
+    const cosTy = Math.cos(ty);
+    const sinTy = Math.sin(ty);
+    const cosTz = Math.cos(tz);
+    const sinTz = Math.sin(tz);
+
+    const xs: number[] = [0, 0, 0];
+    const ys: number[] = [0, 0, 0];
+    const ds: number[] = [0, 0, 0];
+    const os: number[] = [0, 0, 0];
+    for (let i = 0; i < 3; i++) {
+      const a = twoPi * p + i * third;
+      const breathe = 1 - 0.14 * Math.sin(twoPi * 2 * p + i * third);
+      const x0 = breathe * Math.cos(a);
+      const y0 = breathe * Math.sin(a);
+      const y1 = y0 * cosTx;
+      const z1 = y0 * sinTx;
+      const x2 = x0 * cosTy + z1 * sinTy;
+      const z2 = -x0 * sinTy + z1 * cosTy;
+      const rx = x2 * cosTz - y1 * sinTz;
+      const ry = x2 * sinTz + y1 * cosTz;
+      const persp = 1 / (1 - z2 * 0.22);
+      const depth01 = (z2 + 1) * 0.5;
+      xs[i] = rx * orbitR * persp;
+      ys[i] = ry * orbitR * persp;
+      ds[i] = baseD * (0.62 + 0.54 * depth01);
+      os[i] = 0.72 + 0.28 * depth01;
+    }
+    this.d0x = xs[0]; this.d0y = ys[0]; this.d0d = ds[0]; this.d0o = os[0];
+    this.d1x = xs[1]; this.d1y = ys[1]; this.d1d = ds[1]; this.d1o = os[1];
+    this.d2x = xs[2]; this.d2y = ys[2]; this.d2d = ds[2]; this.d2o = os[2];
+  }
 
   aboutToAppear(): void {
+    this.startAt = Date.now();
+    this.updateDots(0.28);
     this.pulseTimer = setInterval(() => {
-      try {
-        this.getUIContext().animateTo({ duration: 460, curve: Curve.EaseInOut }, () => {
-          this.activePhase = !this.activePhase;
-        });
-      } catch {
-        this.activePhase = !this.activePhase;
-      }
-    }, 520);
+      const elapsed = Date.now() - this.startAt;
+      this.updateDots((elapsed % 2600) / 2600);
+    }, 33);
   }
 
   aboutToDisappear(): void {
@@ -50,29 +351,514 @@ struct MacWorkMotion {
   }
 
   build() {
-    Row() {
-      Text('›')
-        .fontSize(13)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(this.tint)
-        .translate({ x: this.activePhase ? 1.5 : 0 })
-      Rect()
-        .width(5)
-        .height(1.8)
-        .radius(1)
-        .fill(this.tint)
-        .opacity(this.activePhase ? 0.22 : 1)
-        .margin({ left: 1.5, top: 4.5 })
+    Stack({ alignContent: Alignment.Center }) {
+      Circle().width(this.d0d).height(this.d0d).fill(this.tint).opacity(this.d0o).translate({ x: this.d0x, y: this.d0y })
+      Circle().width(this.d1d).height(this.d1d).fill(this.tint).opacity(this.d1o).translate({ x: this.d1x, y: this.d1y })
+      Circle().width(this.d2d).height(this.d2d).fill(this.tint).opacity(this.d2o).translate({ x: this.d2x, y: this.d2y })
     }
     .id(this.marker)
-    .width(20)
-    .height(16)
-    .borderRadius(4)
-    .border({ width: 1.3, color: this.tint })
-    .justifyContent(FlexAlign.Center)
-    .alignItems(VerticalAlign.Center)
+    .width(this.boxSize)
+    .height(this.boxSize)
     .flexShrink(0)
     .accessibilityLevel('no')
+  }
+}
+
+function toolBadgeForName(name?: string, kind?: string): ToolBadgeMeta {
+  if (kind === 'thinking' || name === 'thinking') return { tag: '思考', color: '#8E8E93' };
+  const n = (name || '').trim();
+  if (n === 'Bash') return { tag: '终端', color: '#4B83E8' };
+  if (n === 'Read') return { tag: '读取', color: '#39966E' };
+  if (n === 'Edit' || n === 'MultiEdit' || n === 'NotebookEdit') return { tag: '编辑', color: '#D4843E' };
+  if (n === 'Write') return { tag: '写入', color: '#D4843E' };
+  if (n === 'Grep' || n === 'Glob' || n === 'ToolSearch') return { tag: '检索', color: '#8465E0' };
+  if (n === 'Agent' || n === 'Task' || n === 'TaskStop' || n === 'SendMessage') return { tag: '子智能体', color: ACCENT_BRAND };
+  if (n === 'WebFetch' || n === 'WebSearch') return { tag: '联网', color: '#2F95C7' };
+  return { tag: n || '运行', color: ACCENT_BRAND };
+}
+
+function stripToolPrefix(raw: string, toolName?: string): string {
+  let s = (raw || '').trim();
+  s = s.replace(/^(?:正在执行|已完成|失败)\s*·\s*/, '');
+  if (toolName) {
+    const prefix = toolName + ' · ';
+    if (s.startsWith(prefix)) s = s.slice(prefix.length).trim();
+  }
+  return s;
+}
+
+@Component
+struct LiveWorkCard {
+  @Prop @Watch('onRowChanged') row: Message = { id: '', kind: 'live-work', text: '' };
+  @Prop working: boolean = true;
+  @Prop bodySize: number = 16;
+  @Prop lineHeight: number = 24;
+  @Prop compact: boolean = false;
+  @State nowMs: number = Date.now();
+  @State expanded: boolean = false;
+  private mountMs: number = Date.now();
+  private lastCmdKey: string = '';
+  private cmdBaseMs: number = Date.now();
+  private tickTimer: number = -1;
+
+  aboutToAppear(): void {
+    this.mountMs = Date.now();
+    this.nowMs = this.mountMs;
+    this.syncCommandClock();
+    this.tickTimer = setInterval(() => {
+      this.nowMs = Date.now();
+      this.syncCommandClock();
+    }, 1000);
+  }
+
+  aboutToDisappear(): void {
+    if (this.tickTimer >= 0) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = -1;
+    }
+  }
+
+  private onRowChanged(): void {
+    this.syncCommandClock();
+  }
+
+  private currentCmdKey(): string {
+    if (this.row.kind === 'live-agents') {
+      return 'agents:' + (this.row.agentName || this.row.text || '') + ':' + String(this.row.agentCount || 0);
+    }
+    return (this.row.activeToolId || '') + '|' + (this.row.runningCmd || this.row.detail || this.row.text || '');
+  }
+
+  private syncCommandClock(): void {
+    const key = this.currentCmdKey();
+    if (key === this.lastCmdKey) return;
+    this.lastCmdKey = key;
+    const now = Date.now();
+    const serverStart = this.row.kind === 'live-agents'
+      ? (this.row.agentStartedAt || this.row.startedAt || 0)
+      : (this.row.cmdStartedAt || 0);
+    if (serverStart > 0 && serverStart <= now + 5000 && now - serverStart < 12 * 3600 * 1000) {
+      this.cmdBaseMs = Math.min(serverStart, now);
+    } else {
+      this.cmdBaseMs = now;
+    }
+  }
+
+  private baseStart(ts?: number): number {
+    return ts && ts > 0 ? ts : this.mountMs;
+  }
+
+  private subagentTitle(): string {
+    const count = this.row.agentCount || 0;
+    return count > 1 ? String(count) + ' 个子智能体' : '子智能体';
+  }
+
+  private activeBadge(): ToolBadgeMeta {
+    if (this.row.kind === 'live-agents') return { tag: '子智能体', color: ACCENT_BRAND };
+    if (this.row.activeToolName) return toolBadgeForName(this.row.activeToolName);
+    const steps = this.row.liveSteps || [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i].running) return toolBadgeForName(steps[i].name);
+    }
+    return { tag: '处理中', color: ACCENT_BRAND };
+  }
+
+  private activeSummaryLine(): string {
+    if (this.row.kind === 'live-agents') {
+      if (this.row.agentCount && this.row.agentCount > 0) {
+        return this.subagentTitle() + (this.row.agentName ? ' · ' + this.row.agentName : '');
+      }
+      return (this.row.text || '后台任务').replace(/\s*运行中$/, '');
+    }
+    const rawCmd = stripToolPrefix(this.row.runningCmd || this.row.detail || '', this.row.activeToolName);
+    if (rawCmd && rawCmd !== '等待 Claude 响应') return rawCmd;
+    return this.row.text || 'Claude 正在处理';
+  }
+
+  private isMonoActive(): boolean {
+    const n = this.row.activeToolName || '';
+    return n === 'Bash' || n === 'Read' || n === 'Edit' || n === 'Write' || n === 'MultiEdit' || n === 'Grep' || n === 'Glob';
+  }
+
+  private canExpand(): boolean {
+    const steps = this.row.liveSteps || [];
+    return steps.length > 0 || (this.row.kind === 'live-work' && Boolean((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel));
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      // Single-line Codex/Antigravity active bar: official 3-dot orbital animation + active command + fresh per-command ticking timer.
+      Row({ space: 6 }) {
+        if (this.working) {
+          MacWorkMotion({ marker: this.row.kind === 'live-agents' ? 'agentWorkPulse' : 'mainWorkPulse', tint: '#D97757', boxSize: this.compact ? 16 : 18 })
+        } else {
+          Image($r('app.media.claude_mark')).width(this.compact ? 14 : 16).height(this.compact ? 14 : 16).flexShrink(0)
+        }
+        Text(this.activeBadge().tag)
+          .fontSize(this.compact ? 10 : 11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.activeBadge().color)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(5)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .flexShrink(0)
+        Text(this.activeSummaryLine())
+          .fontSize(this.compact ? 12 : 13)
+          .fontFamily(this.isMonoActive() ? 'monospace' : 'sans-serif')
+          .fontColor($r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text(formatClockElapsed(this.cmdBaseMs, this.nowMs))
+          .fontSize(this.compact ? 11 : 12)
+          .fontFamily('monospace')
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ACCENT_BRAND)
+          .flexShrink(0)
+        if (this.row.liveSteps && this.row.liveSteps.length > 1) {
+          Text(String(this.row.liveSteps.length) + '步')
+            .fontSize(10)
+            .fontColor($r('sys.color.font_secondary'))
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(999)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .flexShrink(0)
+        }
+        if (this.canExpand()) {
+          SymbolGlyph(this.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+            .fontSize(11)
+            .fontColor([$r('sys.color.font_secondary')])
+            .flexShrink(0)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+        .padding({ left: 10, right: 10, top: this.compact ? 7 : 9, bottom: this.compact ? 7 : 9 })
+        .borderRadius(11)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .onClick(() => { if (this.canExpand()) this.expanded = !this.expanded; })
+
+      if (this.expanded && this.canExpand()) {
+        Column({ space: 4 }) {
+          if (this.row.liveSteps && this.row.liveSteps.length > 0) {
+            ForEach(this.row.liveSteps, (step: LiveStep) => {
+              Row({ space: 6 }) {
+                if (step.running) {
+                  Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
+                } else if (step.failed) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor(['#D9534F']).flexShrink(0)
+                } else {
+                  SymbolGlyph($r('sys.symbol.checkmark')).fontSize(10).fontColor(['#34986B']).flexShrink(0)
+                }
+                if (step.name) {
+                  Text(toolBadgeForName(step.name).tag)
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(step.running ? toolBadgeForName(step.name).color : $r('sys.color.font_secondary'))
+                    .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                    .borderRadius(4)
+                    .backgroundColor($r('sys.color.comp_background_primary'))
+                    .flexShrink(0)
+                }
+                Text(step.command ? stripToolPrefix(step.command, step.name) : (step.text || '处理中'))
+                  .fontSize(this.compact ? 11.5 : 12.5)
+                  .fontFamily(step.command ? 'monospace' : 'sans-serif')
+                  .fontColor(step.running ? $r('sys.color.font_primary') : $r('sys.color.font_secondary'))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (step.running) {
+                  Text(formatClockElapsed(this.baseStart(step.startedAt || this.cmdBaseMs), this.nowMs))
+                    .fontSize(11)
+                    .fontFamily('monospace')
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ACCENT_BRAND)
+                    .flexShrink(0)
+                } else if (step.durationMs && step.durationMs >= 100) {
+                  Text(formatStepDurationMs(step.durationMs))
+                    .fontSize(10.5)
+                    .fontFamily('monospace')
+                    .fontColor($r('sys.color.font_secondary'))
+                    .flexShrink(0)
+                }
+              }.width('100%').alignItems(VerticalAlign.Center)
+                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .borderRadius(8)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+            }, (step: LiveStep, idx: number) => step.id + ':' + String(idx) + ':' + String(step.running) + ':' + String(step.failed))
+          }
+          if (this.row.kind === 'live-work' && ((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel)) {
+            Row({ space: 6 }) {
+              Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
+              Text('子智能体')
+                .fontSize(10).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+                .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                .borderRadius(4).backgroundColor($r('sys.color.comp_background_primary')).flexShrink(0)
+              Text(this.subagentTitle() + (this.row.agentName ? ' · ' + this.row.agentName : ''))
+                .fontSize(this.compact ? 11.5 : 12.5)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+              Text(formatClockElapsed(this.baseStart(this.row.agentStartedAt || this.row.startedAt), this.nowMs))
+                .fontSize(11).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND).flexShrink(0)
+            }.width('100%').alignItems(VerticalAlign.Center)
+              .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+              .borderRadius(8)
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+          }
+        }.width('100%').padding({ left: 8 })
+          .border({ width: { left: 2 }, color: $r('sys.color.comp_divider') })
+      }
+    }.id('liveWork').width('100%').alignItems(HorizontalAlign.Start).padding({ right: 16 })
+  }
+}
+
+interface ToolBadgeMeta {
+  tag: string;
+  color: string;
+}
+
+function getToolBadgeMeta(m: Message): ToolBadgeMeta {
+  if (m.kind === 'thinking') return { tag: '思考', color: '#8E8E93' };
+  if (m.kind === 'result') return { tag: (m.failed || m.isError) ? '失败' : '输出', color: (m.failed || m.isError) ? '#D9534F' : '#7A869A' };
+  const n = (m.name || '').trim();
+  if (n === 'Bash') return { tag: '终端', color: '#4B83E8' };
+  if (n === 'Read') return { tag: '读取', color: '#39966E' };
+  if (n === 'Edit' || n === 'MultiEdit' || n === 'NotebookEdit') return { tag: '编辑', color: '#D4843E' };
+  if (n === 'Write') return { tag: '写入', color: '#D4843E' };
+  if (n === 'Grep' || n === 'Glob') return { tag: '检索', color: '#8465E0' };
+  if (n === 'Agent' || n === 'Task' || n === 'TaskStop') return { tag: '子智能体', color: ACCENT_BRAND };
+  if (n === 'WebFetch' || n === 'WebSearch') return { tag: '联网', color: '#2F95C7' };
+  return { tag: n || '工具', color: '#7A869A' };
+}
+
+function summarizeWorkStep(m: Message): string {
+  if (m.kind === 'start' && m.path) {
+    const clean = m.path.replace(/^\/(?:opt\/claude-code\/)?workspace\/claude\//, '').replace(/^\/workspace\//, '');
+    const parts = clean.split('/').filter((s: string) => s.length > 0);
+    return parts.length > 3 ? '…/' + parts.slice(-3).join('/') : clean;
+  }
+  const raw = (m.text || '').trim();
+  if (!raw) return m.name || '已执行';
+  const oneLine = raw.replace(/\s+/g, ' ');
+  return oneLine.length > 110 ? oneLine.slice(0, 110) + '…' : oneLine;
+}
+
+@Component
+struct WorkStepCard {
+  @Prop item: Message = { id: '', kind: 'start', text: '' };
+  @Prop compact: boolean = false;
+  @State open: boolean = false;
+  @State copiedTag: string = '';
+
+  private hasDetails(): boolean {
+    if (this.item.kind === 'thinking') {
+      const t = (this.item.text || '').trim();
+      return t.length > 48 || t.includes('\n');
+    }
+    if (this.item.kind === 'result') {
+      const t = (this.item.text || '').trim();
+      return t.length > 48 || t.includes('\n');
+    }
+    const cmd = (this.item.text || '').trim();
+    return Boolean(this.item.resultText || this.item.patch || cmd.includes('\n') || cmd.length > 56);
+  }
+
+  private dotColor(): string {
+    if (this.item.failed || this.item.isError) return '#D9534F';
+    if (this.item.kind === 'thinking') return '#9A9AA0';
+    if (this.item.name === 'Agent' || this.item.name === 'Task') return ACCENT_BRAND;
+    if (this.item.hasResult || this.item.kind === 'start') return '#34986B';
+    return '#9A9AA0';
+  }
+
+  private isMonoSummary(): boolean {
+    if (this.item.kind === 'thinking') return false;
+    const n = this.item.name || '';
+    return n === 'Bash' || n === 'Read' || n === 'Edit' || n === 'Write' || n === 'MultiEdit' || n === 'Glob' || n === 'Grep' || !!this.item.path;
+  }
+
+  private async copyText(label: string, text: string): Promise<void> {
+    try {
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
+      this.copiedTag = label;
+      setTimeout(() => { if (this.copiedTag === label) this.copiedTag = ''; }, 1500);
+    } catch { /* ignore */ }
+  }
+
+  private diffLines(): string[] {
+    if (!this.item.patch) return [];
+    return this.item.patch.split('\n').slice(0, 80);
+  }
+
+  private diffStats(): DiffStat {
+    return computePatchStats(this.item.patch);
+  }
+
+  build() {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        Circle()
+          .width(6)
+          .height(6)
+          .fill(this.dotColor())
+          .flexShrink(0)
+        Text(getToolBadgeMeta(this.item).tag)
+          .fontSize(this.compact ? 10 : 11)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(getToolBadgeMeta(this.item).color)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(5)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .flexShrink(0)
+        Text(summarizeWorkStep(this.item))
+          .fontSize(this.compact ? 12 : 13)
+          .fontFamily(this.isMonoSummary() ? 'monospace' : 'sans-serif')
+          .fontColor(this.item.kind === 'thinking' ? $r('sys.color.font_secondary') : $r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (this.item.patch && (this.diffStats().added > 0 || this.diffStats().removed > 0)) {
+          Row({ space: 3 }) {
+            if (this.diffStats().added > 0) {
+              Text('+' + String(this.diffStats().added))
+                .fontSize(10.5).fontFamily('monospace').fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.syntax_diff_add'))
+            }
+            if (this.diffStats().removed > 0) {
+              Text('-' + String(this.diffStats().removed))
+                .fontSize(10.5).fontFamily('monospace').fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.syntax_diff_del'))
+            }
+          }.padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(4).backgroundColor($r('sys.color.comp_background_primary')).flexShrink(0)
+        }
+        if (this.item.failed || this.item.isError) {
+          Text('失败')
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#D9534F')
+            .flexShrink(0)
+        } else if (this.item.kind === 'start' && this.item.hasResult) {
+          SymbolGlyph($r('sys.symbol.checkmark'))
+            .fontSize(11)
+            .fontColor(['#34986B'])
+            .flexShrink(0)
+        }
+        if (this.hasDetails()) {
+          SymbolGlyph(this.open ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
+            .fontSize(11)
+            .fontColor([$r('sys.color.font_secondary')])
+            .flexShrink(0)
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+        .onClick(() => { if (this.hasDetails()) this.open = !this.open; })
+
+      if (this.open && this.hasDetails()) {
+        if (this.item.kind === 'thinking') {
+          Text(this.item.text || '')
+            .fontSize(this.compact ? 12 : 13)
+            .lineHeight(this.compact ? 18 : 20)
+            .fontColor($r('sys.color.font_secondary'))
+            .copyOption(CopyOptions.InApp)
+            .width('100%')
+            .padding({ left: 8, top: 2, bottom: 2 })
+            .border({ width: { left: 2 }, color: $r('sys.color.comp_divider') })
+        } else if (this.item.kind === 'result') {
+          Column({ space: 4 }) {
+            Row() {
+              Text((this.item.failed || this.item.isError) ? '错误输出' : '执行输出')
+                .fontSize(11).fontColor((this.item.failed || this.item.isError) ? '#D9534F' : $r('sys.color.font_secondary')).layoutWeight(1)
+              Text(this.copiedTag === 'res' ? '已复制' : '复制')
+                .fontSize(11).fontColor($r('sys.color.font_secondary'))
+                .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+                .onClick(() => { void this.copyText('res', this.item.text || ''); })
+            }.width('100%')
+            Scroll() {
+              Text(this.item.text || '')
+                .fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
+                .fontColor((this.item.failed || this.item.isError) ? '#D9534F' : $r('sys.color.font_primary'))
+                .copyOption(CopyOptions.InApp).width('100%')
+            }.width('100%').constraintSize({ maxHeight: 180 }).scrollBar(BarState.Auto)
+              .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+          }.width('100%')
+        } else {
+          if ((this.item.text || '').trim().length > 0 && ((this.item.text || '').includes('\n') || (this.item.text || '').trim().length > 56)) {
+            Column({ space: 4 }) {
+              Row() {
+                Text(this.item.name === 'Bash' ? '命令' : '参数')
+                  .fontSize(11).fontColor($r('sys.color.font_secondary')).layoutWeight(1)
+                Text(this.copiedTag === 'cmd' ? '已复制' : '复制')
+                  .fontSize(11).fontColor($r('sys.color.font_secondary'))
+                  .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+                  .onClick(() => { void this.copyText('cmd', this.item.text || ''); })
+              }.width('100%')
+              Scroll() {
+                Text((this.item.text || '').trim())
+                  .fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
+                  .fontColor($r('sys.color.font_primary')).copyOption(CopyOptions.InApp).width('100%')
+              }.width('100%').constraintSize({ maxHeight: 150 }).scrollBar(BarState.Auto)
+                .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+            }.width('100%')
+          }
+          if (this.item.patch) {
+            Column({ space: 4 }) {
+              Row({ space: 6 }) {
+                Text('代码变更').fontSize(11).fontColor($r('sys.color.font_secondary'))
+                if (this.diffStats().added > 0) {
+                  Text('+' + String(this.diffStats().added)).fontSize(11).fontFamily('monospace').fontColor($r('app.color.syntax_diff_add'))
+                }
+                if (this.diffStats().removed > 0) {
+                  Text('-' + String(this.diffStats().removed)).fontSize(11).fontFamily('monospace').fontColor($r('app.color.syntax_diff_del'))
+                }
+                Blank()
+                Text(this.copiedTag === 'patch' ? '已复制' : '复制')
+                  .fontSize(11).fontColor($r('sys.color.font_secondary'))
+                  .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+                  .onClick(() => { void this.copyText('patch', this.item.patch || ''); })
+              }.width('100%').alignItems(VerticalAlign.Center)
+              Scroll() {
+                Column({ space: 0 }) {
+                  ForEach(this.diffLines(), (line: string, idx: number) => {
+                    Text(line || ' ')
+                      .fontSize(this.compact ? 11 : 11.5).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
+                      .fontColor(line.startsWith('+') && !line.startsWith('+++') ? $r('app.color.syntax_diff_add')
+                        : line.startsWith('-') && !line.startsWith('---') ? $r('app.color.syntax_diff_del')
+                        : line.startsWith('@@') ? $r('app.color.syntax_diff_meta') : $r('sys.color.font_secondary'))
+                      .backgroundColor(line.startsWith('+') && !line.startsWith('+++') ? '#1F2E9B63'
+                        : line.startsWith('-') && !line.startsWith('---') ? '#1FD9534F'
+                        : Color.Transparent)
+                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                      .width('100%')
+                  }, (_line: string, idx: number) => String(idx))
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }.width('100%').constraintSize({ maxHeight: 200 }).scrollBar(BarState.Auto)
+                .padding({ top: 6, bottom: 6 }).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+            }.width('100%')
+          }
+          if (this.item.resultText) {
+            Column({ space: 4 }) {
+              Row() {
+                Text(this.item.failed ? '错误输出' : '输出')
+                  .fontSize(11).fontColor(this.item.failed ? '#D9534F' : $r('sys.color.font_secondary')).layoutWeight(1)
+                Text(this.copiedTag === 'out' ? '已复制' : '复制')
+                  .fontSize(11).fontColor($r('sys.color.font_secondary'))
+                  .padding({ left: 6, right: 2, top: 2, bottom: 2 })
+                  .onClick(() => { void this.copyText('out', this.item.resultText || ''); })
+              }.width('100%')
+              Scroll() {
+                Text(this.item.resultText)
+                  .fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
+                  .fontColor(this.item.failed ? '#D9534F' : $r('sys.color.font_secondary'))
+                  .copyOption(CopyOptions.InApp).width('100%')
+              }.width('100%').constraintSize({ maxHeight: 180 }).scrollBar(BarState.Auto)
+                .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+            }.width('100%')
+          }
+        }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+      .padding({ left: 10, right: 10, top: this.compact ? 6 : 7, bottom: this.compact ? 6 : 7 })
+      .borderRadius(9)
+      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .border({ width: { left: 2.5 }, color: this.dotColor() })
   }
 }
 
@@ -83,11 +869,15 @@ struct ConnectionLabel {
   @Prop prefix:string = '';
   @Prop labelSize:number = 12;
   @Prop marker:string = '';
+  private isAlertState(): boolean {
+    return !this.online && (this.label === '未连接' || this.label === '待连接' || this.label === '等待网络' || this.label.startsWith('未连接'));
+  }
   build() {
     Row({space:5}) {
       if (this.prefix) { Text(this.prefix).fontSize(this.labelSize).maxLines(1).fontColor($r('sys.color.font_secondary')).flexShrink(1) }
       if (this.online) { Circle().id(this.marker).width(7).height(7).fill('#2A8668').flexShrink(0).accessibilityLevel('no') }
-      Text(this.label).fontSize(this.labelSize).maxLines(1).fontColor($r('sys.color.font_secondary'))
+      Text(this.label).fontSize(this.labelSize).maxLines(1)
+        .fontColor(this.isAlertState() ? ACCENT_ORANGE : $r('sys.color.font_secondary'))
     }
   }
 }
@@ -128,14 +918,41 @@ struct CommandDivider {
 @Component
 struct Index {
   private core: Remote = new Remote(getContext(this) as common.UIAbilityContext);
+  private localDb: LocalStore = new LocalStore(getContext(this) as common.UIAbilityContext);
   @StorageProp('edgeTop') edgeTop: number = 0;
   @StorageProp('edgeBottom') edgeBottom: number = 0;
   @StorageProp('edgeLeft') edgeLeft: number = 0;
   @StorageProp('edgeRight') edgeRight: number = 0;
+  @StorageProp('winWidthVp') winWidthVp: number = 0;
+  @StorageProp('winHeightVp') winHeightVp: number = 0;
   @StorageProp('folded') folded: boolean = false;
+  @StorageProp('appForeground') appForeground: boolean = true;
   @StorageProp('appResumeSeq') @Watch('onAppResume') appResumeSeq: number = 0;
+  @StorageProp('networkOnline') networkOnline: boolean = true;
+  @StorageProp('networkChangeSeq') @Watch('onNetworkChange') networkChangeSeq: number = 0;
+  @StorageProp('networkLostSeq') @Watch('onNetworkLost') networkLostSeq: number = 0;
+  @StorageProp('notifyOpenSid') @Watch('onNotifyOpenSid') notifyOpenSid: string = '';
+  @State showSplash: boolean = true;
+  @State splashOpacity: number = 1;
+  @State promptDetailOpen: boolean = false;
+  @State approvalDetailOpenId: string = '';
+  @State fileActionStatus: string = '';
+  @State manualRefreshing: boolean = false;
+  private lastSavedSyncAt: number = 0;
+  private fileActionRunning: boolean = false;
+  private notifySid: string = '';
+  private wasWorkingForNotify: boolean = false;
+  private lastNotifiedEndKey: string = '';
+  private pendingNotifyTimer: number = -1;
   @State widthVp: number = 0;
   @State heightVp: number = 0;
+  @State logFilter: string = 'ALL';
+  @State logEntries: LogEntry[] = [];
+  @State dbStats: LocalDbStats = { sessions: 0, messages: 0 };
+  @State quotaSource: string = '';
+  @State quotaSampledAt: number = 0;
+  private latestLifecycleQuota?: LifecycleQuota = undefined;
+  private lastPersistedOffset: number = -1;
   @State rail: boolean = true;
   private readonly restingComposerHeight: number = 50;
   @State presentSheet: boolean = true;
@@ -176,6 +993,9 @@ struct Index {
   @State attachments:Attachment[]=[];
   @State activeAttachment?:Attachment=undefined;
   private parsedAttachments:Map<string,AttachmentMessage>=new Map();
+  private sentThumbCache: Map<string, string> = new Map();
+  private sentThumbPending: Set<string> = new Set();
+  @State sentThumbVersion: number = 0;
   @State uploading:string='';
   @State uploadBytes:number=0;
   private uploadId:string='';
@@ -192,6 +1012,13 @@ struct Index {
   private firstChatItem: number = 0;
   private lastChatItem: number = 0;
   private chatHeight: number = 0;
+  @State atChatBottom: boolean = true;
+  private pendingScrollToBottom: boolean = false;
+  private bottomScrollTimer: number = -1;
+  private bottomSettleTimer: number = -1;
+  private scrollingToLatestUntil: number = 0;
+  private suppressAutoLoadUntil: number = 0;
+  private lastPromptLogKey: string = '';
   private historyInFlight: boolean = false;
   private overrides: Record<string,boolean> = {};
   @State screen: Screen = {};
@@ -212,6 +1039,10 @@ struct Index {
   private sheetScroller: Scroller = new Scroller();
   private sheetOffset: number = 0;
   private refCache: Map<string,MessageFileCache> = new Map();
+  private fileExistsCache: Map<string, boolean> = new Map();
+  private fileExistsPending: Set<string> = new Set();
+  @State fileExistsVersion: number = 0;
+  private lastFalseReprobeAt: number = 0;
   @State sourceLines: PreviewLines = new PreviewLines('');
   @State reading: boolean = false;
   @State readBlocks: ReadBlock[] = [];
@@ -232,7 +1063,13 @@ struct Index {
   private autoDetachNextAt: number = 0;
   private timer: number = -1;
   private bgKeepaliveTimer: number = -1;
+  private reconnectTimer: number = -1;
+  private networkDebounceTimer: number = -1;
+  private reconnectAttempt: number = 0;
+  private manualDisconnect: boolean = false;
+  private lastLinkCheckAt: number = 0;
   private polling: boolean = false;
+  private pageShownOnce: boolean = false;
   private idleCallback?: () => void;
   private connectPromise?: Promise<boolean> = undefined;
   private resumePromise?: Promise<boolean> = undefined;
@@ -248,31 +1085,281 @@ struct Index {
     this.foldWork = this.core.get('foldWork') !== 'off';
     this.rail = this.core.get('rail') !== 'closed';
     this.startPolling();
+    setTimeout(() => {
+      try {
+        this.getUIContext().animateTo({ duration: 240, curve: Curve.EaseOut }, () => {
+          this.splashOpacity = 0;
+        });
+      } catch {
+        this.splashOpacity = 0;
+      }
+      setTimeout(() => { this.showSplash = false; }, 260);
+    }, 580);
     if (this.host.pin && this.deviceKey.id) {
       this.ensureHostConnected(false, true);
     }
+  }
+  private onNotifyOpenSid(): void {
+    const sid = this.notifyOpenSid;
+    if (!sid || sid === this.selected) return;
+    const match = this.saved.find((s: Session) => s.id === sid);
+    if (match) this.openSavedImmediate(match);
+  }
+  private resetNotifyState(): void {
+    if (this.pendingNotifyTimer >= 0) {
+      clearTimeout(this.pendingNotifyTimer);
+      this.pendingNotifyTimer = -1;
+    }
+    this.wasWorkingForNotify = false;
+    this.notifySid = '';
+    liveViewActivity.clear();
+  }
+  private syncLiveView(): void {
+    const sid = this.selected;
+    if (!sid || !this.live) {
+      liveViewActivity.clear();
+      return;
+    }
+    const title = this.titleText || 'Claude Remote';
+    const live = this.liveWorkRow;
+    const stepCount = live?.liveSteps ? live.liveSteps.length : 0;
+    const subagents = live?.agentCount ?? 0;
+
+    let phase: LiveWorkPhase = 'idle';
+    let shortTitle = '工作中';
+    let detail = '';
+    let actionId = '';
+    let startedAtMs: number | undefined = undefined;
+
+    if (this.approvals.length > 0 || this.screen.phase === 'approval' || (this.screen.pendingApprovalCount ?? 0) > 0) {
+      phase = 'approval';
+      shortTitle = '待审批';
+      const tool = this.approvals.length > 0 ? this.approvals[0].tool : '';
+      detail = tool ? '请求使用 ' + tool.slice(0, 40) : 'Claude 正在等待工具授权';
+      actionId = 'approval:' + tool;
+    } else if (this.question || this.screen.phase === 'menu') {
+      phase = 'question';
+      shortTitle = '待选择';
+      detail = this.question?.title ? this.question.title.slice(0, 56) : 'Claude 正在等待你的选择';
+      actionId = 'question:' + (this.question?.id || 'menu');
+    } else if (live && live.kind === 'live-agents') {
+      phase = 'agents';
+      shortTitle = subagents > 1 ? String(subagents) + '个代理' : '子代理';
+      detail = (live.agentLabel || live.text || '子代理运行中').slice(0, 64);
+      actionId = 'agents:' + live.id;
+      startedAtMs = live.agentStartedAt || live.startedAt;
+    } else if (live && live.activeToolName && live.activeToolName !== 'thinking') {
+      phase = 'tool';
+      let startPath: string | undefined = undefined;
+      if (live.activeToolId) {
+        for (let i = this.records.length - 1; i >= 0; i--) {
+          const rec = this.records[i];
+          if (rec.kind === 'start' && rec.tool === live.activeToolId) {
+            startPath = rec.path;
+            break;
+          }
+        }
+      }
+      const desc = describeLiveTool(live.activeToolName, live.runningCmd || live.text, startPath);
+      shortTitle = desc.shortTitle;
+      detail = desc.detail;
+      actionId = 'tool:' + (live.activeToolId || live.id);
+      startedAtMs = live.cmdStartedAt || live.startedAt;
+    } else if (live && (live.activeToolName === 'thinking' || (live.text || '').indexOf('思考') >= 0)) {
+      phase = 'thinking';
+      shortTitle = '思考中';
+      detail = (live.text || '正在思考').slice(0, 60);
+      actionId = 'thinking:' + live.id;
+      startedAtMs = live.cmdStartedAt || live.startedAt;
+    } else if (live || this.screen.phase === 'busy' || this.screen.nativeInput === 'busy' || Boolean(this.screen.backgroundTasks) || Boolean(this.conflict?.busyExternal)) {
+      phase = 'working';
+      shortTitle = '工作中';
+      detail = (live?.runningCmd || live?.text || this.screen.backgroundTasks || 'Claude 正在处理任务').slice(0, 60);
+      actionId = 'working:' + (live?.id || this.screen.phase || 'busy');
+      startedAtMs = live?.cmdStartedAt || live?.startedAt;
+    }
+
+    liveViewActivity.sync({
+      sid: sid,
+      sessionTitle: title,
+      phase: phase,
+      detail: detail,
+      shortTitle: shortTitle,
+      actionId: actionId,
+      startedAtMs: startedAtMs,
+      stepCount: stepCount,
+      activeSubagents: subagents
+    });
+  }
+  private evaluateTaskCompletionNotification(): void {
+    const sid = this.selected;
+    if (!sid || !this.ready) return;
+    const workingNow = Boolean(this.liveWorkRow) || this.screen.phase === 'busy' || this.screen.nativeInput === 'busy' || Boolean(this.screen.backgroundTasks);
+    if (workingNow) {
+      if (this.pendingNotifyTimer >= 0) {
+        clearTimeout(this.pendingNotifyTimer);
+        this.pendingNotifyTimer = -1;
+      }
+      this.notifySid = sid;
+      this.wasWorkingForNotify = true;
+      return;
+    }
+    if (!this.wasWorkingForNotify || this.notifySid !== sid) return;
+    if (this.question || this.approvals.length > 0) return;
+    if (this.screen.phase !== 'idle') return;
+    let finishedMsg: Message | undefined = undefined;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      if (this.messages[i].turnStats) {
+        finishedMsg = this.messages[i];
+        break;
+      }
+    }
+    if (!finishedMsg || !finishedMsg.turnStats) return;
+    const endKey = sid + ':' + finishedMsg.id + ':' + String(finishedMsg.turnStats.finishedAt);
+    if (endKey === this.lastNotifiedEndKey) {
+      this.wasWorkingForNotify = false;
+      return;
+    }
+    if (this.pendingNotifyTimer >= 0) return;
+    const targetSid = sid;
+    const targetTitle = this.titleText || 'Claude Remote';
+    const preview = finishedMsg.kind === 'assistant' ? (finishedMsg.text || '') : '任务已完成，点击查看结果';
+    const statsText = formatTurnStatsText(finishedMsg.turnStats);
+    this.pendingNotifyTimer = setTimeout(() => {
+      this.pendingNotifyTimer = -1;
+      if (this.selected !== targetSid || !this.wasWorkingForNotify) return;
+      const stillWorking = Boolean(this.liveWorkRow) || this.screen.phase === 'busy' || this.screen.nativeInput === 'busy' || Boolean(this.screen.backgroundTasks);
+      if (stillWorking || this.question || this.approvals.length > 0 || this.screen.phase !== 'idle') return;
+      this.wasWorkingForNotify = false;
+      this.lastNotifiedEndKey = endKey;
+      void taskNotifier.notifyTaskCompleted(this.core.context, targetSid, targetTitle, preview, statsText);
+      liveViewActivity.sync({
+        sid: targetSid,
+        sessionTitle: targetTitle,
+        phase: 'finished',
+        detail: statsText ? '回合已结束 · ' + statsText : '回合已结束',
+        shortTitle: '已结束',
+        actionId: 'finished:' + endKey,
+        stepCount: 0,
+        activeSubagents: 0
+      });
+    }, 1500);
+  }
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
+  }
+  private canAutoReconnect(): boolean {
+    if (this.manualDisconnect || !this.host.pin || !this.deviceKey.id) return false;
+    return !['form', 'trust', 'keys', 'authorize', 'forget'].includes(this.panel);
+  }
+  private scheduleReconnect(reason: string, immediate: boolean = false): void {
+    if (!this.canAutoReconnect()) return;
+    if (this.connectPromise || this.resumePromise) return;
+    this.clearReconnectTimer();
+    const delays: number[] = [1000, 2000, 4000, 8000, 15000, 30000];
+    const delay = immediate ? 0 : !this.networkOnline ? 15000 : delays[Math.min(this.reconnectAttempt, delays.length - 1)];
+    appLog.info('SSH', 'Schedule reconnect reason=' + reason + ' attempt=' + String(this.reconnectAttempt + 1) + ' delayMs=' + String(delay));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = -1;
+      if (this.live || !this.canAutoReconnect()) return;
+      this.reconnectAttempt += 1;
+      void this.ensureAliveAfterResume(true, 'auto:' + reason);
+    }, delay);
+  }
+  private onNetworkLost(): void {
+    if (this.networkLostSeq <= 0) return;
+    appLog.warn('Net', 'Network lost seq=' + String(this.networkLostSeq) + ' live=' + String(this.live));
+    this.clearReconnectTimer();
+    if (this.networkDebounceTimer >= 0) {
+      clearTimeout(this.networkDebounceTimer);
+      this.networkDebounceTimer = -1;
+    }
+    if (this.live || this.core.owner) {
+      void this.core.abort();
+      this.live = false;
+      this.ready = false;
+      this.exclusive = false;
+    }
+  }
+  private onNetworkChange(): void {
+    if (this.networkChangeSeq <= 0) return;
+    appLog.info('Net', 'Network changed/available seq=' + String(this.networkChangeSeq) + ' live=' + String(this.live));
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    if (this.networkDebounceTimer >= 0) {
+      clearTimeout(this.networkDebounceTimer);
+      this.networkDebounceTimer = -1;
+    }
+    this.networkDebounceTimer = setTimeout(() => {
+      this.networkDebounceTimer = -1;
+      if (!this.canAutoReconnect()) return;
+      void this.ensureAliveAfterResume(!this.live, 'net-change');
+    }, 350);
+  }
+  private headerStatusLabel(): string {
+    if (!this.host.name) return '远端工作区';
+    if (this.live) return '已连接';
+    if (this.connecting) return '重连中…';
+    if (!this.networkOnline) return '等待网络';
+    return '未连接 · 点此重连';
+  }
+  private hostStatusLabel(): string {
+    if (!this.host.user) return 'SSH 连接';
+    if (this.live) return '已连接';
+    if (this.connecting) return '重连中…';
+    if (!this.networkOnline) return '等待网络';
+    return '待连接';
   }
   private startPolling(): void {
     this.stopBgKeepalive();
     if (this.timer < 0) this.timer = setInterval(() => {
       if (this.busy || this.polling) return;
       if (!this.live) {
-        if (this.host.pin && this.deviceKey.id && !this.connecting && !this.panel) {
-          this.ensureAliveAfterResume();
+        if (this.canAutoReconnect() && !this.connecting && !this.resumePromise && this.reconnectTimer < 0) {
+          this.scheduleReconnect('poll-offline', this.reconnectAttempt === 0);
         }
         return;
       }
       if (this.selected && this.selected === this.core.sid && this.core.identity && (!this.panel || this.panel==='usage') && !this.previewing) this.refresh();
       else if (this.conflict && this.selected === this.conflict.session.id && !this.panel && !this.previewing) this.pollConflict();
-      else this.checkLink();
+      else if (this.selected && !this.core.boundTo(this.selected) && !this.conflict && this.canAutoReconnect() &&
+        !this.connecting && !this.resumePromise && (!this.panel || this.panel==='usage') && !this.previewing &&
+        Date.now() - this.lastLinkCheckAt >= 5000) {
+        this.lastLinkCheckAt = Date.now();
+        void this.ensureAliveAfterResume(false, 'rebind-session');
+      }
+      else if (Date.now() - this.lastLinkCheckAt >= 15000) this.checkLink();
     }, 2400);
   }
   private startBgKeepalive(): void {
     if (this.bgKeepaliveTimer >= 0) return;
+    let ticks = 0;
     this.bgKeepaliveTimer = setInterval(() => {
-      if (!this.live || this.polling || this.busy) return;
-      this.core.keepalive().catch((): boolean => false);
-    }, 15000);
+      ticks += 1;
+      if (this.polling || this.busy) return;
+      if (!this.live) {
+        if (this.canAutoReconnect() && !this.connecting && !this.resumePromise && this.reconnectTimer < 0 && this.networkOnline) {
+          this.scheduleReconnect('bg-offline', false);
+        }
+        return;
+      }
+      if (this.wasWorkingForNotify && this.selected && this.selected === this.core.sid && this.core.identity) {
+        void this.refresh();
+      } else if (ticks % 3 === 0) {
+        void this.core.keepalive().then((ok: boolean) => {
+          if (!ok && !this.connecting && !this.resumePromise && this.canAutoReconnect()) {
+            appLog.warn('SSH', 'Background keepalive failed, triggering auto-reconnect');
+            this.live = false;
+            this.ready = false;
+            this.exclusive = false;
+            void this.ensureAliveAfterResume(true, 'bg-keepalive');
+          }
+        });
+      }
+    }, 6000);
   }
   private stopBgKeepalive(): void {
     if (this.bgKeepaliveTimer >= 0) {
@@ -280,10 +1367,14 @@ struct Index {
       this.bgKeepaliveTimer = -1;
     }
   }
-  private async ensureHostConnected(preserveCursor: boolean = false, silent: boolean = false): Promise<boolean> {
+  private async ensureHostConnected(preserveCursor: boolean = false, silent: boolean = false, forceReconnect: boolean = false): Promise<boolean> {
     if (!this.host.pin || !this.deviceKey.id) return false;
-    if (await this.core.online().catch((): boolean => false)) {
+    if (!forceReconnect && await this.core.online().catch((): boolean => false)) {
       this.live = true;
+      this.manualDisconnect = false;
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
+      backgroundKeepAlive.setDesired(true);
       return true;
     }
     if (this.connectPromise) return this.connectPromise;
@@ -292,23 +1383,49 @@ struct Index {
     const targetId = this.hostId(targetHost);
     this.connecting = true;
     this.connectPromise = (async (): Promise<boolean> => {
-      try {
-        await this.core.connect(targetHost, targetKey, preserveCursor);
-        if (this.hostId(this.host) === targetId) {
-          this.live = true;
-          if (this.issue === this.refreshError) this.issue = '';
-        }
-        return this.hostId(this.host) === targetId;
-      } catch (e) {
-        if (!silent && this.hostId(this.host) === targetId) {
-          this.issue = (e as Error).message || 'SSH 自动连接失败';
-        }
-        return false;
-      } finally {
-        this.connecting = false;
-        this.connectPromise = undefined;
+      let lastErr = '';
+      if (forceReconnect) {
+        await this.core.abort();
       }
-    })();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await this.core.connect(targetHost, targetKey, preserveCursor);
+          if (this.hostId(this.host) === targetId) {
+            this.live = true;
+            this.manualDisconnect = false;
+            this.reconnectAttempt = 0;
+            this.lastLinkCheckAt = Date.now();
+            this.clearReconnectTimer();
+            if (this.issue === this.refreshError || isSshTransportError(this.issue) || /SSH|连接|断开/.test(this.issue)) this.issue = '';
+            backgroundKeepAlive.setDesired(true);
+            if (!this.selected || this.workspace) this.maybeWarmSyncSavedList();
+          }
+          return this.hostId(this.host) === targetId;
+        } catch (e) {
+          lastErr = (e as Error).message || 'SSH 自动连接失败';
+          appLog.warn('SSH', 'Connect attempt ' + String(attempt + 1) + ' failed: ' + lastErr);
+          const transient = isSshTransportError(lastErr);
+          if (attempt === 0 && transient && this.hostId(this.host) === targetId) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 450));
+            continue;
+          }
+          break;
+        }
+      }
+      if (this.hostId(this.host) === targetId) {
+        this.live = false;
+        if (!silent) {
+          this.issue = lastErr || 'SSH 自动连接失败';
+        }
+      }
+      return false;
+    })().finally(() => {
+      this.connecting = false;
+      this.connectPromise = undefined;
+      if (!this.live && this.hostId(this.host) === targetId && this.canAutoReconnect()) {
+        this.scheduleReconnect('connect-retry', false);
+      }
+    });
     return this.connectPromise;
   }
   private async reattachInPlace(s: Session): Promise<boolean> {
@@ -331,14 +1448,18 @@ struct Index {
       return false;
     }
   }
-  private ensureAliveAfterResume(): Promise<boolean> {
+  private ensureAliveAfterResume(forceReconnect: boolean = false, reason: string = 'resume'): Promise<boolean> {
     if (this.resumePromise) return this.resumePromise;
     this.resumePromise = (async (): Promise<boolean> => {
-      if (!this.host.pin || !this.deviceKey.id) return false;
+      if (!this.host.pin || !this.deviceKey.id || this.manualDisconnect) return false;
       try {
-        const sshOk = await this.core.keepalive();
+        const sshOk = forceReconnect ? false : await this.core.keepalive();
         if (sshOk) {
           this.live = true;
+          this.reconnectAttempt = 0;
+          this.lastLinkCheckAt = Date.now();
+          this.clearReconnectTimer();
+          backgroundKeepAlive.setDesired(true);
           if (this.selected && !this.core.boundTo(this.selected)) {
             const target = this.saved.find((item: Session) => item.id === this.selected) || this.conflict?.session;
             if (target) await this.reattachInPlace(target);
@@ -348,7 +1469,11 @@ struct Index {
           }
           return true;
         }
-        const reconnected = await this.ensureHostConnected(!!this.selected, true);
+        appLog.info('SSH', 'Auto-reconnecting reason=' + reason + ' selected=' + (this.selected ? this.selected.slice(0, 8) : 'none'));
+        this.live = false;
+        this.ready = false;
+        this.exclusive = false;
+        const reconnected = await this.ensureHostConnected(!!this.selected, true, true);
         if (!reconnected) return false;
         if (this.selected) {
           const target = this.saved.find((item: Session) => item.id === this.selected) || this.conflict?.session;
@@ -371,8 +1496,12 @@ struct Index {
   }
   private onAppResume(): void {
     if (this.appResumeSeq > 0) {
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
       this.startPolling();
-      this.ensureAliveAfterResume();
+      void this.ensureAliveAfterResume(false, 'foreground').then((ok: boolean) => {
+        if (ok && (!this.selected || this.workspace)) this.maybeWarmSyncSavedList();
+      });
     }
   }
   private async pollConflict(): Promise<void> {
@@ -384,7 +1513,7 @@ struct Index {
       const follow = !this.messages.length || (!(this.widthVp < 600 && this.workspace) && this.scroller.isAtEnd());
       this.applyLivePage(page);
       this.updateRows();
-      if (follow && page.events.length) this.scroller.scrollEdge(Edge.Bottom);
+      if (follow && page.events.length) this.scrollToLatest(false);
       if (c.busyExternal) {
         const report = await this.core.inspectSession(c.session.id);
         const readyToTakeOver = report.state === 'active' || report.state === 'absent' ||
@@ -408,14 +1537,16 @@ struct Index {
     }
   }
   private async checkLink():Promise<void> {
+    this.lastLinkCheckAt = Date.now();
     const owner=this.core.owner;
     const online=await this.core.keepalive();
-    if (!online && owner===this.core.owner) {
-      if (this.host.pin && this.deviceKey.id) {
-        const recovered = await this.ensureAliveAfterResume();
+    if (!online && (owner===this.core.owner || !this.core.owner)) {
+      if (this.canAutoReconnect()) {
+        const recovered = await this.ensureAliveAfterResume(true, 'check-link');
         if (recovered) return;
       }
       this.live=false; this.meters=[]; this.ready=false; this.exclusive=false; this.question=undefined; this.approvals=[];
+      if (this.canAutoReconnect()) this.scheduleReconnect('check-link', false);
     }
   }
   onPageHide(): void {
@@ -424,20 +1555,122 @@ struct Index {
   }
   onPageShow(): void {
     this.startPolling();
-    if (this.host.pin && this.deviceKey.id) {
-      this.ensureAliveAfterResume();
+    if (!this.pageShownOnce) {
+      this.pageShownOnce = true;
+      return;
+    }
+    if (this.canAutoReconnect()) {
+      this.reconnectAttempt = 0;
+      this.clearReconnectTimer();
+      void this.ensureAliveAfterResume(false, 'page-show');
     }
   }
   aboutToDisappear(): void {
     if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
+    this.clearReconnectTimer();
+    if (this.networkDebounceTimer >= 0) { clearTimeout(this.networkDebounceTimer); this.networkDebounceTimer = -1; }
+    this.clearBottomScrollTimers();
     this.stopBgKeepalive();
+    this.resetNotifyState();
+  }
+  private clearBottomScrollTimers(): void {
+    if (this.bottomScrollTimer !== -1) { clearTimeout(this.bottomScrollTimer); this.bottomScrollTimer = -1; }
+    if (this.bottomSettleTimer !== -1) { clearTimeout(this.bottomSettleTimer); this.bottomSettleTimer = -1; }
+  }
+  private totalChatItems(): number {
+    let count = 0;
+    if (this.earlierBoundary > 0) count += 1;
+    count += this.messages.length;
+    if (this.liveWorkRow) count += 1;
+    count += this.approvals.length;
+    if (this.screen.openMenuField && this.screen.canControl) count += 1;
+    if (this.question && !this.approvals.length) count += 1;
+    count += this.queue.filter((v: QueuedItem) => !v.guide).length;
+    return count;
+  }
+  private updateBottomState(last?: number): void {
+    if (Date.now() < this.scrollingToLatestUntil) return;
+    const total = this.totalChatItems();
+    if (total <= 1) {
+      if (!this.atChatBottom) this.atChatBottom = true;
+      return;
+    }
+    let atEnd = false;
+    try {
+      atEnd = this.scroller.isAtEnd();
+    } catch {
+      atEnd = (last !== undefined ? last : this.lastChatItem) >= total - 1;
+    }
+    if (atEnd !== this.atChatBottom) {
+      this.atChatBottom = atEnd;
+    }
+  }
+  private scrollToLatest(animated: boolean = false): void {
+    const total = this.totalChatItems();
+    if (total <= 0) {
+      this.atChatBottom = true;
+      return;
+    }
+    const lastIdx = total - 1;
+    this.scrollingToLatestUntil = Date.now() + (animated ? 420 : 180);
+    this.atChatBottom = true;
+    try {
+      this.scroller.scrollToIndex(lastIdx, animated, ScrollAlign.END);
+    } catch { /* scroller may not be attached yet */ }
+    this.clearBottomScrollTimers();
+    this.bottomScrollTimer = setTimeout(() => {
+      this.bottomScrollTimer = -1;
+      const curTotal = this.totalChatItems();
+      if (curTotal <= 0) return;
+      try {
+        this.scroller.scrollToIndex(curTotal - 1, false, ScrollAlign.END);
+        this.scroller.scrollEdge(Edge.Bottom);
+      } catch { /* ignore */ }
+      this.atChatBottom = true;
+    }, animated ? 260 : 60);
+  }
+  private scheduleInitialScrollToBottom(sid: string): void {
+    this.pendingScrollToBottom = true;
+    this.atChatBottom = true;
+    this.clearBottomScrollTimers();
+    this.bottomScrollTimer = setTimeout(() => {
+      this.bottomScrollTimer = -1;
+      if (this.selected === sid && this.pendingScrollToBottom) {
+        this.scrollToLatest(false);
+      }
+    }, 45);
+    this.bottomSettleTimer = setTimeout(() => {
+      this.bottomSettleTimer = -1;
+      if (this.selected === sid && this.pendingScrollToBottom) {
+        this.scrollToLatest(false);
+      }
+    }, 200);
+  }
+  private scrollToEarliestLoaded(): void {
+    if (!this.selected || !this.messages.length) return;
+    this.pendingScrollToBottom = false;
+    this.scrollingToLatestUntil = 0;
+    this.clearBottomScrollTimers();
+    this.suppressAutoLoadUntil = Date.now() + 900;
+    const firstMsgIdx = this.earlierBoundary > 0 ? 1 : 0;
+    try {
+      this.scroller.scrollToIndex(firstMsgIdx, true, ScrollAlign.START);
+    } catch { /* ignore */ }
+    if (this.totalChatItems() > 1) {
+      this.atChatBottom = false;
+    }
   }
   onBackPress(): boolean {
-    if (this.busy) return true;
     if (this.sidebarTarget) { this.sidebarTarget=undefined; return true; }
     if (this.previewing) { this.closePreview(); return true; }
-    if (this.panel) { this.closePanel(); return true; }
-    if (!this.workspace && this.widthVp < 600) { this.workspace = true; return true; }
+    if (this.panel) {
+      const parent = this.parentPanel();
+      if (parent) { this.panel = parent; this.issue = ''; return true; }
+      this.closePanel();
+      return true;
+    }
+    if (this.busy) return true;
+    if (!this.workspace && this.effWidthVp() < 600) { this.workspace = true; return true; }
     return false;
   }
   private dismiss(): void { this.panel = ''; this.issue = ''; this.password = ''; }
@@ -456,23 +1689,131 @@ struct Index {
     if (this.busy) return;
     this.busy = true; this.issue = '';
     try {
-      if (this.polling) await new Promise<void>((resolve) => { this.idleCallback = resolve; });
+      if (this.polling) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            if (this.idleCallback === finish) this.idleCallback = undefined;
+            resolve();
+          };
+          this.idleCallback = finish;
+          setTimeout(finish, 2500);
+        });
+      }
       await job();
-    } catch (e) { this.issue = (e as Error).message || String(e); }
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      if (isSshTransportError(msg) && this.canAutoReconnect()) {
+        appLog.warn('SSH', 'Action hit transport error, auto-reconnecting: ' + msg);
+        this.live = false;
+        this.ready = false;
+        this.exclusive = false;
+        const safeAutoRetry = isPreSendDropError(msg);
+        const recovered = await this.ensureAliveAfterResume(true, 'action-drop');
+        if (recovered && safeAutoRetry) {
+          try {
+            await job();
+            this.issue = '';
+            return;
+          } catch (retryErr) {
+            const retryMsg = (retryErr as Error).message || String(retryErr);
+            this.issue = retryMsg;
+            appLog.error('Action', retryMsg);
+            return;
+          }
+        }
+        this.issue = recovered ? 'SSH 连接已自动恢复，请重新操作' : 'SSH 已断开，正在后台自动重连…';
+        appLog.error('Action', msg);
+        return;
+      }
+      this.issue = msg;
+      appLog.error('Action', msg);
+    }
     finally { this.busy = false; }
   }
-  private async refresh(snapshot?:ControlData): Promise<void> {
+  private updateQuotaMeters(data: ControlData): void {
+    const usage = data.sample;
+    const lc = data.lifecycleQuota;
+    if (lc && lc.limits) this.latestLifecycleQuota = lc;
+    const effectiveLc = lc && lc.limits ? lc : this.latestLifecycleQuota;
+
+    const values: UsageMeter[] = [];
+    const now = Date.now();
+    const sampleTs = usage && usage.sid === this.selected ? (usage.sample_ts || 0) : 0;
+    const sampleMs = sampleTs * 1000;
+    const sampleValid = !!usage && usage.sid === this.selected && sampleMs > 0 && sampleMs <= now + 15000;
+
+    if (sampleValid && usage?.ctx?.used_pct !== undefined) {
+      this.addMeter(values, '上下文', usage.ctx.used_pct);
+    }
+
+    const lcTs = effectiveLc?.sampled_ts || 0;
+    const sampleHasLimits = sampleValid && (usage?.limits?.five_hour?.used_pct !== undefined || usage?.limits?.seven_day?.used_pct !== undefined);
+    const lcHasLimits = !!effectiveLc?.limits && (effectiveLc.limits.five_hour?.used_pct !== undefined || effectiveLc.limits.seven_day?.used_pct !== undefined);
+
+    const useLc = lcHasLimits && (!sampleHasLimits || lcTs >= sampleTs);
+    const activeLimits = useLc ? effectiveLc?.limits : sampleHasLimits ? usage?.limits : undefined;
+
+    if (activeLimits) {
+      this.addMeter(values, '5 小时额度', activeLimits.five_hour?.used_pct, activeLimits.five_hour?.resets_at);
+      this.addMeter(values, '7 天额度', activeLimits.seven_day?.used_pct, activeLimits.seven_day?.resets_at);
+      this.quotaSource = useLc ? (effectiveLc?.source || '服务器快照') : '会话状态行';
+      this.quotaSampledAt = useLc ? lcTs : sampleTs;
+    } else if (!values.length) {
+      this.quotaSource = '';
+      this.quotaSampledAt = 0;
+    }
+    this.meters = values;
+  }
+  private async refreshQuotaNow(): Promise<void> {
+    if (!this.live) {
+      const ok = await this.ensureHostConnected(!!this.selected, true);
+      if (!ok) return;
+    }
+    if (this.selected && this.core.boundTo(this.selected)) {
+      await this.refresh();
+      return;
+    }
+    const lc = await this.core.fetchLifecycleQuota();
+    if (lc && lc.limits) {
+      this.updateQuotaMeters({ lifecycleQuota: lc });
+    }
+  }
+  private refreshSettingsStats(): void {
+    this.logEntries = appLog.entries(this.logFilter);
+    void this.localDb.getStats().then((st: LocalDbStats) => { this.dbStats = st; });
+  }
+  private refreshLogs(filter?: string): void {
+    if (filter !== undefined) this.logFilter = filter;
+    this.logEntries = appLog.entries(this.logFilter);
+  }
+  private async refresh(snapshot?:ControlData, forceScrollLatest: boolean = false): Promise<void> {
     this.polling = true;
     try {
-      const page = await this.core.messages();
+      let page = await this.core.messages();
       const next=reconcileGuides(this.queue,page.events,page.identity,this.core.identity);
       if (next!==this.queue) { this.queue=next; await this.saveQueue(); }
-      const follow = !this.messages.length || (!(this.widthVp<600 && this.workspace) && this.scroller.isAtEnd());
+      const follow = forceScrollLatest || !this.messages.length || (!(this.widthVp<600 && this.workspace) && (this.pendingScrollToBottom || this.scroller.isAtEnd()));
       this.applyLivePage(page);
+      let extraReads = 0;
+      while (page.more && extraReads < 2 && this.selected === this.core.sid) {
+        extraReads += 1;
+        page = await this.core.messages();
+        const nextMore = reconcileGuides(this.queue, page.events, page.identity, this.core.identity);
+        if (nextMore !== this.queue) { this.queue = nextMore; await this.saveQueue(); }
+        this.applyLivePage(page);
+      }
       let data = snapshot || await this.core.control('read');
       if (this.issue===this.refreshError) this.issue='';
       this.refreshError='';
+      this.lastLinkCheckAt = Date.now();
       this.ready = true; this.screen = data.view || {}; this.exclusive = data.exclusive === true;
+      if (!this.exclusive && (this.screen.attachedClients || 0) > 1) {
+        appLog.info('Peers', 'sid=' + this.selected.slice(0, 8) + ' clients=' + String(this.screen.attachedClients) +
+          ' idle=' + String(this.screen.peerIdleSeconds ?? -1) + ' canControl=' + String(this.screen.canControl === true));
+      }
       // 单人串行接力：若另一端（如公司 Mac）已静默且允许接管，自动 detach 闲置视图以立刻获得独占控制权（不中断远端进程）。
       if (!this.exclusive && this.screen.canControl === true && Date.now() >= this.autoDetachNextAt) {
         this.autoDetachNextAt = Date.now() + 8000;
@@ -483,22 +1824,44 @@ struct Index {
           this.exclusive = taken.exclusive === true;
         }
       }
+      const prevQuestionId = this.question?.id;
       const question = data.promptLines ? parseTerminalPromptLines(data.promptLines) : undefined;
-      if (question?.id !== this.question?.id) this.answerDraft = '';
+      if (question?.id !== prevQuestionId) {
+        this.answerDraft = '';
+        this.promptDetailOpen = false;
+      }
+      if (question && question.id !== prevQuestionId) {
+        this.lastPromptLogKey = question.id;
+        appLog.info('Prompt', 'Detected ' + question.kind + ' options=' + String(question.options.length) +
+          ' tabs=' + String(question.tabs ? question.tabs.length : 0) + ' title=' + question.title.slice(0, 60));
+      } else if (!question && data.promptLines && data.promptLines.length > 0 && this.screen.phase === 'menu') {
+        const tailText = data.promptLines.slice(-6).map((s: string) => s.trim()).filter((s: string) => s.length > 0).join(' | ');
+        const missKey = 'miss:' + tailText.slice(0, 80);
+        if (missKey !== this.lastPromptLogKey) {
+          this.lastPromptLogKey = missKey;
+          appLog.warn('Prompt', 'Unparsed menu promptLines tail=' + tailText.slice(0, 140));
+        }
+      }
       this.question = question;
       this.updateRows();
-      if (follow && page.events.length) this.scroller.scrollEdge(Edge.Bottom);
-      const usage = data.sample;
-      const measured = (usage?.sample_ts || 0) * 1000;
-      const now = Date.now();
-      if (usage && usage.sid === this.selected && measured >= (data.quotaStartedAt || now) && measured <= now + 5000) {
-        const values:UsageMeter[]=[];
-        this.addMeter(values,'上下文',usage.ctx?.used_pct);
-        this.addMeter(values,'5 小时额度',usage.limits?.five_hour?.used_pct);
-        this.addMeter(values,'7 天额度',usage.limits?.seven_day?.used_pct);
-        this.meters=values;
-      } else this.meters=[];
+      if (page.events.length > 0) {
+        this.lastFalseReprobeAt = Date.now();
+        this.verifyVisibleFileRefs(true);
+      } else if (this.hasMissingFileRefs() && Date.now() - this.lastFalseReprobeAt >= 8000) {
+        this.lastFalseReprobeAt = Date.now();
+        this.verifyVisibleFileRefs(true);
+      }
+      const shouldSnapBottom = this.pendingScrollToBottom || (follow && (page.events.length > 0 || (!!question && question.id !== prevQuestionId)));
+      if (shouldSnapBottom) {
+        this.pendingScrollToBottom = false;
+        this.scrollToLatest(false);
+      } else {
+        this.updateBottomState();
+      }
+      this.updateQuotaMeters(data);
       this.approvals = this.screen.pendingApprovalCount ? (await this.core.control('approval-read')).approvals || [] : [];
+      this.evaluateTaskCompletionNotification();
+      this.syncLiveView();
       if (this.queue.length && !this.queue.some((v:QueuedItem) => !!v.guide || v.uncertain) && !this.question && writablePrompt(this.screen,this.exclusive)) {
         const first = this.queue[0];
         let claimed = false;
@@ -522,12 +1885,13 @@ struct Index {
       }
     } catch(e) {
       const msg = (e as Error).message || '';
-      const dropped = /SSH|断开|已结束|已切换|已更换|读取中断|写入中断/.test(msg);
-      if (dropped && this.host.pin && this.deviceKey.id && !this.resumePromise) {
+      const dropped = isSshTransportError(msg);
+      if (dropped && this.canAutoReconnect() && !this.resumePromise) {
+        appLog.warn('SSH', 'Refresh hit transport drop: ' + msg);
         this.polling = false;
         this.idleCallback?.();
         this.idleCallback = undefined;
-        const recovered = await this.ensureAliveAfterResume();
+        const recovered = await this.ensureAliveAfterResume(true, 'refresh-drop');
         if (recovered) return;
       }
       this.ready=this.core.boundTo(this.selected); this.exclusive=false; this.screen={}; this.question=undefined; this.approvals=[];
@@ -542,20 +1906,57 @@ struct Index {
       }
     }
   }
-  private async attach(s: Session, create: boolean, keepComposer: boolean = false): Promise<void> {
+  private async hydrateFromCache(s: Session, keepComposer: boolean): Promise<boolean> {
+    const sameSession = this.selected === s.id;
+    const hostKey = this.hostId(this.host);
+    void this.localDb.saveSessionMeta(hostKey, s.id, s.summary || '', s.cwd || '', s.conversationExcerpt || '', s.mtime || 0);
+    const cached = await this.localDb.loadSession(hostKey, s.id);
+    if (!cached || !cached.records.length) return false;
+    this.selected = s.id;
+    this.titleText = s.summary || '会话';
+    this.records = cached.records;
+    this.sentEchoes = [];
+    this.earlierBoundary = cached.earliestBefore;
+    this.earlierError = '';
+    this.firstChatItem = 0;
+    this.overrides = {};
+    this.refCache.clear();
+    if (!sameSession) {
+      this.resetFileExistsCache();
+      this.resetNotifyState();
+    }
+    this.parsedAttachments.clear();
+    this.lastPersistedOffset = cached.tailOffset;
+    if (!(keepComposer && sameSession)) {
+      this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
+      this.draft = this.core.get(this.storage('draft-' + s.id));
+    }
+    this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
+    this.core.restoreCursor(s.id, cached.transcriptId, cached.tailOffset, s.cwd || WORKSPACE);
+    this.updateRows();
+    this.workspace = false;
+    this.dismiss();
+    this.scheduleInitialScrollToBottom(s.id);
+    return true;
+  }
+  private async attach(s: Session, create: boolean, keepComposer: boolean = false, alreadyHydrated: boolean = false): Promise<void> {
     const sameSession = this.selected === s.id;
     const savedDraft = this.draft;
     const savedAttachments = this.attachments;
-    try { await this.core.open(s, create); }
+    const hydrated = !create && (alreadyHydrated ? (this.selected === s.id && this.records.length > 0) : await this.hydrateFromCache(s, keepComposer));
+    if (create) {
+      void this.localDb.saveSessionMeta(this.hostId(this.host), s.id, s.summary || '', s.cwd || '', s.conversationExcerpt || '', s.mtime || 0);
+    }
+    try { await this.core.open(s, create, hydrated); }
     catch (e) {
       const detected = this.core.lastConflict;
       if (detected && detected.session.id === s.id) {
         this.conflict = detected;
         this.confirmConflictAction = false;
         this.ready = false; this.exclusive = false; this.meters = []; this.screen = {}; this.approvals = []; this.question = undefined;
-        if (!sameSession) {
+        if (!sameSession && !hydrated) {
           this.records = []; this.sentEchoes = []; this.earlierBoundary = 0; this.firstChatItem = 0; this.overrides = {};
-          this.messages = []; this.parsedAttachments.clear(); this.refCache.clear();
+          this.messages = []; this.parsedAttachments.clear(); this.refCache.clear(); this.lastPersistedOffset = -1;
           this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
           this.draft = this.core.get(this.storage('draft-' + s.id));
           this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
@@ -578,29 +1979,44 @@ struct Index {
       throw e as Error;
     }
     this.conflict = undefined; this.confirmConflictAction = false; this.autoDetachNextAt = 0;
-    this.ready=false; this.exclusive=false; this.meters=[]; this.screen={}; this.approvals=[];
-    this.fileRoot = this.core.projectRoot; this.refCache.clear();
-    this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
-    this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
-    this.parsedAttachments.clear();
-    if (keepComposer && sameSession) {
-      this.draft = savedDraft;
-      this.attachments = savedAttachments;
-    } else {
-      this.attachments=JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
-      this.draft = this.core.get(this.storage('draft-' + s.id));
+    this.ready=false; this.exclusive=false; this.screen={}; this.approvals=[];
+    this.fileRoot = this.core.projectRoot;
+    if (!hydrated) {
+      this.meters=[]; this.refCache.clear();
+      if (!sameSession) {
+      this.resetFileExistsCache();
+      this.resetNotifyState();
     }
-    this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
+      this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
+      this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
+      this.parsedAttachments.clear(); this.lastPersistedOffset = -1;
+      if (keepComposer && sameSession) {
+        this.draft = savedDraft;
+        this.attachments = savedAttachments;
+      } else {
+        this.attachments=JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
+        this.draft = this.core.get(this.storage('draft-' + s.id));
+      }
+      this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
+    } else {
+      this.question = undefined;
+      this.selected = s.id; this.titleText = s.summary || '会话';
+    }
     this.saved = [s].concat(this.saved.filter((item: Session) => item.id !== s.id));
     await this.core.save(this.storage('sessions'), JSON.stringify(this.saved));
-    this.ready = true; this.workspace = false; this.dismiss(); await this.refresh();
+    this.ready = true; this.workspace = false; this.dismiss();
+    if (!hydrated || this.pendingScrollToBottom) {
+      this.pendingScrollToBottom = true;
+    }
+    await this.refresh();
     if (!this.messages.length && !this.liveWorkRow && this.earlierBoundary > 0) {
       await this.loadEarlierInternal();
+      this.scrollToLatest(false);
     }
     await this.restoreDraftThumbnails();
   }
   private async toggle(): Promise<void> {
-    if (this.widthVp < 600) { this.workspace = !this.workspace; return; }
+    if (this.effWidthVp() < 600) { this.workspace = !this.workspace; return; }
     this.rail = !this.rail; await this.core.save('rail', this.rail ? 'open' : 'closed');
   }
   private async pairing(): Promise<void> {
@@ -608,17 +2024,33 @@ struct Index {
     const fp = await this.core.probe(h);
     const known = this.devices.find((v: Host) => this.hostId(v) === this.hostId(h));
     if (known && known.pin && known.pin !== fp) throw Error('服务器指纹与已信任的记录不符，连接已停止');
+    this.manualDisconnect = true;
+    this.clearReconnectTimer();
+    backgroundKeepAlive.setDesired(false);
     await this.core.close(); this.choose(known || h); this.fingerprint = fp;
     this.panel = known?.pin ? 'keys' : 'trust';
   }
   private async connect(): Promise<void> {
-    await this.core.connect(this.host, this.deviceKey); this.live = true;
+    this.manualDisconnect = false;
+    this.reconnectAttempt = 0;
+    this.clearReconnectTimer();
+    if (this.connectPromise) {
+      const ok = await this.connectPromise;
+      if (!ok) throw Error(this.issue || 'SSH 连接失败');
+    } else {
+      await this.core.connect(this.host, this.deviceKey);
+      this.live = true;
+      this.lastLinkCheckAt = Date.now();
+      backgroundKeepAlive.setDesired(true);
+    }
     const action=this.afterPairing; this.afterPairing='';
     this.dismiss(); this.workspace = true;
     if (action) await this.sessionPanel(action);
   }
-  private addMeter(values:UsageMeter[],label:string,pct?:number):void {
-    if (typeof pct==='number' && pct>=0 && pct<=100) values.push({label:label,percent:pct});
+  private addMeter(values:UsageMeter[],label:string,pct?:number,resetsAt?:number):void {
+    if (typeof pct==='number' && pct>=0 && pct<=100) {
+      values.push({ label:label, percent:pct, resetText:formatLocalResetTime(resetsAt) });
+    }
   }
   private refs(m:Message):FileRef[] {
     const body=this.bodyOf(m).body, cwd=m.cwd || this.core.root;
@@ -628,11 +2060,160 @@ struct Index {
     this.refCache.set(m.id,{body:body,cwd:cwd,path:m.path,refs:refs});
     return refs;
   }
+  private resetFileExistsCache(): void {
+    this.fileExistsCache.clear();
+    this.fileExistsPending.clear();
+    this.lastFalseReprobeAt = 0;
+    this.fileExistsVersion += 1;
+  }
+  private refExistKey(ref: FileRef): string {
+    return (ref.root || this.core.projectRoot || '') + '|' + (ref.path || '');
+  }
+  private isRefExisting(ref: FileRef): boolean {
+    return this.fileExistsCache.get(this.refExistKey(ref)) === true;
+  }
+  private isMessageHrefExisting(href: string, m: Message): boolean {
+    const ref = messageFileLink(href, m.cwd || this.core.root, this.core.projectRoot, this.refs(m));
+    if (!ref) return false;
+    return this.isRefExisting(ref);
+  }
+  private hasMissingFileRefs(): boolean {
+    let missing = false;
+    this.fileExistsCache.forEach((ok: boolean) => {
+      if (!ok) missing = true;
+    });
+    return missing;
+  }
+  private verifyVisibleFileRefs(recheckMissing: boolean = false): void {
+    const sid = this.selected;
+    const baseRoot = this.core.projectRoot;
+    if (!this.live || !sid || !baseRoot) return;
+    const grouped: Map<string, ExistsBatchItem[]> = new Map();
+    const enqueuedKeys: Set<string> = new Set();
+    const enqueue = (targetRoot: string, key: string, paths: string[], name: string): void => {
+      const dedupeKey = targetRoot + '::' + key;
+      if (enqueuedKeys.has(dedupeKey)) return;
+      enqueuedKeys.add(dedupeKey);
+      const list = grouped.get(targetRoot) || [];
+      if (list.length >= 60) return;
+      list.push({ key: key, paths: paths, name: name });
+      grouped.set(targetRoot, list);
+    };
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.kind !== 'assistant' || !m.text) continue;
+      const list = this.refs(m);
+      for (let j = 0; j < list.length; j++) {
+        const ref = list[j];
+        if (!ref.path) continue;
+        const key = this.refExistKey(ref);
+        if (this.fileExistsPending.has(key)) continue;
+        const cached = this.fileExistsCache.get(key);
+        if (cached === true) continue;
+        if (cached === false && !recheckMissing) continue;
+        const primaryRoot = ref.root || baseRoot;
+        const paths: string[] = [ref.path];
+        if (ref.alternatives) {
+          for (let a = 0; a < ref.alternatives.length; a++) {
+            if (!paths.includes(ref.alternatives[a])) paths.push(ref.alternatives[a]);
+          }
+        }
+        const name = fileLabel(ref.path);
+        enqueue(primaryRoot, key, paths, name);
+        if (!ref.root && ref.siblingCandidates) {
+          for (let s = 0; s < ref.siblingCandidates.length; s++) {
+            const sib = ref.siblingCandidates[s];
+            if (sib.root && sib.path) {
+              enqueue(sib.root, key, [sib.path], fileLabel(sib.path));
+            }
+          }
+        }
+      }
+    }
+    if (grouped.size === 0) return;
+    grouped.forEach((items: ExistsBatchItem[], targetRoot: string) => {
+      for (let i = 0; i < items.length; i++) {
+        this.fileExistsPending.add(items[i].key);
+      }
+      void this.core.existsBatch(items, targetRoot).then((res: Record<string, boolean>) => {
+        for (let i = 0; i < items.length; i++) {
+          this.fileExistsPending.delete(items[i].key);
+        }
+        if (this.selected !== sid) return;
+        let changed = false;
+        for (let i = 0; i < items.length; i++) {
+          const k = items[i].key;
+          const ok = res[k] === true;
+          const prev = this.fileExistsCache.get(k);
+          const merged = prev === true || ok;
+          if (prev !== merged) {
+            this.fileExistsCache.set(k, merged);
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.fileExistsVersion += 1;
+        }
+      }).catch(() => {
+        for (let i = 0; i < items.length; i++) {
+          this.fileExistsPending.delete(items[i].key);
+        }
+      });
+    });
+  }
   private attachmentRefs(m:Message):FileRef[] {
-    return m.kind === 'assistant' ? attachmentFiles(this.refs(m)) : [];
+    if (m.kind !== 'assistant') return [];
+    return attachmentFiles(this.refs(m)).filter((ref: FileRef) => this.isRefExisting(ref));
+  }
+  private triggerWorkspaceFiles(): void {
+    appLog.info('Files', 'Tap workspace files');
+    if (!this.host.pin) { this.startHostForm(); return; }
+    if (!this.deviceKey.id) { this.panel = 'keys'; this.issue = ''; return; }
+    this.fileRoot = CLAUDE_WORKSPACE;
+    this.filePath = '';
+    this.fileRows = [];
+    this.moreFiles = false;
+    this.fileQuery = '';
+    this.searchNote = '';
+    this.firstFileRow = 0;
+    this.issue = '';
+    this.panel = 'files';
+    void this.run(() => this.openWorkspaceFiles());
+  }
+  private async openWorkspaceFiles():Promise<void> {
+    if (!this.host.pin) { this.startHostForm(); return; }
+    if (!this.live || !(await this.core.online().catch((): boolean => false))) {
+      this.live = false;
+      if (!this.deviceKey.id) { this.panel = 'keys'; return; }
+      const ok = await this.ensureHostConnected(!!this.selected, false);
+      if (!ok) throw Error(this.issue || 'SSH 连接失败，请检查网络连接');
+    }
+    try {
+      await this.browse('', false, CLAUDE_WORKSPACE);
+    } catch (e) {
+      appLog.warn('Files', 'Fallback from CLAUDE_WORKSPACE to WORKSPACE: ' + ((e as Error).message || String(e)));
+      await this.browse('', false, WORKSPACE);
+    }
   }
   private async openRemoteFiles():Promise<void> {
     const preferred = this.core.projectRoot === WORKSPACE ? CLAUDE_WORKSPACE : this.core.projectRoot;
+    const fromFitSheet = !!this.panel && !['manage','files','matches'].includes(this.panel);
+    this.fileRoot = preferred;
+    this.filePath = '';
+    this.fileRows = [];
+    this.moreFiles = false;
+    this.fileQuery = '';
+    this.searchNote = '';
+    this.firstFileRow = 0;
+    this.issue = '';
+    if (fromFitSheet) {
+      this.presentSheet = false;
+      this.panel = 'files';
+      clearTimeout(this.sheetResizeTimer);
+      this.sheetResizeTimer = setTimeout(() => { this.presentSheet = true; }, 60);
+    } else {
+      this.panel = 'files';
+    }
     try {
       await this.browse('', false, preferred);
     } catch (e) {
@@ -652,6 +2233,7 @@ struct Index {
     this.fileRoot=root; this.fileQuery=''; this.searchNote='';
     this.filePath = path; this.fileRows = more ? this.fileRows.concat(page.entries) : page.entries;
     this.moreFiles = page.more; this.panel = 'files';
+    appLog.info('Files', 'Listed ' + this.displayedPath(root, path) + ' entries=' + String(page.entries.length));
   }
   private async locate(ref:FileRef,baseRoot:string=this.core.projectRoot,lookup:boolean=true):Promise<void> {
     const result = await this.core.locate(ref,baseRoot,lookup);
@@ -728,8 +2310,43 @@ struct Index {
     this.getUIContext().animateTo({duration:210,curve:Curve.EaseOut},() => { this.previewing=false; });
   }
   private async actOnFile(action:string):Promise<void> {
-    const note=await fileAction(this.core,action,this.openedFile,this.openedRoot);
-    if (note) this.getUIContext().getPromptAction().showToast({message:note});
+    if (this.fileActionRunning) return;
+    this.fileActionRunning = true;
+    this.issue = '';
+    this.fileActionStatus = action === 'open' ? '正在准备打开文件…' : action === 'share' ? '正在准备分享…' : '正在准备下载…';
+    try {
+      if (!(await this.core.online().catch((): boolean => false))) {
+        this.fileActionStatus = '正在恢复远端连接…';
+        const ok = await this.ensureAliveAfterResume();
+        if (!ok) throw Error('远端连接已断开，请重试');
+      }
+      const note = await fileAction(this.core, action, this.openedFile, this.openedRoot, (status: string) => {
+        this.fileActionStatus = status;
+      });
+      if (note) this.getUIContext().getPromptAction().showToast({ message: note });
+    } catch (e) {
+      const msg = (e as Error).message || '文件操作失败';
+      if (isSshTransportError(msg) && this.canAutoReconnect()) {
+        this.fileActionStatus = '连接已断开，正在自动重连…';
+        const recovered = await this.ensureAliveAfterResume(true, 'file-action-drop');
+        if (recovered) {
+          try {
+            const note = await fileAction(this.core, action, this.openedFile, this.openedRoot, (status: string) => {
+              this.fileActionStatus = status;
+            });
+            if (note) this.getUIContext().getPromptAction().showToast({ message: note });
+            return;
+          } catch (retryErr) {
+            this.issue = (retryErr as Error).message || '文件操作失败';
+            return;
+          }
+        }
+      }
+      this.issue = msg;
+    } finally {
+      this.fileActionRunning = false;
+      this.fileActionStatus = '';
+    }
   }
   private async options(field: string, adoptOnly:boolean=false): Promise<void> {
     try {
@@ -778,25 +2395,115 @@ struct Index {
     await this.core.control('set-mode',{'targetMode':mode,'expectedMode':this.screen.mode || '', 'confirmedHighRisk':this.risk && mode === 'bypassPermissions'});
     this.risk = false; this.dismiss(); await this.refresh();
   }
+  private parentPanel(): string {
+    if (this.panel === 'logs') return 'settings';
+    if (this.panel === 'controls' || this.panel === 'usage') return 'tools';
+    return '';
+  }
   private closePanel(): void {
-    if (this.busy) return;
-    if (this.panel === 'choices') { this.run(async () => { await this.menuAction(-1); }); return; }
+    if (this.panel === 'choices') {
+      if (this.busy) return;
+      this.run(async () => { await this.menuAction(-1); });
+      return;
+    }
     this.afterPairing=''; this.risk = false; this.dismiss();
   }
-  private async selectSaved(s:Session):Promise<void> {
-    if (this.live) await this.checkLink();
-    if (this.live && this.ready && this.selected===s.id) { this.workspace=false; return; }
-    this.sidebarTarget=s;
-
+  private async syncSavedMetadataFromCatalog(list: Session[]): Promise<void> {
+    if (!list.length || !this.saved.length) return;
+    const byId: Map<string, Session> = new Map();
+    for (let i = 0; i < list.length; i++) {
+      byId.set(list[i].id, list[i]);
+    }
+    let changed = false;
+    const updated: Session[] = this.saved.map((item: Session): Session => {
+      const fresh = byId.get(item.id);
+      if (!fresh) return item;
+      if (fresh.summary !== item.summary || fresh.conversationExcerpt !== item.conversationExcerpt ||
+          fresh.cwd !== item.cwd || fresh.mtime !== item.mtime) {
+        changed = true;
+        return {
+          id: item.id,
+          summary: fresh.summary || item.summary,
+          cwd: fresh.cwd || item.cwd,
+          conversationExcerpt: fresh.conversationExcerpt !== undefined ? fresh.conversationExcerpt : item.conversationExcerpt,
+          hasConversation: fresh.hasConversation !== undefined ? fresh.hasConversation : item.hasConversation,
+          mtime: fresh.mtime !== undefined ? fresh.mtime : item.mtime
+        };
+      }
+      return item;
+    });
+    if (changed) {
+      this.saved = updated;
+      await this.core.save(this.storage('sessions'), JSON.stringify(this.saved));
+      const cur = updated.find((s: Session) => s.id === this.selected);
+      if (cur && cur.summary) this.titleText = cur.summary;
+    }
   }
-  private async resumeSaved(s:Session, keepComposer: boolean = false):Promise<void> {
+  private maybeWarmSyncSavedList(): void {
+    if (!this.live || !this.saved.length || this.busy || this.polling) return;
+    if (Date.now() - this.lastSavedSyncAt < 30000) return;
+    this.lastSavedSyncAt = Date.now();
+    void this.core.list().then((list: Session[]) => {
+      void this.syncSavedMetadataFromCatalog(list);
+    }).catch(() => { /* best-effort background metadata refresh */ });
+  }
+  private async manualRefreshConversation(): Promise<void> {
+    if (!this.selected || this.manualRefreshing) return;
+    this.manualRefreshing = true;
+    this.issue = '';
+    try {
+      const ok = await this.ensureAliveAfterResume(false, 'manual-refresh');
+      if (!ok) {
+        this.issue = '远端连接暂不可用，正在重连…';
+        return;
+      }
+      if (this.core.boundTo(this.selected)) {
+        await this.refresh(undefined, true);
+      } else if (this.conflict && this.conflict.session.id === this.selected) {
+        const page = await this.core.peekMessages(this.conflict.session.id, this.conflict.session.cwd || WORKSPACE);
+        this.applyLivePage(page);
+        this.updateRows();
+        this.scrollToLatest(true);
+      }
+      this.maybeWarmSyncSavedList();
+    } catch (e) {
+      this.issue = (e as Error).message || '刷新失败';
+    } finally {
+      this.manualRefreshing = false;
+    }
+  }
+  private openSavedImmediate(s: Session): void {
+    this.sidebarTarget = undefined;
+    if (this.selected === s.id && (this.ready || this.records.length > 0 || this.conflict?.session.id === s.id)) {
+      const wasInSidebar = this.workspace;
+      this.workspace = false;
+      if (!this.live || (!this.ready && !this.conflict)) {
+        void this.run(() => this.resumeSaved(s, true));
+      } else if (wasInSidebar && this.live && !this.polling && !this.busy) {
+        this.pendingScrollToBottom = true;
+        if (this.core.boundTo(s.id)) {
+          void this.refresh(undefined, true);
+        } else if (this.conflict && this.conflict.session.id === s.id) {
+          void this.pollConflict();
+        }
+      }
+      return;
+    }
+    void (async (): Promise<void> => {
+      const hydrated = await this.hydrateFromCache(s, false);
+      if (hydrated) this.workspace = false;
+      await this.run(() => this.resumeSaved(s, false, hydrated));
+    })();
+  }
+  private async resumeSaved(s:Session, keepComposer: boolean = false, alreadyHydrated: boolean = false):Promise<void> {
+    const hydrated = alreadyHydrated ? (this.selected === s.id && this.records.length > 0) : await this.hydrateFromCache(s, keepComposer);
     if (!(await this.core.online())) {
       this.live=false;
       if (!this.host.pin || !this.deviceKey.id) throw Error('此主机缺少已保存的配对信息，请在设置中检查设备密钥');
-      const ok = await this.ensureHostConnected(false, false);
+      const ok = await this.ensureHostConnected(hydrated, false);
       if (!ok) throw Error(this.issue || 'SSH 连接失败');
     }
-    await this.attach(s,false,keepComposer);
+    await this.attach(s,false,keepComposer,hydrated);
   }
   private async ensureSessionBound(): Promise<boolean> {
     if (this.live && this.core.boundTo(this.selected)) return true;
@@ -841,6 +2548,8 @@ struct Index {
       this.conflict=undefined; this.confirmConflictAction=false;
       this.records=[]; this.messages=[]; this.liveWorkRow=undefined; this.queue=[]; this.attachments=[]; this.earlierBoundary=0; this.earlierError=''; this.sentEchoes=[];
       this.screen={}; this.question=undefined; this.approvals=[]; this.draft=''; this.workspace=true;
+      this.atChatBottom=true; this.pendingScrollToBottom=false; this.lastPromptLogKey=''; this.clearBottomScrollTimers();
+      this.resetFileExistsCache();
     }
     this.sidebarTarget=undefined; this.dismiss();
   }
@@ -857,20 +2566,42 @@ struct Index {
     if (action==='create') { this.titleValue=''; this.path=WORKSPACE; this.panel='create'; return; }
     this.keyword = ''; this.firstCatalogRow = 0; this.catalog = [];
     this.panel = 'manage'; this.catalog = await this.core.list();
+    await this.syncSavedMetadataFromCatalog(this.catalog);
   }
   private applyLivePage(page:Page):void {
+    const sid = this.selected;
+    const hostKey = this.hostId(this.host);
     if (page.reset) {
       this.sentEchoes=[];
       this.records=[]; this.refCache.clear(); this.parsedAttachments.clear(); this.earlierBoundary=0;
+      this.lastPersistedOffset = -1;
     }
     if (page.before!==undefined) this.earlierBoundary=page.before;
+    let added: Message[] = [];
     if (page.events.length) {
+      const existing = new Set<string>(this.records.map((r: Message) => r.id));
       for (const m of page.events) {
-        if (m.kind!=='user' || m.logOffset===undefined) continue;
-        const index=this.sentEchoes.findIndex((echo:Message) => (m.historyText ?? m.text).replace(/\r\n?/g,'\n')===echo.text && m.logOffset! >= (echo.logOffset ?? 0));
-        if (index>=0) this.sentEchoes.splice(index,1);
+        if (m.kind==='user' && m.logOffset!==undefined) {
+          const index=this.sentEchoes.findIndex((echo:Message) => (m.historyText ?? m.text).replace(/\r\n?/g,'\n')===echo.text && m.logOffset! >= (echo.logOffset ?? 0));
+          if (index>=0) this.sentEchoes.splice(index,1);
+        }
+        if (!existing.has(m.id)) {
+          existing.add(m.id);
+          added.push(m);
+        }
       }
-      this.records=this.records.concat(page.events);
+      if (added.length) {
+        this.records = this.records.concat(added);
+      }
+    }
+    if (sid && page.identity) {
+      if (page.reset) {
+        this.lastPersistedOffset = page.offset;
+        void this.localDb.replaceSession(hostKey, sid, page.identity, page.offset, this.earlierBoundary, this.records);
+      } else if (added.length > 0 || page.offset !== this.lastPersistedOffset) {
+        this.lastPersistedOffset = page.offset;
+        void this.localDb.appendEvents(hostKey, sid, page.identity, page.offset, page.before, added);
+      }
     }
   }
   private historyLayout():Promise<void> {
@@ -910,13 +2641,12 @@ struct Index {
       before = this.earlierBoundary;
       if (!before) return;
     }
-    const size = this.historyPageSize();
-    const turns = Math.min(12, Math.max(4, size.turns));
+    const turns = 2;
     const oldRowCount = this.messages.length;
     const seen = new Set<string>(this.records.map((m: Message) => m.id));
     let added: Message[] = [];
     let fetchError: string = '';
-    for (let round = 0; round < 2 && before > 0; round++) {
+    for (let round = 0; round < 3 && before > 0; round++) {
       try {
         const page = await this.core.earlier(before, turns);
         const unique = page.events.filter((m: Message) => {
@@ -931,7 +2661,8 @@ struct Index {
           this.isConversationActive(),
           this.foldWork,
           this.overrides,
-          this.screen.backgroundTasks || ''
+          this.screen.backgroundTasks || '',
+          this.screen.phase === 'busy' || this.screen.nativeInput === 'busy'
         );
         if (candidateRows.length > oldRowCount) break;
       } catch (e) {
@@ -945,7 +2676,12 @@ struct Index {
       this.records = added.concat(this.records);
       this.earlierBoundary = before;
       this.earlierError = fetchError;
+      if (this.core.transcript) {
+        void this.localDb.prependEvents(this.hostId(this.host), sid, this.core.transcript, before, added);
+      }
       this.updateRows();
+      appLog.info('History', 'Loaded earlier rows=+' + String(this.messages.length - oldRowCount) +
+        ' events=' + String(added.length) + ' before=' + String(before));
       await this.historyLayout();
       if (anchor) {
         const index = this.messages.findIndex((m: Message) => m.id === anchor);
@@ -963,9 +2699,13 @@ struct Index {
       throw Error(fetchError);
     }
   }
-  private async loadEarlier():Promise<void> {
+  private async loadEarlier(fromRefresh: boolean = false):Promise<void> {
     if (this.historyInFlight) return;
-    if (this.busy || !this.earlierBoundary) {
+    if (fromRefresh && Date.now() < this.suppressAutoLoadUntil) {
+      setTimeout(() => { this.loadingEarlier = false; }, 0);
+      return;
+    }
+    if (!this.earlierBoundary) {
       setTimeout(() => { this.loadingEarlier = false; }, 0);
       return;
     }
@@ -973,9 +2713,11 @@ struct Index {
     this.loadingEarlier = true;
     this.earlierError = '';
     try {
-      await this.run(async () => {
-        await this.loadEarlierInternal();
-      });
+      await this.loadEarlierInternal();
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      this.earlierError = msg;
+      appLog.error('History', msg);
     } finally {
       this.historyInFlight = false;
       this.loadingEarlier = false;
@@ -992,7 +2734,8 @@ struct Index {
     return this.live && ((this.ready && !this.question && !this.approvals.length) || !!this.conflict?.busyExternal);
   }
   private updateRows(): void {
-    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '');
+    const terminalBusy = this.screen.phase === 'busy' || this.screen.nativeInput === 'busy';
+    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy);
     let liveRow: Message | undefined = undefined;
     if (rows.length > 0 && (rows[rows.length - 1].kind === 'live-work' || rows[rows.length - 1].kind === 'live-agents')) {
       liveRow = rows.pop();
@@ -1004,12 +2747,19 @@ struct Index {
       rows.splice(index<0 ? rows.length : index,0,echo);
     }
     this.liveWorkRow = liveRow;
-    this.messages = rows.concat(this.sentEchoes);
+    this.messages = rows.filter((m: Message) => !m.pairedWithStart).concat(this.sentEchoes);
+    this.verifyVisibleFileRefs(false);
+    this.syncLiveView();
   }
   private async respond(action: QuestionAction): Promise<void> {
+    const initial = this.question;
+    if (!initial || this.approvals.length) throw Error('当前问题已变化');
+    if (!this.exclusive && this.screen.canControl === true) {
+      await this.takeoverQuietPeers();
+    }
     const prompt = this.question;
-    if (!prompt || !this.exclusive || this.approvals.length) throw Error('当前问题已变化');
-    try { await this.core.answer(prompt,action,this.screen.generation || ''); }
+    if (!prompt || !this.exclusive || this.approvals.length || prompt.id !== initial.id) throw Error('当前问题已变化');
+    try { await this.core.answer(prompt, action, this.screen.generation || ''); }
     finally { await this.refresh(); }
   }
   private async saveQueue(): Promise<void> {
@@ -1018,9 +2768,42 @@ struct Index {
   private async guide(): Promise<void> {
     const item = this.queue.find((v: QueuedItem) => v.id === this.chosenQueueId);
     if (this.queue.some((v:QueuedItem) => !!v.guide) || !item || item.uncertain) throw Error('请先核对这条消息的远端回执');
+    let state = await this.core.control('read');
+    if (!state.exclusive && state.view?.canControl === true) {
+      await this.takeoverQuietPeers();
+      state = await this.core.control('read');
+    }
+    if (writablePrompt(state.view, state.exclusive === true)) {
+      let claimed = false;
+      try {
+        const sent = await this.sendVisible(item.text, async () => {
+          const remaining = this.queue.filter((v: QueuedItem) => v.id !== item.id);
+          await this.core.save(this.storage('queue-' + this.selected), JSON.stringify(remaining));
+          this.queue = remaining;
+          claimed = true;
+        });
+        if (sent) {
+          this.dismiss();
+          await this.refresh();
+          return;
+        }
+      } catch (e) {
+        if (claimed) {
+          this.draft = item.text + (this.draft ? '\n' + this.draft : '');
+          await this.core.save(this.storage('draft-' + this.selected), this.draft);
+          throw Error('发送回执未确认，消息已放回输入框草稿');
+        }
+        throw e as Error;
+      }
+    }
     if (/^[!/]/.test(item.text.trimStart()) || item.text !== item.text.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(item.text)) throw Error('这条消息只支持普通排队');
-    const state = await this.core.control('read');
-    if (!state.exclusive || state.view?.phase !== 'busy' || state.view?.nativeInput !== 'busy' || !state.view?.sendNow || !state.view?.generation) throw Error('当前运行状态不支持引导，消息已保留在队列');
+    if (state.view?.phase === 'approval' || state.view?.phase === 'menu' || (state.promptLines && parseTerminalPromptLines(state.promptLines))) {
+      await this.refresh(state);
+      throw Error('远端正在等待选择或确认，请先在对话底部处理后再发送');
+    }
+    if (!state.exclusive || state.view?.phase !== 'busy' || state.view?.nativeInput !== 'busy' || !state.view?.sendNow || !state.view?.generation) {
+      throw Error('当前运行状态不支持引导，消息已保留在队列');
+    }
     const page=await this.core.messages();
     this.applyLivePage(page);
     if (!this.core.atTail) throw Error('正在同步会话记录，请稍后再试');
@@ -1057,6 +2840,7 @@ struct Index {
         const preview=await this.core.preview(old.path.slice(prefix.length),this.core.root);
         if (!preview.image) continue;
         const thumb=await cacheThumbnail(this.core.context,preview.image);
+        this.sentThumbCache.set(old.path, thumb);
         const next:Attachment={path:old.path,name:old.name,photo:true,thumb:thumb};
         this.attachments=this.attachments.map((a:Attachment) => a.path===old.path ? next : a);
         changed=true;
@@ -1088,7 +2872,10 @@ struct Index {
         let thumb='';
         const isImage=photos || galleryImage(name);
         if (isImage) {
-          try { thumb=await cacheThumbnail(this.core.context,uri); }
+          try {
+            thumb=await cacheThumbnail(this.core.context,uri);
+            if (thumb) this.sentThumbCache.set(path, thumb);
+          }
           catch { /* The complete remote file remains usable for image formats without a thumbnail decoder. */ }
         }
         this.attachments=this.attachments.concat([{name:name,path:path,photo:isImage,thumb:thumb,localUri:isImage ? uri : undefined}]);
@@ -1140,16 +2927,47 @@ struct Index {
        .onClick(() => { this.removeAttachment(a.path).catch((e:Error) => { this.issue=e.message; }); })
     }.width(42).height(42)
   }
+  private resolveAttachmentThumb(a: Attachment): string {
+    if (!a.photo) return '';
+    const cached = this.sentThumbCache.get(a.path) || a.thumb || a.localUri || '';
+    if (cached) return cached;
+    if (this.live && !this.sentThumbPending.has(a.path)) {
+      this.sentThumbPending.add(a.path);
+      void this.loadSentAttachmentThumb(a);
+    }
+    return '';
+  }
+  private async loadSentAttachmentThumb(a: Attachment): Promise<void> {
+    try {
+      const ref = deliveryReference(a.path, this.core.root, this.core.projectRoot);
+      if (!ref || !ref.path) return;
+      const preview = await this.core.preview(ref.path, ref.root || this.core.root);
+      if (!preview.image) return;
+      const thumb = await cacheThumbnail(this.core.context, preview.image);
+      if (thumb) {
+        this.sentThumbCache.set(a.path, thumb);
+        this.sentThumbVersion += 1;
+      }
+    } catch { /* fallback to icon placeholder */ }
+    finally {
+      this.sentThumbPending.delete(a.path);
+    }
+  }
   private async removeAttachment(path:string):Promise<void> {
+    const removed = this.attachments.find((v:Attachment) => v.path === path);
     this.attachments=this.attachments.filter((v:Attachment) => v.path!==path);
+    this.sentThumbCache.delete(path);
     await this.saveAttachments();
+    if (removed && removed.path.includes('/.tmp/')) {
+      void this.core.deleteUploadedAttachment(removed.path);
+    }
   }
   private async sendVisible(text:string, claim?:()=>Promise<void>):Promise<boolean> {
     const offset=this.core.cursor;
     if (!await this.core.send(text,claim)) return false;
     if (!text.trimStart().startsWith('/')) {
       this.sentEchoes.push({id:'sent-'+util.generateRandomUUID(),kind:'user',text:text.replace(/\r\n?/g,'\n'),logOffset:offset});
-      this.updateRows(); this.scroller.scrollEdge(Edge.Bottom);
+      this.updateRows(); this.scrollToLatest(false);
     }
     return true;
   }
@@ -1178,57 +2996,127 @@ struct Index {
     this.draft = ''; await this.core.save(this.storage('draft-' + this.selected), '');
   }
   @Builder
-  attachmentLink(a:Attachment) {
-    Row({space:4}) {
-      Image(fileIcon(a.name)).width(17).height(17).flexShrink(0)
-      Text(a.name).fontSize(14).fontColor($r('app.color.conversation_link')).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-        .decoration({type:TextDecorationType.Underline,color:$r('app.color.conversation_link')})
-    }.constraintSize({maxWidth:'100%'}).padding({left:4,right:4,top:3,bottom:3}).onClick(() => this.run(() => this.openAttachment(a)))
+  attachmentLink(a:Attachment, displayName?:string) {
+    if (a.photo) {
+      Row({space:8}) {
+        Stack({alignContent: Alignment.Center}) {
+          Image(fileIcon(a.name,'file')).width(22).height(22).objectFit(ImageFit.Contain)
+          if (this.resolveAttachmentThumb(a)) {
+            Image(this.resolveAttachmentThumb(a))
+              .width(this.isCompactLandscape() ? 36 : 42)
+              .height(this.isCompactLandscape() ? 36 : 42)
+              .borderRadius(7)
+              .objectFit(ImageFit.Cover)
+          }
+        }.width(this.isCompactLandscape() ? 36 : 42)
+          .height(this.isCompactLandscape() ? 36 : 42)
+          .borderRadius(7)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .clip(true)
+          .flexShrink(0)
+        Text(displayName || '图片')
+          .fontSize(this.isCompactLandscape() ? 12.5 : 13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({overflow:TextOverflow.Ellipsis})
+      }.constraintSize({maxWidth:'100%'})
+        .padding({left:5,right:10,top:5,bottom:5})
+        .margin({left:6,top:4})
+        .borderRadius(10)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .border({width:0.6,color:$r('sys.color.comp_divider')})
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => this.run(() => this.openAttachment(a)))
+    } else {
+      Row({space:6}) {
+        Image(fileIcon(a.name,'file')).width(this.isCompactLandscape() ? 16 : 18).height(this.isCompactLandscape() ? 16 : 18).flexShrink(0)
+        Text(displayName || a.name)
+          .fontSize(this.isCompactLandscape() ? 12.5 : 13.5)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary'))
+          .maxLines(2)
+          .textOverflow({overflow:TextOverflow.Ellipsis})
+      }.constraintSize({maxWidth:'100%'})
+        .padding({left:8,right:10,top:6,bottom:6})
+        .margin({left:6,top:4})
+        .borderRadius(10)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .border({width:0.6,color:$r('sys.color.comp_divider')})
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => this.run(() => this.openAttachment(a)))
+    }
   }
   @Builder
   small(label: string, fn: () => void) {
-    Button(label).fontSize(14).fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
-      .height(40).onClick(fn)
+    Button(label, {type: ButtonType.Normal})
+      .fontSize(this.isCompactLandscape() ? 13 : 14)
+      .fontWeight(FontWeight.Medium)
+      .fontColor($r('sys.color.font_primary'))
+      .backgroundColor($r('sys.color.comp_background_tertiary'))
+      .height(this.isCompactLandscape() ? 36 : 40)
+      .padding({left: 14, right: 14})
+      .borderRadius(10)
+      .onClick(fn)
   }
   @Builder
   primary(label: string, fn: () => void) {
-    Button(label).fontSize(15).width('100%').height(44).fontColor($r('sys.color.comp_background_primary'))
-      .backgroundColor($r('sys.color.font_primary')).onClick(fn)
+    Button(label, {type: ButtonType.Capsule})
+      .fontSize(this.isCompactLandscape() ? 14 : 15)
+      .fontWeight(FontWeight.Medium)
+      .width('100%')
+      .height(this.isCompactLandscape() ? 40 : 44)
+      .fontColor($r('sys.color.comp_background_primary'))
+      .backgroundColor($r('sys.color.font_primary'))
+      .onClick(fn)
   }
   @Builder
   backButton(label:string, action:()=>void) {
     Button({type:ButtonType.Circle}) {
-      SymbolGlyph($r('sys.symbol.chevron_backward')).fontSize(22).fontColor([$r('sys.color.font_primary')])
-    }.width(44).height(44).padding(0).backgroundColor(Color.Transparent)
+      SymbolGlyph($r('sys.symbol.chevron_backward'))
+        .fontSize(this.isCompactLandscape() ? 18 : 20)
+        .fontColor([$r('sys.color.font_primary')])
+    }.width(this.isCompactLandscape() ? 34 : 38).height(this.isCompactLandscape() ? 34 : 38)
+      .padding(0).backgroundColor($r('sys.color.comp_background_tertiary'))
       .accessibilityText(label).onClick(action)
   }
   @Builder
   sideButton() {
-    Button() {
-      Row() { Rect().width(2).height(14).margin({left: 5}).fill($r('sys.color.font_primary')) }
-        .width(22).height(17).border({width:1.6,color:$r('sys.color.font_primary'),radius:3})
-    }.width(44).height(44).backgroundColor(Color.Transparent)
-    .accessibilityText(this.widthVp >= 600 && this.rail ? '收起侧边栏' : '展开侧边栏').onClick(() => this.toggle())
+    Button({type:ButtonType.Circle}) {
+      Row() { Rect().width(2).height(13).margin({left: 4.5}).fill($r('sys.color.font_primary')) }
+        .width(20).height(16).border({width:1.5,color:$r('sys.color.font_primary'),radius:3})
+    }.width(this.isCompactLandscape() ? 34 : 38).height(this.isCompactLandscape() ? 34 : 38)
+      .padding(0).backgroundColor(Color.Transparent)
+      .accessibilityText(this.effWidthVp() >= 600 && this.rail ? '收起侧边栏' : '展开侧边栏').onClick(() => this.toggle())
+  }
+  private effWidthVp(): number {
+    return this.widthVp > 0 ? this.widthVp : this.winWidthVp;
+  }
+  private effHeightVp(): number {
+    return this.heightVp > 0 ? this.heightVp : this.winHeightVp;
   }
   private isCompactLandscape(): boolean {
-    if (this.heightVp <= 0 || this.widthVp <= 0) return false;
-    return (this.folded && this.widthVp > this.heightVp) || (this.heightVp < 500 && this.widthVp > this.heightVp);
+    const w = this.effWidthVp();
+    const h = this.effHeightVp();
+    if (h <= 0 || w <= 0) return false;
+    return (this.folded && w > h) || (h < 500 && w > h);
   }
   private sidebarPadLeft(): number {
-    if (this.widthVp < 600) return Math.max(this.edgeLeft, this.edgeRight) + 14;
+    if (this.effWidthVp() < 600) return Math.max(this.edgeLeft, this.edgeRight) + 14;
     return Math.max(14, this.edgeLeft + 8);
   }
   private sidebarPadRight(): number {
-    if (this.widthVp < 600) return Math.max(this.edgeLeft, this.edgeRight) + 14;
+    if (this.effWidthVp() < 600) return Math.max(this.edgeLeft, this.edgeRight) + 14;
     return Math.min(36, Math.max(14, this.edgeLeft > 0 ? this.edgeLeft + 8 : 14));
   }
   private sidebarTotalWidth(): number {
     const padL = this.sidebarPadLeft();
     const padR = this.sidebarPadRight();
-    const usable = Math.max(0, this.widthVp - this.edgeLeft - this.edgeRight);
-    const minContent = this.isCompactLandscape() ? 196 : 210;
-    const targetContent = Math.min(276, Math.max(minContent, Math.round(usable * 0.34)));
-    const maxTotal = Math.max(minContent + padL + padR, Math.round(this.widthVp * 0.46));
+    const w = this.effWidthVp();
+    const usable = Math.max(0, w - this.edgeLeft - this.edgeRight);
+    const minContent = this.isCompactLandscape() ? 210 : 220;
+    const targetContent = Math.min(280, Math.max(minContent, Math.round(usable * 0.34)));
+    const maxTotal = Math.max(minContent + padL + padR, Math.round(w * 0.46));
     return Math.min(maxTotal, padL + padR + targetContent);
   }
   private bottomBarHeight(): number {
@@ -1243,16 +3131,36 @@ struct Index {
   private chatLineHeight(): number {
     return this.isCompactLandscape() ? 20 : 24;
   }
+  private choiceOptions(q: Question): Option[] {
+    return q.options.filter((o: Option) => !o.freeText && !o.isSubmit);
+  }
+  private freeTextOptions(q: Question): Option[] {
+    return q.options.filter((o: Option) => o.freeText);
+  }
+  private submitOptions(q: Question): Option[] {
+    return q.options.filter((o: Option) => !!o.isSubmit && !o.freeText);
+  }
+  private useRowChoices(q: Question): boolean {
+    const choices = this.choiceOptions(q);
+    if (choices.length < 1 || choices.length > 3) return false;
+    return !choices.some((o: Option) => !!o.description || (o.label || '').length > 14);
+  }
+  private bottomStatusText(): string {
+    if (this.issue) return this.issue;
+    if (!this.live && !this.connecting && this.host.name) return '未连接';
+    return '';
+  }
   @Builder
   footerAction(label:string,icon:Resource,marker:string,action:() => void) {
     Button({type:ButtonType.Normal}) {
       Row({space:this.isCompactLandscape() ? 4 : 6}) {
-        SymbolGlyph(icon).id(marker==='workspaceSettings' ? 'settingsSymbol' : 'newSessionSymbol')
+        SymbolGlyph(icon).id(marker==='workspaceSettings' ? 'settingsSymbol' : marker==='workspaceFiles' ? 'filesSymbol' : 'newSessionSymbol')
           .fontSize(this.isCompactLandscape() ? 16 : 18).fontColor([$r('app.color.workspace_icon')])
-        Text(label).fontSize(this.chatBodySize()).maxLines(1)
-      }.alignItems(VerticalAlign.Center)
-    }.id(marker).height(this.bottomBarHeight()).padding({left:4,right:4})
-      .borderRadius(10).backgroundColor(Color.Transparent).accessibilityText(label).onClick(action)
+        Text(label).fontSize(this.chatBodySize()).fontWeight(FontWeight.Medium).maxLines(1)
+      }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center)
+    }.id(marker).height(this.bottomBarHeight()).constraintSize({minWidth: this.isCompactLandscape() ? 52 : 58})
+      .padding({left:this.isCompactLandscape() ? 6 : 8,right:this.isCompactLandscape() ? 6 : 8})
+      .borderRadius(12).backgroundColor(Color.Transparent).accessibilityText(label).onClick(action)
   }
   @Builder
   savedSessionMenu(s:Session) {
@@ -1276,18 +3184,25 @@ struct Index {
       Row({space: this.isCompactLandscape() ? 6 : 8}) {
         Image($r('app.media.app_icon')).width(this.isCompactLandscape() ? 20 : 25).height(this.isCompactLandscape() ? 20 : 25)
         Text('Claude Remote').fontWeight(FontWeight.Bold).fontSize(this.isCompactLandscape() ? 15 : 18).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-        if (this.widthVp >= 600) { this.sideButton() }
-      }.width('100%').height(this.isCompactLandscape() ? 40 : 56).alignItems(VerticalAlign.Center)
+        if (this.effWidthVp() >= 600) { this.sideButton() }
+      }.width('100%').height(this.isCompactLandscape() ? 44 : 56).alignItems(VerticalAlign.Center)
       Row() {
         Text('远端工作区').fontSize(this.isCompactLandscape() ? 18 : 23).fontWeight(FontWeight.Bold).layoutWeight(1)
-        Button('＋').height(this.isCompactLandscape() ? 32 : 40).fontSize(this.isCompactLandscape() ? 15 : 16).backgroundColor($r('sys.color.comp_background_tertiary'))
-          .fontColor($r('sys.color.font_primary')).accessibilityText('恢复会话').onClick(() => this.run(() => this.sessionPanel('manage')))
+        Button({type:ButtonType.Circle}) {
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(this.isCompactLandscape() ? 16 : 18)
+            .fontWeight(FontWeight.Medium)
+            .fontColor([$r('sys.color.font_primary')])
+        }.id('workspaceAddSession')
+          .width(this.isCompactLandscape() ? 32 : 36).height(this.isCompactLandscape() ? 32 : 36)
+          .padding(0).backgroundColor($r('sys.color.comp_background_tertiary'))
+          .accessibilityText('恢复会话').onClick(() => this.run(() => this.sessionPanel('manage')))
       }.width('100%').margin({top:this.isCompactLandscape() ? 2 : 10,bottom:this.isCompactLandscape() ? 6 : 12}).alignItems(VerticalAlign.Center)
       Row({space:this.isCompactLandscape() ? 8 : 10}) {
         SymbolGlyph($r('sys.symbol.externaldrive')).id('hostSymbol').fontSize(this.isCompactLandscape() ? 20 : 24).fontColor([$r('app.color.workspace_icon')])
         Column({space:2}) {
           Text(this.host.name || '配置主机').maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontSize(this.isCompactLandscape() ? 14 : 16).fontWeight(FontWeight.Medium)
-          ConnectionLabel({online:this.live,label:this.host.user ? (this.live ? '已连接' : this.connecting ? '连接中…' : '待连接') : 'SSH 连接',prefix:this.host.user ? this.host.user + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'hostOnlineDot'})
+          ConnectionLabel({online:this.live,label:this.hostStatusLabel(),prefix:this.host.user ? this.host.user + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'hostOnlineDot'})
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Image($r('app.media.host_chevron')).id('hostChevron').width(this.isCompactLandscape() ? 18 : 22).height(this.isCompactLandscape() ? 18 : 22)
           .objectFit(ImageFit.Contain).flexShrink(0).accessibilityLevel('no')
@@ -1306,11 +3221,20 @@ struct Index {
                 Text(s.summary || s.id).layoutWeight(1).maxLines(this.isCompactLandscape() ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
                   .fontSize(this.isCompactLandscape() ? 14 : 16).fontWeight(FontWeight.Medium)
                 ConnectionLabel({online:this.ready && this.selected === s.id,label:this.ready && this.selected === s.id ? '已连接' : '待恢复',labelSize:this.isCompactLandscape() ? 10 : 11,marker:'sessionOnlineDot'})
-                if (this.ready && this.selected===s.id) {
-                  Button('···',{type:ButtonType.Normal}).fontSize(this.isCompactLandscape() ? 16 : 18).width(this.isCompactLandscape() ? 30 : 40).height(this.isCompactLandscape() ? 30 : 40).padding(0)
-                    .fontColor($r('sys.color.font_primary')).backgroundColor(Color.Transparent)
-                    .id('activeSidebarActions').accessibilityText('会话操作').onClick(() => { this.sidebarTarget=s; })
-                }
+                Button({type:ButtonType.Circle}) {
+                  Row({space:2.5}) {
+                    Circle().width(3).height(3).fill($r('sys.color.font_secondary'))
+                    Circle().width(3).height(3).fill($r('sys.color.font_secondary'))
+                    Circle().width(3).height(3).fill($r('sys.color.font_secondary'))
+                  }
+                }.width(this.isCompactLandscape() ? 28 : 34).height(this.isCompactLandscape() ? 28 : 34).padding(0)
+                  .backgroundColor(Color.Transparent)
+                  .id(this.ready && this.selected===s.id ? 'activeSidebarActions' : ('sidebarActions-' + s.id))
+                  .accessibilityText('会话操作')
+                  .bindMenu([
+                    { value: this.ready && this.selected === s.id ? '进入会话' : '恢复会话', action: () => { this.openSavedImmediate(s); } },
+                    { value: '关闭会话', action: () => { this.run(() => this.closeSaved(s)); } }
+                  ])
               }.width('100%').alignItems(VerticalAlign.Center)
               if (s.conversationExcerpt) {
                 Text(s.conversationExcerpt).maxLines(this.isCompactLandscape() ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
@@ -1319,13 +3243,7 @@ struct Index {
               Text(s.cwd || WORKSPACE).fontSize(this.isCompactLandscape() ? 10 : 11).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).fontColor($r('sys.color.font_secondary'))
             }.width('100%').alignItems(HorizontalAlign.Start).padding(this.isCompactLandscape() ? 8 : 10).borderRadius(12)
             .backgroundColor(this.selected === s.id ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
-            .id('savedRow-'+s.id).onClick(() => this.run(() => this.selectSaved(s)))
-            .bindPopup(this.sidebarTarget?.id===s.id,{
-              builder:this.savedSessionMenu(s),placement:Placement.Bottom,enableArrow:true,autoCancel:true,
-              targetSpace:4,onStateChange:(event) => {
-                if (!event.isVisible && this.sidebarTarget?.id===s.id) this.sidebarTarget=undefined;
-              }
-            })
+            .id('savedRow-'+s.id).onClick(() => { this.openSavedImmediate(s); })
           }
         },(s: Session) => s.id)
         if (!this.saved.length) { ListItem() {
@@ -1335,7 +3253,9 @@ struct Index {
       Row() {
         this.footerAction('新建会话',$r('sys.symbol.square_and_pencil'),'workspaceNewSession',() => this.run(() => this.sessionPanel('create')))
         Blank()
-        this.footerAction('设置',$r('sys.symbol.gearshape'),'workspaceSettings',() => { this.panel='settings'; this.issue=''; })
+        this.footerAction('文件',$r('sys.symbol.folder'),'workspaceFiles',() => { this.triggerWorkspaceFiles(); })
+        Blank()
+        this.footerAction('设置',$r('sys.symbol.gearshape'),'workspaceSettings',() => { this.refreshSettingsStats(); this.panel='settings'; this.issue=''; })
       }.width('100%').height(this.bottomBarHeight()).alignItems(VerticalAlign.Center)
     }.alignItems(HorizontalAlign.Start).height('100%')
      .padding({
@@ -1344,7 +3264,7 @@ struct Index {
        top: this.edgeTop,
        bottom: this.bottomBarGap() + this.edgeBottom
      })
-     .width(this.widthVp >= 600 ? this.sidebarTotalWidth() : '100%')
+     .width(this.effWidthVp() >= 600 ? this.sidebarTotalWidth() : '100%')
      .backgroundColor($r('app.color.workspace_surface'))
   }
   @Builder
@@ -1392,54 +3312,297 @@ struct Index {
         }
       }.id('sessionConflictCard').width('100%').padding(12).borderRadius(14)
         .backgroundColor($r('sys.color.comp_background_tertiary'))
-    }.width('100%').padding({left:8+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:8+this.edgeRight,top:4,bottom:4})
+    }.width('100%').padding({left:8+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:8+this.edgeRight,top:4,bottom:4})
+  }
+  private hasChoiceDescriptions(q: Question): boolean {
+    return this.choiceOptions(q).some((o: Option) => !!(o.description && o.description.trim().length > 0));
+  }
+  private activeTabIndex(q: Question): number {
+    if (!q.tabs || !q.tabs.length) return -1;
+    return q.tabs.findIndex((t: Tab) => t.active);
   }
   @Builder
   questionCard(q: Question) {
-    Column({space:8}) {
-      Text(q.badge).fontSize(12).fontColor($r('sys.color.font_secondary'))
-      Text(q.title).fontSize(17).fontWeight(FontWeight.Bold)
-      if (q.contextLines.length) { Text(q.contextLines.join('\n')).fontSize(13).copyOption(CopyOptions.InApp) }
-      ForEach(q.options,(o: Option) => {
-        if (o.freeText) {
-          TextInput({text:this.answerDraft,placeholder:o.label}).onChange((value: string) => { this.answerDraft=value; })
-          this.small('提交回答', () => this.run(() => this.respond({type:'text',index:o.index,text:this.answerDraft})))
-        } else {
-          this.small((o.checked ? '✓ ' : '') + o.label, () => this.run(() => this.respond({type:o.isSubmit ? 'submit' : q.multiSelect ? 'toggle' : 'select',index:o.index})))
-          if (o.description) { Text(o.description).fontSize(12) }
+    Column({space:10}) {
+      Row({space:8}) {
+        Text(q.badge || '交互确认')
+          .fontSize(11).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+          .padding({left:8,right:8,top:3,bottom:3}).borderRadius(999)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+        if (q.multiSelect) {
+          Text('可多选').fontSize(11).fontColor($r('sys.color.font_secondary'))
         }
-      },(o: Option) => q.signature + ':' + o.index)
-      if (q.multiSelect && !q.options.some((o: Option) => !!o.isSubmit)) { this.small('提交选择', () => this.run(() => this.respond({type:'submit'}))) }
-      if (q.canCancel) { this.small('取消', () => this.run(() => this.respond({type:'cancel'}))) }
-    }.alignItems(HorizontalAlign.Start).padding(12).enabled(this.exclusive && !this.busy)
+        if (q.tabs && q.tabs.length > 1) {
+          Blank()
+          Text('第 ' + String(Math.max(1, this.activeTabIndex(q) + 1)) + ' / ' + String(q.tabs.length) + ' 题')
+            .fontSize(11).fontColor($r('sys.color.font_secondary'))
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+      if (q.tabs && q.tabs.length > 1) {
+        Scroll() {
+          Row({space:6}) {
+            ForEach(q.tabs, (tab: Tab, idx: number) => {
+              Row({space:4}) {
+                if (tab.done) {
+                  SymbolGlyph($r('sys.symbol.checkmark'))
+                    .fontSize(11)
+                    .fontColor([tab.active ? '#FFFFFF' : ACCENT_BRAND])
+                }
+                Text(tab.label)
+                  .fontSize(this.isCompactLandscape() ? 11 : 12)
+                  .fontWeight(tab.active ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(tab.active ? '#FFFFFF' : $r('sys.color.font_secondary'))
+              }.padding({left:9,right:9,top:4,bottom:4})
+                .borderRadius(999)
+                .backgroundColor(tab.active ? ACCENT_BRAND : $r('sys.color.comp_background_primary'))
+                .alignItems(VerticalAlign.Center)
+            }, (tab: Tab, idx: number) => q.signature + ':tab:' + idx + ':' + tab.label + ':' + String(tab.done) + ':' + String(tab.active))
+          }
+        }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+      }
+      Text(formatCleanPromptDisplay(q).title)
+        .fontSize(this.isCompactLandscape() ? 14 : 16)
+        .lineHeight(this.isCompactLandscape() ? 20 : 23)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('sys.color.font_primary'))
+        .width('100%')
+      if (formatCleanPromptDisplay(q).summaryLines.length > 0) {
+        Text(formatCleanPromptDisplay(q).summaryLines.join('\n'))
+          .fontSize(this.isCompactLandscape() ? 12.5 : 13.5)
+          .lineHeight(this.isCompactLandscape() ? 18 : 20)
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%')
+      }
+      if (formatCleanPromptDisplay(q).detailLines.length > 0) {
+        Column({space:6}) {
+          Row({space:4}) {
+            Text(this.promptDetailOpen ? '收起命令 / 代码详情' : '查看命令 / 代码详情')
+              .fontSize(12).fontColor($r('sys.color.font_secondary'))
+            SymbolGlyph(this.promptDetailOpen ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+              .fontSize(11).fontColor([$r('sys.color.font_secondary')])
+          }.padding({top:2,bottom:2}).alignItems(VerticalAlign.Center)
+            .onClick(() => { this.promptDetailOpen = !this.promptDetailOpen; })
+          if (this.promptDetailOpen) {
+            Scroll() {
+              Text(formatCleanPromptDisplay(q).detailLines.join('\n'))
+                .fontSize(11.5).lineHeight(17).fontFamily('monospace')
+                .fontColor($r('sys.color.font_secondary')).copyOption(CopyOptions.InApp).width('100%')
+            }.width('100%').constraintSize({maxHeight:150}).scrollBar(BarState.Auto)
+              .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }
+      if (this.choiceOptions(q).length > 0) {
+        if (extractYesNoPair(q, this.choiceOptions(q))) {
+          Row({space:10}) {
+            if (q.canCancel) {
+              Button('取消', {type: ButtonType.Normal})
+                .layoutWeight(1)
+                .height(this.isCompactLandscape() ? 36 : 40)
+                .fontSize(this.isCompactLandscape() ? 13 : 14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .borderRadius(10)
+                .onClick(() => this.run(() => this.respond({type:'cancel'})))
+            }
+            Button(extractYesNoPair(q, this.choiceOptions(q))!.noLabel, {type: ButtonType.Normal})
+              .layoutWeight(1)
+              .height(this.isCompactLandscape() ? 36 : 40)
+              .fontSize(this.isCompactLandscape() ? 13 : 14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .borderRadius(10)
+              .onClick(() => this.run(() => this.respond({type:'select', index: extractYesNoPair(q, this.choiceOptions(q))!.noOpt.index})))
+            Button(extractYesNoPair(q, this.choiceOptions(q))!.yesLabel, {type: ButtonType.Normal})
+              .layoutWeight(1)
+              .height(this.isCompactLandscape() ? 36 : 40)
+              .fontSize(this.isCompactLandscape() ? 13 : 14)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+              .backgroundColor(ACCENT_BRAND)
+              .borderRadius(10)
+              .onClick(() => this.run(() => this.respond({type:'select', index: extractYesNoPair(q, this.choiceOptions(q))!.yesOpt.index})))
+          }.width('100%').padding({left:6, right:6, top:2})
+        } else {
+          // Multi-option / multi-question radio & checkbox circular dot cards.
+          Column({space:8}) {
+            ForEach(this.choiceOptions(q), (o: Option, idx: number) => {
+              Row({space:10}) {
+                Stack({alignContent: Alignment.Center}) {
+                  if (q.multiSelect ? !!o.checked : (o.selected || isRecommendedChoice(o, this.choiceOptions(q), idx, q.multiSelect))) {
+                    Circle().width(20).height(20).fill(ACCENT_BRAND)
+                    if (q.multiSelect) {
+                      SymbolGlyph($r('sys.symbol.checkmark')).fontSize(11).fontWeight(FontWeight.Bold).fontColor(['#FFFFFF'])
+                    } else {
+                      Circle().width(7).height(7).fill('#FFFFFF')
+                    }
+                  } else {
+                    Circle().width(20).height(20).fill(Color.Transparent)
+                      .stroke($r('sys.color.comp_divider')).strokeWidth(1.6)
+                  }
+                }.width(22).height(22).flexShrink(0)
+                Column({space:3}) {
+                  Row({space:6}) {
+                    Text(o.label)
+                      .fontSize(this.isCompactLandscape() ? 13 : 14)
+                      .fontWeight((o.selected || o.checked || isRecommendedChoice(o, this.choiceOptions(q), idx, q.multiSelect)) ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor($r('sys.color.font_primary'))
+                      .layoutWeight(1)
+                      .maxLines(2).textOverflow({overflow: TextOverflow.Ellipsis})
+                    if (!q.multiSelect && isRecommendedChoice(o, this.choiceOptions(q), idx, q.multiSelect) && !/推荐|recommended/i.test(o.label || '')) {
+                      Text('推荐')
+                        .fontSize(10).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+                        .padding({left:6,right:6,top:2,bottom:2}).borderRadius(999)
+                        .backgroundColor('#1FC97552').flexShrink(0)
+                    }
+                  }.width('100%').alignItems(VerticalAlign.Center)
+                  if (o.description) {
+                    Text(o.description)
+                      .fontSize(this.isCompactLandscape() ? 11.5 : 12.5)
+                      .lineHeight(this.isCompactLandscape() ? 16 : 18)
+                      .fontColor($r('sys.color.font_secondary'))
+                      .width('100%')
+                      .maxLines(4).textOverflow({overflow: TextOverflow.Ellipsis})
+                  }
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              }.width('100%').alignItems(VerticalAlign.Top)
+                .padding({left:12, right:12, top:10, bottom:10})
+                .borderRadius(12)
+                .backgroundColor($r('sys.color.comp_background_primary'))
+                .border({
+                  width: (q.multiSelect ? !!o.checked : o.selected) ? 1.2 : 0.6,
+                  color: (q.multiSelect ? !!o.checked : o.selected) ? ACCENT_BRAND : $r('sys.color.comp_divider')
+                })
+                .onClick(() => this.run(() => this.respond({type: q.multiSelect ? 'toggle' : 'select', index: o.index})))
+            }, (o: Option) => q.signature + ':dot:' + o.index + ':' + String(o.checked) + ':' + String(o.selected))
+          }.width('100%')
+        }
+      }
+      ForEach(this.freeTextOptions(q), (o: Option) => {
+        Row({space:8}) {
+          TextInput({text: this.answerDraft, placeholder: o.label})
+            .layoutWeight(1).height(38).fontSize(14)
+            .onChange((value: string) => { this.answerDraft = value; })
+          Button('提交')
+            .height(38).fontSize(14).fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+            .onClick(() => this.run(() => this.respond({type:'text', index:o.index, text:this.answerDraft})))
+        }.width('100%').alignItems(VerticalAlign.Center)
+      }, (o: Option) => q.signature + ':free:' + o.index)
+      if (!extractYesNoPair(q, this.choiceOptions(q)) && (this.submitOptions(q).length > 0 || (q.multiSelect && !this.submitOptions(q).length) || q.canCancel)) {
+        Row({space:10}) {
+          if (q.canCancel) {
+            Button('取消', {type: ButtonType.Normal})
+              .layoutWeight(this.submitOptions(q).length > 0 || q.multiSelect ? 1 : 0)
+              .height(38).fontSize(14).padding({left:18,right:18})
+              .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_primary')).borderRadius(10)
+              .onClick(() => this.run(() => this.respond({type:'cancel'})))
+          }
+          ForEach(this.submitOptions(q), (o: Option) => {
+            Button(o.label || '提交选择', {type: ButtonType.Normal}).layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+              .onClick(() => this.run(() => this.respond({type:'submit', index:o.index})))
+          }, (o: Option) => q.signature + ':sub:' + o.index)
+          if (q.multiSelect && !this.submitOptions(q).length) {
+            Button('提交选择', {type: ButtonType.Normal}).layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+              .onClick(() => this.run(() => this.respond({type:'submit'})))
+          }
+        }.width('100%').padding({left:6, right:6})
+      }
+      if (q.tabs && q.tabs.length > 1) {
+        Row({space:18}) {
+          Button({type: ButtonType.Circle}) {
+            SymbolGlyph($r('sys.symbol.chevron_left'))
+              .fontSize(16).fontWeight(FontWeight.Medium)
+              .fontColor([this.activeTabIndex(q) > 0 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
+          }.id('promptPrevTab').width(36).height(36).padding(0)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .enabled(this.activeTabIndex(q) > 0)
+            .accessibilityText('上一题')
+            .onClick(() => this.run(() => this.respond({type:'prevTab'})))
+          Row({space:5}) {
+            ForEach(q.tabs, (tab: Tab, idx: number) => {
+              Circle()
+                .width(tab.active ? 7 : 5)
+                .height(tab.active ? 7 : 5)
+                .fill(tab.active ? ACCENT_BRAND : (tab.done ? '#34986B' : $r('sys.color.comp_divider')))
+            }, (tab: Tab, idx: number) => q.signature + ':pager:' + idx + ':' + String(tab.active) + ':' + String(tab.done))
+          }.alignItems(VerticalAlign.Center)
+          Button({type: ButtonType.Circle}) {
+            SymbolGlyph($r('sys.symbol.chevron_right'))
+              .fontSize(16).fontWeight(FontWeight.Medium)
+              .fontColor([this.activeTabIndex(q) < q.tabs.length - 1 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
+          }.id('promptNextTab').width(36).height(36).padding(0)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .enabled(this.activeTabIndex(q) < q.tabs.length - 1)
+            .accessibilityText('下一题')
+            .onClick(() => this.run(() => this.respond({type:'nextTab'})))
+        }.width('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).padding({top:2})
+      }
+    }.id('questionPromptCard').width('100%').alignItems(HorizontalAlign.Start).padding(12)
+      .borderRadius(14).backgroundColor($r('sys.color.comp_background_tertiary'))
+      .enabled((this.exclusive || this.screen.canControl === true) && !this.busy)
   }
   @Builder
   chat() {
     Column() {
       Row({space:8}) {
-        if (this.widthVp < 600 || !this.rail) { this.sideButton() }
+        if (this.effWidthVp() < 600 || !this.rail) { this.sideButton() }
         Column({space:2}) {
           Text(this.titleText || 'Claude Remote').fontSize(this.isCompactLandscape() ? 15 : 17).fontWeight(FontWeight.Bold).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-          ConnectionLabel({online:this.live,label:this.host.name ? (this.live ? '已连接' : this.connecting ? '连接中…' : '未连接') : '远端工作区',prefix:this.host.name ? this.host.name + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'headerOnlineDot'})
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          ConnectionLabel({online:this.live,label:this.headerStatusLabel(),prefix:this.host.name ? this.host.name + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'headerOnlineDot'})
+            .onClick(() => {
+              if (!this.live && !this.connecting && this.host.pin && this.deviceKey.id) {
+                this.manualDisconnect = false;
+                this.reconnectAttempt = 0;
+                this.clearReconnectTimer();
+                void this.ensureAliveAfterResume(true, 'manual-tap');
+              }
+            })
+        }.alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.Center).layoutWeight(1).height('100%')
+          .gesture(
+            TapGesture({ count: 2 }).onAction(() => {
+              this.scrollToEarliestLoaded();
+            })
+          )
         if (this.selected) {
-          Button({type:ButtonType.Normal}) {
-            Row({space:3}) {
-              Circle().width(4).height(4).fill($r('sys.color.font_primary'))
-              Circle().width(4).height(4).fill($r('sys.color.font_primary'))
-              Circle().width(4).height(4).fill($r('sys.color.font_primary'))
+          Button({type:ButtonType.Circle}) {
+            if (this.manualRefreshing) {
+              LoadingProgress().width(16).height(16)
+            } else {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+                .fontSize(this.isCompactLandscape() ? 16 : 18)
+                .fontColor([$r('sys.color.font_primary')])
             }
-          }.id('activeSessionMenu').width(44).height(44).padding(0).backgroundColor(Color.Transparent).accessibilityText('会话操作')
-            .bindMenu([{value:'关闭会话',action:() => {
-              const session=this.saved.find((s:Session) => s.id===this.selected);
-              if (session) this.run(() => this.closeSaved(session));
-            }}])
+          }.id('refreshConversationBtn').width(this.isCompactLandscape() ? 32 : 36).height(this.isCompactLandscape() ? 32 : 36)
+            .padding(0).backgroundColor(Color.Transparent).accessibilityText('刷新会话记录')
+            .enabled(!this.manualRefreshing && !this.busy)
+            .onClick(() => { void this.manualRefreshConversation(); })
+          Button({type:ButtonType.Circle}) {
+            Row({space:3}) {
+              Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+              Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+              Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+            }
+          }.id('activeSessionMenu').width(this.isCompactLandscape() ? 34 : 38).height(this.isCompactLandscape() ? 34 : 38)
+            .padding(0).backgroundColor(Color.Transparent).accessibilityText('会话操作')
+            .bindMenu([
+              {value:'刷新最新记录',action:() => { void this.manualRefreshConversation(); }},
+              {value:'关闭会话',action:() => {
+                const session=this.saved.find((s:Session) => s.id===this.selected);
+                if (session) this.run(() => this.closeSaved(session));
+              }}
+            ])
         }
-      }.id('conversationHeader').padding({left:12+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:12+this.edgeRight,top:this.edgeTop})
+      }.id('conversationHeader').alignItems(VerticalAlign.Center)
+        .padding({left:12+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:12+this.edgeRight,top:this.edgeTop})
         .height((this.isCompactLandscape() ? 44 : 56)+this.edgeTop).width('100%').backgroundBlurStyle(BlurStyle.Thin)
       if (this.selected) {
+        Stack({alignContent:Alignment.BottomEnd}) {
         Refresh({refreshing:$$this.loadingEarlier}) {
-        List({space:12,scroller:this.scroller}) {
+        List({space:0,initialIndex:Math.max(0, this.totalChatItems() - 1),scroller:this.scroller}) {
           if (this.earlierBoundary>0) { ListItem() {
             Column({space:4}) {
               Row({space:6}) {
@@ -1447,13 +3610,13 @@ struct Index {
                   LoadingProgress().width(16).height(16)
                   Text('正在加载历史消息…').height(40).fontSize(14).fontColor($r('sys.color.font_secondary'))
                 } else {
-                  this.small(this.earlierError ? '重试加载更早的消息' : '加载更早的消息', () => { this.loadEarlier(); })
+                  this.small(this.earlierError ? '重试加载更早的消息' : '加载更早的消息', () => { this.loadEarlier(false); })
                 }
               }.width('100%').justifyContent(FlexAlign.Center)
               if (this.earlierError && !this.loadingEarlier) {
                 Text(this.earlierError).fontSize(12).fontColor($r('app.color.syntax_number')).textAlign(TextAlign.Center).width('100%')
               }
-            }.width('100%')
+            }.width('100%').margin({top:4,bottom:8})
           } }
           ForEach(this.messages, (m: Message) => {
             ListItem() {
@@ -1471,19 +3634,47 @@ struct Index {
                     .constraintSize({minHeight:this.isCompactLandscape() ? 32 : 36,maxWidth:'100%'}).accessibilityGroup(true)
                     .accessibilityText(m.text + (m.expanded ? '，点击收起工作明细' : '，点击展开工作明细'))
                     .onClick(() => { if (m.turnId) this.overrides[m.turnId] = !m.expanded; this.updateRows(); })
+                } else if (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result') {
+                  WorkStepCard({ item: m, compact: this.isCompactLandscape() })
+                } else if (m.kind === 'assistant' && m.inProcess) {
+                  Column({ space: 4 }) {
+                    if (m.text) {
+                      ChatMarkdown({
+                        source:m.text,
+                        cwd:m.cwd || this.core.root,
+                        root:this.core.projectRoot,
+                        bodySize:Math.max(12, this.chatBodySize() - 2),
+                        linkVersion:this.fileExistsVersion,
+                        canLink:(href:string):boolean => this.isMessageHrefExisting(href,m),
+                        openLink:(href:string) => this.run(() => this.openMessageLink(href,m))
+                      })
+                    }
+                  }.width('100%').alignItems(HorizontalAlign.Start)
+                    .padding({ left: 10, right: 6, top: 3, bottom: 3 })
+                    .border({ width: { left: 2 }, color: $r('sys.color.comp_divider') })
                 } else {
                 if (m.kind !== 'user') {
-                  Row({space:5}) { Image($r('app.media.claude_mark')).width(this.isCompactLandscape() ? 15 : 18).height(this.isCompactLandscape() ? 15 : 18); Text(m.kind === 'assistant' ? 'Claude' : m.kind === 'thinking' ? '思考' : m.name || m.kind).fontSize(this.isCompactLandscape() ? 11 : 12) }
+                  Row({space:5}) { Image($r('app.media.claude_mark')).width(this.isCompactLandscape() ? 15 : 18).height(this.isCompactLandscape() ? 15 : 18); Text(m.kind === 'assistant' ? 'Claude' : m.name || m.kind).fontSize(this.isCompactLandscape() ? 11 : 12) }
                 }
                 if (m.kind==='assistant' && m.text) {
-                  ChatMarkdown({source:m.text,cwd:m.cwd || this.core.root,root:this.core.projectRoot,bodySize:this.chatBodySize(),openLink:(href:string) => this.run(() => this.openMessageLink(href,m))})
+                  ChatMarkdown({
+                    source:m.text,
+                    cwd:m.cwd || this.core.root,
+                    root:this.core.projectRoot,
+                    bodySize:this.chatBodySize(),
+                    linkVersion:this.fileExistsVersion,
+                    canLink:(href:string):boolean => this.isMessageHrefExisting(href,m),
+                    openLink:(href:string) => this.run(() => this.openMessageLink(href,m))
+                  })
                 } else if (this.bodyOf(m).body) {
                   Text(this.bodyOf(m).body).copyOption(CopyOptions.InApp).fontSize(this.chatBodySize()).lineHeight(this.chatLineHeight()).padding(m.kind === 'user' ? (this.isCompactLandscape() ? 9 : 12) : 0)
                     .borderRadius(this.isCompactLandscape() ? 12 : 15).backgroundColor(m.kind === 'user' ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
                 }
                 if (this.bodyOf(m).files.length) {
                   Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End}) {
-                    ForEach(this.bodyOf(m).files,(a:Attachment) => {this.attachmentLink(a)},(a:Attachment,i:number) => a.path + ':' + i)
+                    ForEach(this.bodyOf(m).files,(a:Attachment,i:number) => {
+                      this.attachmentLink(a, attachmentDisplayName(this.bodyOf(m).files, i))
+                    },(a:Attachment,i:number) => a.path + ':' + i + ':' + String(this.sentThumbVersion))
                   }.width('100%')
                 }
                 if (m.id.startsWith('guide-') && this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) {
@@ -1499,64 +3690,104 @@ struct Index {
                   },(ref:FileRef) => (ref.root || '') + '/' + ref.path + ':' + (ref.line || 0))
                 }
                 }
-              }.width('100%').alignItems(m.kind === 'user' ? HorizontalAlign.End : HorizontalAlign.Start).padding({right:16})
+                if (m.turnStats) {
+                  Text(formatTurnStatsText(m.turnStats))
+                    .id('turnStatsFooter')
+                    .fontSize(this.isCompactLandscape() ? 11 : 12)
+                    .fontColor($r('sys.color.font_secondary'))
+                    .padding({top:6})
+                    .width('100%')
+                }
+              }.width('100%').alignItems(m.kind === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
+                .padding({
+                  right: 16,
+                  top: (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result' || m.inProcess) ? 2 : 6,
+                  bottom: (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result' || m.inProcess) ? 2 : 6
+                })
             }
-          },(m: Message) => m.id + (m.kind==='command-divider' ? m.revision : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : ''))
+          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + (m.kind === 'user' && this.bodyOf(m).files.length > 0 ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : ''))
           if (this.liveWorkRow) {
             ListItem() {
-              Column({space:4}) {
-                if (this.liveWorkRow.kind === 'live-work') {
-                  Row({space:8}) {
-                    Image($r('app.media.claude_mark')).width(18).height(18)
-                    if (this.isWorkingVisually()) {
-                      MacWorkMotion({marker:'mainWorkPulse', tint:'#C97552'})
-                    }
-                    Text(this.liveWorkRow.text).fontSize(this.chatBodySize()).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-                  }.width('100%').alignItems(VerticalAlign.Center)
-                  if (this.liveWorkRow.agentLabel) {
-                    Text(this.liveWorkRow.agentLabel).fontSize(this.isCompactLandscape() ? 12 : 13).fontColor($r('sys.color.font_secondary'))
-                      .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).padding({left:26})
-                  } else if (this.liveWorkRow.detail) {
-                    Text(this.liveWorkRow.detail).fontSize(this.isCompactLandscape() ? 12 : 13).fontColor($r('sys.color.font_secondary'))
-                      .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).padding({left:26})
-                  }
-                } else {
-                  Row({space:8}) {
-                    Image($r('app.media.claude_mark')).width(this.isCompactLandscape() ? 15 : 18).height(this.isCompactLandscape() ? 15 : 18)
-                    if (this.isWorkingVisually()) {
-                      MacWorkMotion({marker:'agentWorkPulse', tint:'#C97552'})
-                    }
-                    Text(this.liveWorkRow.text).fontSize(this.isCompactLandscape() ? 12 : 14).fontColor($r('sys.color.font_secondary'))
-                      .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-                  }.width('100%').alignItems(VerticalAlign.Center)
-                }
-              }.id('liveWork').width('100%').alignItems(HorizontalAlign.Start).padding({right:16})
+              Column() {
+                LiveWorkCard({
+                  row: this.liveWorkRow,
+                  working: this.isWorkingVisually(),
+                  bodySize: this.chatBodySize(),
+                  lineHeight: this.chatLineHeight(),
+                  compact: this.isCompactLandscape()
+                })
+              }.width('100%').padding({top:6,bottom:6})
             }
           }
           ForEach(this.approvals,(a: Approval) => { ListItem() {
-            Column({space:8}) {
-              Text('工具审批 · ' + a.tool).fontWeight(FontWeight.Bold)
-              Text(JSON.stringify(a.toolInput,null,2)).fontFamily('monospace').copyOption(CopyOptions.InApp)
+            Column({space:10}) {
               Row({space:8}) {
-                ForEach(['拒绝','允许一次'],(label: string) => {
-                  Button(label).layoutWeight(1).fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary')).enabled(this.exclusive || this.screen.canControl === true)
-                    .onClick(() => this.run(async () => {
-                      if (!this.exclusive && this.screen.canControl === true) await this.takeoverQuietPeers();
-                      const action = label === '拒绝' ? 'deny' : 'allow';
-                      const result = await this.core.control('approval-respond',{'requestId':a.id,'action':action});
-                      if (result.receipt !== action || result.id !== a.id) throw Error('未收到匹配的审批回执，请刷新后核对');
-                      await this.refresh();
-                    }))
-                })
-              }.width('100%')
-            }.padding(12).margin({right:16}).alignItems(HorizontalAlign.Start)
+                Text('工具审批')
+                  .fontSize(11).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+                  .padding({left:8,right:8,top:3,bottom:3}).borderRadius(999)
+                  .backgroundColor($r('sys.color.comp_background_primary'))
+                Text(a.tool).fontSize(12).fontColor($r('sys.color.font_secondary')).layoutWeight(1)
+                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+              }.width('100%').alignItems(VerticalAlign.Center)
+              Text(summarizeApprovalCard(a).title)
+                .fontSize(this.isCompactLandscape() ? 14 : 16).lineHeight(this.isCompactLandscape() ? 20 : 23)
+                .fontWeight(FontWeight.Bold).fontColor($r('sys.color.font_primary')).width('100%')
+              if (summarizeApprovalCard(a).summaryLines.length > 0) {
+                Text(summarizeApprovalCard(a).summaryLines.join('\n'))
+                  .fontSize(this.isCompactLandscape() ? 12.5 : 13.5).lineHeight(this.isCompactLandscape() ? 18 : 20)
+                  .fontColor($r('sys.color.font_secondary')).width('100%')
+              }
+              if (summarizeApprovalCard(a).detailLines.length > 0) {
+                Column({space:6}) {
+                  Row({space:4}) {
+                    Text(this.approvalDetailOpenId === a.id ? '收起详细参数' : '查看详细参数')
+                      .fontSize(12).fontColor($r('sys.color.font_secondary'))
+                    SymbolGlyph(this.approvalDetailOpenId === a.id ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+                      .fontSize(11).fontColor([$r('sys.color.font_secondary')])
+                  }.padding({top:2,bottom:2}).alignItems(VerticalAlign.Center)
+                    .onClick(() => { this.approvalDetailOpenId = this.approvalDetailOpenId === a.id ? '' : a.id; })
+                  if (this.approvalDetailOpenId === a.id) {
+                    Scroll() {
+                      Text(summarizeApprovalCard(a).detailLines.join('\n')).fontSize(11.5).lineHeight(17).fontFamily('monospace')
+                        .fontColor($r('sys.color.font_secondary')).copyOption(CopyOptions.InApp).width('100%')
+                    }.width('100%').constraintSize({maxHeight:150}).scrollBar(BarState.Auto)
+                      .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
+                  }
+                }.width('100%').alignItems(HorizontalAlign.Start)
+              }
+              Row({space:10}) {
+                Button('拒绝', {type: ButtonType.Normal}).layoutWeight(1).height(this.isCompactLandscape() ? 36 : 40)
+                  .fontSize(this.isCompactLandscape() ? 13 : 14).fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_primary')).borderRadius(10)
+                  .enabled(this.exclusive || this.screen.canControl === true)
+                  .onClick(() => this.run(async () => {
+                    if (!this.exclusive && this.screen.canControl === true) await this.takeoverQuietPeers();
+                    const result = await this.core.control('approval-respond',{'requestId':a.id,'action':'deny'});
+                    if (result.receipt !== 'deny' || result.id !== a.id) throw Error('未收到匹配的审批回执，请刷新后核对');
+                    await this.refresh();
+                  }))
+                Button('允许一次', {type: ButtonType.Normal}).layoutWeight(1).height(this.isCompactLandscape() ? 36 : 40)
+                  .fontSize(this.isCompactLandscape() ? 13 : 14).fontWeight(FontWeight.Medium)
+                  .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+                  .enabled(this.exclusive || this.screen.canControl === true)
+                  .onClick(() => this.run(async () => {
+                    if (!this.exclusive && this.screen.canControl === true) await this.takeoverQuietPeers();
+                    const result = await this.core.control('approval-respond',{'requestId':a.id,'action':'allow'});
+                    if (result.receipt !== 'allow' || result.id !== a.id) throw Error('未收到匹配的审批回执，请刷新后核对');
+                    await this.refresh();
+                  }))
+              }.width('100%').padding({left:6, right:6})
+            }.id('approvalPromptCard').padding(12).margin({right:16,top:6,bottom:6}).alignItems(HorizontalAlign.Start)
+              .borderRadius(14).backgroundColor($r('sys.color.comp_background_tertiary'))
           } },(a: Approval) => a.id)
           if (this.screen.openMenuField && this.screen.canControl) { ListItem() {
-            this.small(this.screen.openMenuField === 'effort' ? '继续选择推理强度' : '继续选择模型',
-              () => this.run(() => this.options(this.screen.openMenuField!,true)))
+            Column() {
+              this.small(this.screen.openMenuField === 'effort' ? '继续选择推理强度' : '继续选择模型',
+                () => this.run(() => this.options(this.screen.openMenuField!,true)))
+            }.width('100%').padding({top:6,bottom:6})
           } }
           if (this.question && !this.approvals.length) { ListItem() {
-            Column() { this.questionCard(this.question) }.width('100%').padding({right:16})
+            Column() { this.questionCard(this.question) }.width('100%').padding({right:16,top:6,bottom:6})
           } }
           ForEach(this.queue.filter((v:QueuedItem) => !v.guide),(item: QueuedItem) => { ListItem() {
             Row({space:8}) {
@@ -1565,7 +3796,9 @@ struct Index {
                 if (this.queuedBody(item).body) { Text(this.queuedBody(item).body).id('queuedText-' + item.id).fontSize(this.chatBodySize()).lineHeight(this.chatLineHeight()).maxLines(3) }
                 if (this.queuedBody(item).files.length) {
                   Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End}) {
-                    ForEach(this.queuedBody(item).files,(a:Attachment) => { this.attachmentLink(a) })
+                    ForEach(this.queuedBody(item).files,(a:Attachment,i:number) => {
+                      this.attachmentLink(a, attachmentDisplayName(this.queuedBody(item).files, i))
+                    },(a:Attachment,i:number) => a.path + ':' + i + ':' + String(this.sentThumbVersion))
                   }
                 }
                 Text(item.uncertain ? '待核对' : '待发送').fontSize(12).fontColor($r('sys.color.font_secondary'))
@@ -1581,13 +3814,62 @@ struct Index {
             }.width('100%').alignItems(VerticalAlign.Top).padding({right:16})
           } },(item: QueuedItem) => item.id + String(item.uncertain))
         }.id('chatHistoryList').width('100%').height('100%')
+         .onAppear(() => { if (this.pendingScrollToBottom) this.scrollToLatest(false); })
          .onAreaChange((_old:Area,area:Area) => { this.chatHeight=Number(area.height); })
-         .onScrollIndex((first:number,last:number) => { this.firstChatItem=first; this.lastChatItem=last; })
-        }.layoutWeight(1).width('100%').refreshOffset(64).pullToRefresh(this.loadingEarlier || (this.earlierBoundary>0 && !this.busy))
-         .onRefreshing(() => { this.loadEarlier(); }).padding({left:14+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:this.edgeRight,top:14,bottom:14})
+         .onScrollStart(() => { this.pendingScrollToBottom = false; })
+         .onDidScroll((_offset:number, _state:ScrollState) => { this.updateBottomState(); })
+         .onScrollStop(() => { this.updateBottomState(); })
+         .onReachEnd(() => { this.atChatBottom = true; })
+         .onScrollIndex((first:number,last:number) => { this.firstChatItem=first; this.lastChatItem=last; this.updateBottomState(last); })
+        }.width('100%').height('100%').refreshOffset(64).pullToRefresh(this.loadingEarlier || (this.earlierBoundary>0 && !this.busy))
+         .onRefreshing(() => { this.loadEarlier(true); }).padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:this.edgeRight,top:14,bottom:14})
+        if (!this.atChatBottom && this.totalChatItems() > 1) {
+          if (this.question || this.approvals.length > 0) {
+            Button({type:ButtonType.Capsule}) {
+              Row({space:5}) {
+                Circle().width(6).height(6).fill(ACCENT_BRAND)
+                Text(this.approvals.length > 0 ? '待审批' : '待选择')
+                  .fontSize(this.isCompactLandscape() ? 12 : 13)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_primary'))
+                SymbolGlyph($r('sys.symbol.arrow_down'))
+                  .fontSize(this.isCompactLandscape() ? 13 : 14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor([ACCENT_BRAND])
+              }.alignItems(VerticalAlign.Center).padding({left:12,right:11})
+            }.id('scrollToLatestActionButton')
+              .height(this.isCompactLandscape() ? 34 : 38)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .backgroundBlurStyle(BlurStyle.Thick)
+              .border({width:0.6,color:$r('sys.color.comp_divider'),radius:19})
+              .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+              .margin({right:14+this.edgeRight,bottom:12})
+              .accessibilityText('回到最新待回复消息')
+              .onClick(() => { this.scrollToLatest(true); })
+          } else {
+            Button({type:ButtonType.Circle}) {
+              SymbolGlyph($r('sys.symbol.arrow_down'))
+                .fontSize(this.isCompactLandscape() ? 16 : 18)
+                .fontWeight(FontWeight.Medium)
+                .fontColor([$r('sys.color.font_primary')])
+            }.id('scrollToLatestButton')
+              .width(this.isCompactLandscape() ? 36 : 40)
+              .height(this.isCompactLandscape() ? 36 : 40)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .backgroundBlurStyle(BlurStyle.Thick)
+              .border({width:0.6,color:$r('sys.color.comp_divider'),radius:20})
+              .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+              .margin({right:14+this.edgeRight,bottom:12})
+              .accessibilityText('回到最新消息')
+              .onClick(() => { this.scrollToLatest(true); })
+          }
+        }
+        }.layoutWeight(1).width('100%')
         if (this.conflict && this.selected === this.conflict.session.id) {
           this.conflictCard(this.conflict)
-        } else if (this.ready && !this.exclusive) {
+        } else if (this.ready && !this.exclusive && (this.screen.attachedClients || 0) > 1) {
           Row({space:8}) {
             Text(this.screen.canControl === true ? '另一台设备已静默，可一键独占控制' : '另一台设备正在活跃输入，请稍候')
               .fontSize(12).fontColor($r('sys.color.font_secondary')).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
@@ -1596,7 +3878,7 @@ struct Index {
                 .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
                 .enabled(!this.busy).onClick(() => this.run(() => this.takeoverQuietPeers()))
             }
-          }.width('100%').padding({left:14+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2})
+          }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2})
         }
         if (this.uploading) {
           Row({space:8}) {
@@ -1611,35 +3893,40 @@ struct Index {
               ForEach(this.attachments,(a:Attachment) => { this.thumbnail(a) },(a:Attachment) => a.path + (a.thumb || ''))
             }
           }.id('draftAttachments').width('100%').height(42).align(Alignment.Start)
-            .padding({left:10+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:10+this.edgeRight})
+            .padding({left:10+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:10+this.edgeRight})
             .scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
         }
         Row({space:4}) {
-          Button() {
-            SymbolGlyph($r('sys.symbol.plus')).fontSize(this.isCompactLandscape() ? 19 : 22).fontColor([$r('sys.color.font_primary')])
-          }.id('composerTools').width(this.isCompactLandscape() ? 38 : 44).height(this.isCompactLandscape() ? 38 : 44).backgroundColor(Color.Transparent).accessibilityText('会话工具')
-            .enabled(!this.busy).onClick(() => { this.panel = 'tools'; })
+          Button({type:ButtonType.Circle}) {
+            SymbolGlyph($r('sys.symbol.plus'))
+              .fontSize(this.isCompactLandscape() ? 18 : 20)
+              .fontWeight(FontWeight.Medium)
+              .fontColor([$r('sys.color.font_primary')])
+          }.id('composerTools').width(this.isCompactLandscape() ? 36 : 40).height(this.isCompactLandscape() ? 36 : 40)
+            .padding(0).backgroundColor(Color.Transparent).accessibilityText('会话工具')
+            .onClick(() => { this.panel = 'tools'; })
           TextArea({text:this.draft,placeholder:'发消息给 Claude'}).id('messageInput').layoutWeight(1).minLines(1)
             .fontSize(this.chatBodySize()).placeholderFont({size:this.chatBodySize(),weight:FontWeight.Normal}).lineHeight(this.isCompactLandscape() ? '18fp' : '22fp')
-            .borderRadius(0).padding({left:6,right:6,top:this.isCompactLandscape() ? 8 : 10,bottom:this.isCompactLandscape() ? 8 : 10}).barState(BarState.Auto)
+            .borderRadius(0).padding({left:4,right:4,top:this.isCompactLandscape() ? 8 : 10,bottom:this.isCompactLandscape() ? 8 : 10}).barState(BarState.Auto)
             // Limit the viewport, keeping every visual line in the native editable layout.
             .constraintSize({minHeight:this.isCompactLandscape() ? 36 : 42,maxHeight:this.isCompactLandscape() ? 'calc(72fp + 16vp)' : 'calc(88fp + 20vp)'}).backgroundColor(Color.Transparent)
             .onChange((value: string) => { this.draft = value; this.core.save(this.storage('draft-' + this.selected),value); })
-          Button() {
+          Button({type:ButtonType.Circle}) {
             Stack() {
               Circle().width(this.isCompactLandscape() ? 28 : 32).height(this.isCompactLandscape() ? 28 : 32).fill($r('sys.color.font_primary'))
               if (this.screen.phase === 'busy' && !this.draft && !this.attachments.length) {
                 Rect().width(this.isCompactLandscape() ? 10 : 12).height(this.isCompactLandscape() ? 10 : 12).radius(2).fill($r('sys.color.comp_background_primary'))
               } else {
-                SymbolGlyph($r('sys.symbol.arrow_up')).fontSize(this.isCompactLandscape() ? 16 : 19).fontWeight(FontWeight.Bold).fontColor([$r('sys.color.comp_background_primary')])
+                SymbolGlyph($r('sys.symbol.arrow_up')).fontSize(this.isCompactLandscape() ? 15 : 18).fontWeight(FontWeight.Bold).fontColor([$r('sys.color.comp_background_primary')])
               }
             }
-          }.id('composerSend').width(this.isCompactLandscape() ? 38 : 44).height(this.isCompactLandscape() ? 38 : 44).backgroundColor(Color.Transparent)
+          }.id('composerSend').width(this.isCompactLandscape() ? 36 : 40).height(this.isCompactLandscape() ? 36 : 40)
+            .padding(0).backgroundColor(Color.Transparent)
             .enabled(!!this.selected && !this.busy && (this.draft.trim().length>0 || this.attachments.length>0 || (this.ready && (this.exclusive || this.screen.canControl === true) && this.screen.phase==='busy')))
             .accessibilityText(this.screen.phase === 'busy' && !this.draft && !this.attachments.length ? '停止生成' : '发送消息')
             .onClick(() => this.run(() => this.send()))
-        }.id('conversationComposer').padding({top:2,bottom:2,left:2,right:2}).alignItems(VerticalAlign.Center)
-        .margin({left:8+(this.rail && this.widthVp>=600 ? 0 : this.edgeLeft),right:8+this.edgeRight,top:this.bottomBarGap(),bottom:this.bottomBarGap()})
+        }.id('conversationComposer').padding({top:2,bottom:2,left:4,right:4}).alignItems(VerticalAlign.Center)
+        .margin({left:8+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:8+this.edgeRight,top:this.bottomBarGap(),bottom:this.bottomBarGap()})
         .borderRadius(this.isCompactLandscape() ? 21 : 25).backgroundColor($r('sys.color.comp_background_primary'))
         .border({width:0.6,color:$r('sys.color.comp_divider'),radius:this.isCompactLandscape() ? 21 : 25})
         .constraintSize({minHeight:this.bottomBarHeight()})
@@ -1660,23 +3947,54 @@ struct Index {
     }.layoutWeight(1).height('100%').padding({bottom:this.edgeBottom}).backgroundColor($r('app.color.conversation_surface'))
   }
   private head(): string {
-    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','controls':'会话控制','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','choices':'选择选项','attachment':'附件','settings':'设置','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
+    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','controls':'会话控制','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','choices':'选择选项','attachment':'附件','settings':'设置','logs':'运行日志','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
     return labels[this.panel] || '';
   }
   @Builder
-  toolRow(label: string, value: string, action: () => void) {
-    Row({space:10}) {
-      Text(label).fontSize(16).layoutWeight(1)
-      if (value) { Text(value).fontSize(14).fontColor($r('sys.color.font_secondary')) }
-    }.width('100%').height(44).padding({left:4,right:4}).onClick(action)
+  toolRow(label: string, value: string, arrow: string, action: () => void) {
+    Row({space:8}) {
+      Text(label).fontSize(this.isCompactLandscape() ? 14 : 16).layoutWeight(1)
+      if (arrow === 'down') {
+        Row({space:5}) {
+          Text(value || '请选择')
+            .fontSize(this.isCompactLandscape() ? 12 : 14)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            .constraintSize({maxWidth: this.isCompactLandscape() ? 140 : 180})
+          SymbolGlyph($r('sys.symbol.chevron_down'))
+            .fontSize(this.isCompactLandscape() ? 12 : 13)
+            .fontColor([$r('sys.color.font_secondary')])
+        }.padding({left:10,right:8,top:this.isCompactLandscape() ? 4 : 6,bottom:this.isCompactLandscape() ? 4 : 6})
+          .borderRadius(9)
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .alignItems(VerticalAlign.Center)
+      } else {
+        if (value) {
+          Text(value).fontSize(this.isCompactLandscape() ? 12 : 14).fontColor($r('sys.color.font_secondary'))
+            .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        }
+        if (arrow === 'right') {
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(this.isCompactLandscape() ? 13 : 14)
+            .fontColor([$r('sys.color.font_secondary')])
+        }
+      }
+    }.width('100%').height(this.isCompactLandscape() ? 40 : 46).padding({left:4,right:4}).alignItems(VerticalAlign.Center).onClick(action)
   }
   private startHostForm():void {
     this.nameValue=''; this.addr=''; this.user=''; this.port='22'; this.panel='form';
   }
   private async selectHost(h:Host):Promise<void> {
-    if (this.hostId(h)!==this.hostId(this.host)) { await this.core.close(); this.choose(h); }
+    if (this.hostId(h)!==this.hostId(this.host)) {
+      this.manualDisconnect = true;
+      this.clearReconnectTimer();
+      backgroundKeepAlive.setDesired(false);
+      await this.core.close();
+      this.choose(h);
+    }
     await this.core.save('current',this.hostId(h));
     if (this.host.pin && this.deviceKey.id) {
+      this.manualDisconnect = false;
       await this.connect();
       return;
     }
@@ -1733,11 +4051,29 @@ struct Index {
               Text('完成后折叠工作过程').layoutWeight(1).fontSize(16).padding({top:8,bottom:8})
               Toggle({type:ToggleType.Switch,isOn:this.foldWork}).onChange((v:boolean) => { this.foldWork=v; this.core.save('foldWork',v ? 'on' : 'off'); this.updateRows(); })
             }.id('settingFold').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16})
+            Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
+            Row({space:12}) {
+              SymbolGlyph($r('sys.symbol.doc_text')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
+              Text('运行日志').layoutWeight(1).fontSize(16)
+              Text(String(appLog.count()) + ' 条').fontSize(13).fontColor($r('sys.color.font_secondary'))
+              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([$r('sys.color.font_secondary')])
+            }.id('settingLogs').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16})
+              .onClick(() => { this.refreshLogs('ALL'); this.panel='logs'; this.issue=''; })
+            Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
+            Row({space:12}) {
+              SymbolGlyph($r('sys.symbol.clock')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
+              Text('本地会话缓存').layoutWeight(1).fontSize(16)
+              Text(String(this.dbStats.sessions) + ' 会话 · ' + String(this.dbStats.messages) + ' 条')
+                .fontSize(12).fontColor($r('sys.color.font_secondary'))
+            }.id('settingCacheStats').width('100%').constraintSize({minHeight:50}).padding({left:16,right:16})
           }.width('100%').borderRadius(16).backgroundColor($r('sys.color.comp_background_tertiary')).clip(true)
         }
       } else if (this.panel === 'forget') {
         Text('移除 ' + this.host.name + ' 的主机配置和信任指纹？服务器上的公钥与会话将保留。')
         this.primary('移除本机记录', () => this.run(async () => {
+          this.manualDisconnect = true;
+          this.clearReconnectTimer();
+          backgroundKeepAlive.setDesired(false);
           await this.core.close();
           const id = this.hostId(this.host); this.devices = this.devices.filter((h: Host) => this.hostId(h) !== id);
           await this.core.save('hosts',JSON.stringify(this.devices)); await this.core.save(this.storage('sessions'),'[]');
@@ -1800,43 +4136,67 @@ struct Index {
           await this.attach(s,true);
         }))
       } else if (this.panel === 'queuedItem') {
-        this.toolRow('引导','', () => this.run(() => this.guide()))
-        this.toolRow('撤回到输入框','', () => this.run(() => this.withdraw()))
+        this.toolRow('引导','','none', () => this.run(() => this.guide()))
+        this.toolRow('撤回到输入框','','none', () => this.run(() => this.withdraw()))
       } else if (this.panel === 'usage') {
-        if (!this.meters.length) { Text('等待远端回传用量').fontSize(14) }
+        if (!this.meters.length) {
+          Text('等待远端回传用量…').fontSize(14).fontColor($r('sys.color.font_secondary'))
+        }
         ForEach(this.meters,(meter:UsageMeter) => {
-          Column({space:6}) {
+          Column({space:5}) {
             Row() {
-              Text(meter.label).fontSize(14).layoutWeight(1)
-              Text(Math.round(meter.percent)+'%').fontSize(14)
+              Text(meter.label).fontSize(this.isCompactLandscape() ? 13 : 14).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text(Math.round(meter.percent)+'%').fontSize(this.isCompactLandscape() ? 13 : 14).fontWeight(FontWeight.Medium)
+                .fontColor(meter.percent >= 90 ? ACCENT_ORANGE : $r('sys.color.font_primary'))
             }.width('100%')
             Progress({value:meter.percent,total:100,type:ProgressType.Linear}).width('100%')
-              .color($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
+              .color(meter.percent >= 90 ? ACCENT_ORANGE : $r('sys.color.font_primary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+            if (meter.resetText) {
+              Text(meter.resetText).fontSize(12).fontColor($r('sys.color.font_secondary')).width('100%')
+            }
           }.width('100%').padding({top:4,bottom:8}).accessibilityGroup(true)
-            .accessibilityText(meter.label+'已使用 '+Math.round(meter.percent)+'%')
-        },(meter:UsageMeter) => meter.label+meter.percent)
+            .accessibilityText(meter.label+'已使用 '+Math.round(meter.percent)+'%' + (meter.resetText ? '，' + meter.resetText : ''))
+        },(meter:UsageMeter) => meter.label + ':' + meter.percent + ':' + (meter.resetText || ''))
+        Row({space:8}) {
+          Text((this.quotaSource ? this.quotaSource : '本机时区 ' + formatLocalTzLabel()) +
+            (this.quotaSampledAt > 0 ? ' · 更新于 ' + formatClockTime(this.quotaSampledAt) + ' (' + formatLocalTzLabel() + ')' : ''))
+            .fontSize(11).fontColor($r('sys.color.font_secondary')).layoutWeight(1).maxLines(2)
+          Button({type:ButtonType.Normal}) {
+            Row({space:4}) {
+              SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(13).fontColor([$r('sys.color.font_primary')])
+              Text('刷新').fontSize(12).fontColor($r('sys.color.font_primary'))
+            }
+          }.height(32).padding({left:10,right:10}).borderRadius(8)
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .enabled(!this.busy)
+            .onClick(() => this.run(() => this.refreshQuotaNow()))
+        }.width('100%').alignItems(VerticalAlign.Center).padding({top:4})
       } else if (this.panel==='attachment' && this.activeAttachment) {
-        Text(this.activeAttachment.name).width('100%').fontSize(16).fontWeight(FontWeight.Medium)
-        this.toolRow('预览','',() => this.run(() => this.openAttachment(this.activeAttachment!)))
-        this.toolRow('移除附件','',() => this.run(async () => { await this.removeAttachment(this.activeAttachment!.path); this.dismiss(); }))
+        Text(this.activeAttachment.photo ? attachmentDisplayName(this.attachments, Math.max(0, this.attachments.findIndex((x:Attachment) => x.path === this.activeAttachment?.path))) : this.activeAttachment.name)
+          .width('100%').fontSize(16).fontWeight(FontWeight.Medium)
+        this.toolRow('预览','','none',() => this.run(() => this.openAttachment(this.activeAttachment!)))
+        this.toolRow('移除附件','','none',() => this.run(async () => { await this.removeAttachment(this.activeAttachment!.path); this.dismiss(); }))
       } else if (this.panel === 'tools') {
         Row({space:10}) {
           ForEach(['照片','文件'],(label:string,i:number) => {
             Button() {
-              Column({space:6}) {
-                SymbolGlyph(i===0 ? $r('sys.symbol.picture_on_square') : $r('sys.symbol.folder')).fontSize(23).fontColor([$r('sys.color.font_primary')])
-                Text(label).fontSize(14)
+              Column({space:this.isCompactLandscape() ? 4 : 6}) {
+                SymbolGlyph(i===0 ? $r('sys.symbol.picture_on_square') : $r('sys.symbol.folder')).fontSize(this.isCompactLandscape() ? 19 : 23).fontColor([$r('sys.color.font_primary')])
+                Text(label).fontSize(this.isCompactLandscape() ? 12 : 14)
               }
-            }.id(i===0 ? 'pickPhotos' : 'pickFiles').layoutWeight(1).height(58).type(ButtonType.Normal).borderRadius(15)
+            }.id(i===0 ? 'pickPhotos' : 'pickFiles').layoutWeight(1).height(this.isCompactLandscape() ? 48 : 58).type(ButtonType.Normal).borderRadius(15)
               .backgroundColor($r('sys.color.comp_background_tertiary')).enabled(this.ready)
               .onClick(() => this.run(() => this.addAttachments(i===0)))
           })
         }.width('100%')
-        this.toolRow('远端文件','', () => this.run(() => this.openRemoteFiles()))
-        this.toolRow('模型',this.screen.model || '', () => this.run(() => this.options('model')))
-        this.toolRow('推理强度',this.screen.effort || '', () => this.run(() => this.options('effort')))
-        this.toolRow('权限模式',this.modeName(this.screen.mode || ''), () => { this.panel = 'controls'; })
-        this.toolRow('上下文与额度','', () => { this.panel = 'usage'; })
+        this.toolRow('远端文件','','right', () => this.run(() => this.openRemoteFiles()))
+        this.toolRow('模型',this.screen.model || '默认','down', () => this.run(() => this.options('model')))
+        this.toolRow('推理强度',this.screen.effort || '默认','down', () => this.run(() => this.options('effort')))
+        this.toolRow('权限模式',this.modeName(this.screen.mode || ''),'down', () => { this.panel = 'controls'; })
+        this.toolRow('上下文与额度','','right', () => { this.panel = 'usage'; void this.refreshQuotaNow(); })
+      } else if (this.panel === 'logs') {
+        this.logsList()
       } else if (this.panel === 'controls') {
         ForEach(['default','acceptEdits','plan','auto','bypassPermissions'], (mode: string) => {
           this.small((mode === this.screen.mode ? '✓ ' : '') + this.modeName(mode), () => this.run(() => this.setMode(mode)))
@@ -1852,26 +4212,47 @@ struct Index {
   @Builder
   filePage() {
     Column({space:8}) {
-      Row({space:8}) {
+      Row({space:10}) {
         this.backButton('返回', () => this.closePreview())
-        Text(fileLabel(this.openedFile)).layoutWeight(1).fontSize(16).fontWeight(FontWeight.Medium).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-        Button('···').id('fileActions').accessibilityText('文件操作').bindMenu([
-          {value:galleryImage(this.openedFile) ? '保存到图库' : '下载', action:() => this.run(() => this.actOnFile('download'))},
-          {value:'用其他应用打开',action:() => this.run(() => this.actOnFile('open'))},
-          {value:'分享',action:() => this.run(() => this.actOnFile('share'))},
+        Text(fileLabel(this.openedFile)).layoutWeight(1).fontSize(this.isCompactLandscape() ? 15 : 16).fontWeight(FontWeight.Medium).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+        Button({type:ButtonType.Circle}) {
+          Row({space:3}) {
+            Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+            Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+            Circle().width(3.5).height(3.5).fill($r('sys.color.font_primary'))
+          }
+        }.id('fileActions').width(this.isCompactLandscape() ? 34 : 38).height(this.isCompactLandscape() ? 34 : 38)
+          .padding(0).backgroundColor($r('sys.color.comp_background_tertiary')).accessibilityText('文件操作').bindMenu([
+          {value:galleryImage(this.openedFile) ? '保存到图库' : '下载', action:() => { void this.actOnFile('download'); }},
+          {value:'用其他应用打开',action:() => { void this.actOnFile('open'); }},
+          {value:'分享',action:() => { void this.actOnFile('share'); }},
           {value:'引用到对话',action:() => {
             const path=this.openedRoot===this.core.root ? this.openedFile : this.openedRoot + '/' + this.openedFile;
             this.draft += (this.draft ? ' ' : '') + '@' + path + ' ';
             this.core.save(this.storage('draft-' + this.selected),this.draft); this.history=[]; this.closePreview(); this.dismiss();
           }}
-        ]).fontColor($r('sys.color.font_primary')).backgroundColor(Color.Transparent)
-      }.width('100%').height(54)
-      if (this.busy) { Progress({value:0,type:ProgressType.Linear}).color($r('sys.color.font_primary')) }
-      if (this.issue) { Text(this.issue).fontSize(13) }
+        ])
+      }.width('100%').height(this.isCompactLandscape() ? 46 : 54).alignItems(VerticalAlign.Center)
+      if (this.busy || this.fileActionStatus) {
+        Row({space:8}) {
+          LoadingProgress().width(16).height(16).color(ACCENT_BRAND)
+          Text(this.fileActionStatus || '正在处理…').fontSize(12.5).fontColor($r('sys.color.font_secondary')).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        }.width('100%').padding({left:4,right:4,top:2,bottom:2}).alignItems(VerticalAlign.Center)
+      }
+      if (this.issue) { Text(this.issue).fontSize(13).fontColor(ACCENT_ORANGE) }
       if (/\.(md|markdown)$/i.test(this.openedFile) && this.preview.text !== undefined && !this.inlineMatches) {
         Row({space:8}) {
           this.small(this.reading ? '✓ 阅读' : '阅读', () => { this.prepareReader(); this.reading=true; })
           this.small(this.reading ? '源码' : '✓ 源码', () => { this.reading=false; })
+        }.width('100%')
+      } else if (/\.(html?)$/i.test(this.openedFile) && this.preview.text !== undefined && !this.inlineMatches) {
+        Row({space:8}) {
+          Button(this.fileActionStatus ? '正在打开…' : '用其他应用打开', {type: ButtonType.Normal})
+            .height(this.isCompactLandscape() ? 34 : 38).padding({left:14,right:14})
+            .fontSize(this.isCompactLandscape() ? 13 : 14).fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+            .onClick(() => { void this.actOnFile('open'); })
+          this.small('下载', () => { void this.actOnFile('download'); })
         }.width('100%')
       }
       if (this.inlineMatches) {
@@ -1907,7 +4288,7 @@ struct Index {
         Column({space:14}) {
           Image(fileIcon(this.openedFile,'file')).width(48).height(48)
           Text(this.preview.error || '').fontSize(14)
-          this.small('用其他应用打开', () => this.run(() => this.actOnFile('open')))
+          this.small(this.fileActionStatus ? '正在打开…' : '用其他应用打开', () => { void this.actOnFile('open'); })
         }.width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
       }
     }.id('fullFilePreview').width('100%').height('100%')
@@ -1925,11 +4306,38 @@ struct Index {
   }
   @Builder
   sheetHeader() {
-    Row() {
-      Text(this.head()).fontSize(21).fontWeight(FontWeight.Bold).layoutWeight(1)
-      this.small('关闭', () => { this.closePanel(); })
-    }.width('100%')
-    if (this.issue) { Text(this.issue).fontSize(13).width('100%') }
+    Row({space:10}) {
+      if (this.parentPanel()) {
+        Button({type:ButtonType.Circle}) {
+          SymbolGlyph($r('sys.symbol.chevron_backward'))
+            .fontSize(this.isCompactLandscape() ? 16 : 18)
+            .fontColor([$r('sys.color.font_primary')])
+        }.id('sheetBackButton')
+          .width(this.isCompactLandscape() ? 32 : 36).height(this.isCompactLandscape() ? 32 : 36)
+          .padding(0).backgroundColor($r('sys.color.comp_background_tertiary'))
+          .accessibilityText('返回上一页')
+          .onClick(() => {
+            const p = this.parentPanel();
+            if (p) { this.panel = p; this.issue = ''; }
+          })
+      }
+      Text(this.head())
+        .fontSize(this.isCompactLandscape() ? 18 : 20)
+        .fontWeight(FontWeight.Bold)
+        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        .layoutWeight(1)
+      Button({type:ButtonType.Circle}) {
+        SymbolGlyph($r('sys.symbol.xmark'))
+          .fontSize(this.isCompactLandscape() ? 14 : 15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor([$r('sys.color.font_primary')])
+      }.id('sheetCloseButton')
+        .width(this.isCompactLandscape() ? 32 : 36).height(this.isCompactLandscape() ? 32 : 36)
+        .padding(0).backgroundColor($r('sys.color.comp_background_tertiary'))
+        .accessibilityText('关闭')
+        .onClick(() => { this.closePanel(); })
+    }.width('100%').alignItems(VerticalAlign.Center)
+    if (this.issue) { Text(this.issue).fontSize(13).fontColor(ACCENT_ORANGE).width('100%') }
     if (this.busy) { Progress({value:0,type:ProgressType.Linear}).color($r('sys.color.font_primary')).width('100%') }
   }
   private matchingSessions(): Session[] {
@@ -1991,6 +4399,19 @@ struct Index {
             }))
         }
       },(file:FileItem) => this.filePath+'/'+file.kind+':'+file.name)
+      if (!this.fileRows.length) {
+        ListItem() {
+          Row({space:8}) {
+            if (this.busy) {
+              LoadingProgress().width(18).height(18)
+              Text('正在加载远端目录…').fontSize(14).fontColor($r('sys.color.font_secondary'))
+            } else {
+              Text(this.issue ? '目录加载失败' : '当前目录为空').fontSize(14).fontColor($r('sys.color.font_secondary'))
+              this.small('重试', () => this.run(() => this.openWorkspaceFiles()))
+            }
+          }.width('100%').justifyContent(FlexAlign.Center).padding({top:28,bottom:20})
+        }
+      }
       if (this.moreFiles) { ListItem() { this.small('载入更多', () => this.run(() => this.browse(this.filePath,true,this.fileRoot))) } }
     }.id('remoteFileList').width('100%').layoutWeight(1).scrollBar(BarState.On)
       .onScrollIndex((first:number) => { this.firstFileRow=Math.max(0,first); })
@@ -2009,6 +4430,53 @@ struct Index {
       },(c:Choice) => (c.root || '')+'/'+c.path)
     }.id('matchingFileList').width('100%').layoutWeight(1).scrollBar(BarState.On)
       .onScrollIndex((first:number) => { this.firstMatchRow=Math.max(0,first); })
+  }
+  @Builder
+  logsList() {
+    Row({space:6}) {
+      ForEach(['ALL','WARN','ERROR'], (lv: string) => {
+        Button(lv === 'ALL' ? '全部' : lv === 'WARN' ? '警告+' : '错误', {type: ButtonType.Capsule})
+          .height(32).fontSize(12).fontWeight(FontWeight.Medium).padding({left:11,right:11})
+          .fontColor(this.logFilter === lv ? '#FFFFFF' : $r('sys.color.font_primary'))
+          .backgroundColor(this.logFilter === lv ? ACCENT_BRAND : $r('sys.color.comp_background_tertiary'))
+          .onClick(() => { this.refreshLogs(lv); })
+      })
+      Blank()
+      Button('复制', {type: ButtonType.Capsule}).height(32).fontSize(12).fontWeight(FontWeight.Medium).padding({left:11,right:11})
+        .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
+        .onClick(() => this.run(async () => {
+          const n = await appLog.copyToClipboard(this.logFilter);
+          this.getUIContext().getPromptAction().showToast({message: n > 0 ? ('已复制 ' + String(n) + ' 条日志') : '暂无日志可复制'});
+        }))
+      Button('清空', {type: ButtonType.Capsule}).height(32).fontSize(12).fontWeight(FontWeight.Medium).padding({left:11,right:11})
+        .fontColor(ACCENT_ORANGE).backgroundColor($r('sys.color.comp_background_tertiary'))
+        .onClick(() => { appLog.clear(); this.refreshLogs(); })
+    }.width('100%').alignItems(VerticalAlign.Center)
+    if (!this.logEntries.length) {
+      Text('暂无运行日志').width('100%').textAlign(TextAlign.Center).fontSize(13)
+        .fontColor($r('sys.color.font_secondary')).padding(24)
+    } else {
+      List({space:6}) {
+        ForEach(this.logEntries, (entry: LogEntry) => {
+          ListItem() {
+            Column({space:2}) {
+              Row({space:6}) {
+                Text(entry.level)
+                  .fontSize(10).fontWeight(FontWeight.Bold)
+                  .fontColor(entry.level === 'ERROR' ? ACCENT_ORANGE : entry.level === 'WARN' ? '#D97706' : $r('sys.color.font_secondary'))
+                Text('[' + entry.tag + ']').fontSize(11).fontFamily('monospace').fontColor($r('sys.color.font_secondary'))
+                Blank()
+                Text(entry.time).fontSize(10).fontFamily('monospace').fontColor($r('sys.color.font_secondary'))
+              }.width('100%').alignItems(VerticalAlign.Center)
+              Text(entry.message).fontSize(12).fontFamily('monospace').lineHeight(17)
+                .fontColor($r('sys.color.font_primary')).copyOption(CopyOptions.InApp).width('100%')
+            }.width('100%').padding(9).borderRadius(10).backgroundColor($r('sys.color.comp_background_tertiary'))
+          }
+        }, (entry: LogEntry) => String(entry.seq))
+      }.id('appLogsList').width('100%')
+        .height(Math.min(400, Math.max(180, Math.round(this.effHeightVp() * (this.isCompactLandscape() ? 0.48 : 0.54)))))
+        .scrollBar(BarState.On)
+    }
   }
   @Builder
   selectionSheet() {
@@ -2048,25 +4516,65 @@ struct Index {
     }
   }
   build() {
-    Stack() {
-    Column() {
-      Row() {
-        if (this.widthVp >= 600 ? this.rail : this.workspace) { this.sidebar() }
-        if (this.widthVp >= 600 && this.rail) { Divider().vertical(true).color($r('sys.color.comp_divider')).height('100%') }
-        if (this.widthVp >= 600 || !this.workspace) { this.chat() }
-      }.width('100%').layoutWeight(1)
-      if (this.issue && !this.panel && !this.previewing) { Text(this.issue).fontSize(13).width('100%').padding(8) }
-    }.width('100%').height('100%').backgroundColor($r('app.color.conversation_surface'))
-    .translate({x:this.previewing ? '-100%' : 0}).enabled(!this.previewing).accessibilityLevel(this.previewing ? 'no-hide-descendants' : 'auto')
-    if (this.previewing) { this.filePage() }
+    Stack({alignContent: Alignment.BottomStart}) {
+      Column() {
+        Row() {
+          if (this.effWidthVp() >= 600 ? this.rail : this.workspace) { this.sidebar() }
+          if (this.effWidthVp() >= 600 && this.rail) { Divider().vertical(true).color($r('sys.color.comp_divider')).height('100%') }
+          if (this.effWidthVp() >= 600 || !this.workspace) { this.chat() }
+        }.width('100%').layoutWeight(1)
+      }.width('100%').height('100%').backgroundColor($r('app.color.conversation_surface'))
+      .translate({x:this.previewing ? '-100%' : 0}).enabled(!this.previewing).accessibilityLevel(this.previewing ? 'no-hide-descendants' : 'auto')
+      if (!this.panel && !this.previewing && this.bottomStatusText()) {
+        Text(this.bottomStatusText())
+          .id('bottomStatusNotice')
+          .fontSize(this.isCompactLandscape() ? 11 : 12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(ACCENT_ORANGE)
+          .maxLines(2)
+          .textOverflow({overflow: TextOverflow.Ellipsis})
+          .backgroundColor(Color.Transparent)
+          .constraintSize({maxWidth: this.effWidthVp() >= 600 && this.rail ? Math.max(180, this.sidebarTotalWidth() - this.sidebarPadLeft() - 12) : '78%'})
+          .margin({
+            left: this.sidebarPadLeft(),
+            bottom: this.bottomBarGap() + this.edgeBottom + this.bottomBarHeight() + 2
+          })
+          .onClick(() => { if (this.issue) this.issue = ''; })
+      }
+      if (this.previewing) { this.filePage() }
+      if (this.showSplash) {
+        Column({ space: 16 }) {
+          Image($r('app.media.app_icon'))
+            .width(96)
+            .height(96)
+            .objectFit(ImageFit.Contain)
+          Text('Claude Remote')
+            .fontSize(22)
+            .fontWeight(FontWeight.Medium)
+            .letterSpacing(0.4)
+            .fontColor($r('sys.color.font_primary'))
+        }
+        .id('coldLaunchSplash')
+        .width('100%')
+        .height('100%')
+        .padding({ bottom: 28 })
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor($r('app.color.launch_bg'))
+        .opacity(this.splashOpacity)
+      }
     }.width('100%').height('100%').clip(true)
     .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.ALL])
     .onAreaChange((_old: Area, now: Area) => { this.resize(Number(now.width), Number(now.height)); })
     .bindSheet(!this.previewing && this.panel.length > 0 && this.presentSheet,this.sheetBody(),{
-      preferType:this.widthVp >= 600 ? SheetType.CENTER : SheetType.BOTTOM,
-      height:['manage','files','matches'].includes(this.panel) ? '80%' : this.panel==='choices' ? Math.min(420,100+48*(this.choiceData.menu?.choices.length || 1)) : SheetSize.FIT_CONTENT, dragBar:this.widthVp < 600, showClose:false,
+      preferType:this.effWidthVp() >= 600 ? SheetType.CENTER : SheetType.BOTTOM,
+      height:['manage','files','matches'].includes(this.panel) ? '80%' : this.panel==='choices' ? Math.min(420,100+48*(this.choiceData.menu?.choices.length || 1)) : SheetSize.FIT_CONTENT, dragBar:this.effWidthVp() < 600, showClose:false,
       blurStyle:BlurStyle.Thick, keyboardAvoidMode:SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL,
-      onWillDismiss:() => { if (this.presentSheet && !this.previewing) this.closePanel(); }
+      onWillDismiss:(dismissSheetAction: DismissSheetAction) => {
+        if (!this.presentSheet || this.previewing) return;
+        this.closePanel();
+        if (!this.panel) dismissSheetAction.dismiss();
+      }
     })
   }
 }

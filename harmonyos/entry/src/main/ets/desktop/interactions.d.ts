@@ -1,5 +1,50 @@
 export interface NativeReceipt {commandId?:string;deliveryId?:string;operation?:string}
-export interface Message { agentLabel?:string; detail?:string; isError?:boolean; revision?:string; history?:string;historyText?:string;historyDigest?:string;logOffset?:number;nativeQueue?:NativeReceipt; id: string; kind: string; text: string; turnId?: string; expanded?: boolean; cwd?: string; tool?: string; name?: string; path?: string }
+export interface UsageInfo {input?:number;output?:number;cacheCreate?:number;cacheRead?:number;messageId?:string}
+export interface LiveStep {id:string;name?:string;text:string;command?:string;running?:boolean;failed?:boolean;startedAt?:number;finishedAt?:number;durationMs?:number}
+export interface TurnStats {finishedAt:number;durationMs:number;totalTokens:number}
+export interface Message {
+  agentLabel?:string;
+  agentName?:string;
+  agentCount?:number;
+  agentStartedAt?:number;
+  agentPhase?:string;
+  stoppedAgentTask?:string;
+  detail?:string;
+  runningCmd?:string;
+  activeToolId?:string;
+  activeToolName?:string;
+  cmdStartedAt?:number;
+  startedAt?:number;
+  liveSteps?:LiveStep[];
+  turnStats?:TurnStats;
+  usage?:UsageInfo;
+  durationMs?:number;
+  time?:string;
+  isError?:boolean;
+  revision?:string;
+  history?:string;
+  historyText?:string;
+  historyDigest?:string;
+  logOffset?:number;
+  nativeQueue?:NativeReceipt;
+  id: string;
+  kind: string;
+  text: string;
+  turnId?: string;
+  expanded?: boolean;
+  cwd?: string;
+  tool?: string;
+  name?: string;
+  path?: string;
+  before?: string;
+  after?: string;
+  inProcess?: boolean;
+  pairedWithStart?: boolean;
+  failed?: boolean;
+  hasResult?: boolean;
+  resultText?: string;
+  patch?: string;
+}
 export interface Option { index:number; label:string; description?:string; freeText:boolean; isSubmit?:boolean; checked?:boolean; selected:boolean }
 export interface Tab { label:string; active:boolean; done:boolean }
 export interface Question { id:string; signature:string; kind:string; title:string; badge:string; contextLines:string[]; selectedIndex:number; options:Option[]; multiSelect:boolean; canCancel:boolean; tabs?:Tab[] }
@@ -7,4 +52,4 @@ export interface QuestionAction { type:string; index?:number; text?:string }
 export interface KeyStep { data:string; delayMs:number }
 export function parseTerminalPromptLines(lines:string[]): Question | undefined;
 export function buildPromptKeystrokes(question:Question,action:QuestionAction): KeyStep[];
-export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string): Message[];
+export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean): Message[];

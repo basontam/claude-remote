@@ -66,7 +66,15 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
       turns.push([e])
       continue
     }
-    if (!turns.length || (e.kind === 'user' && turns.at(-1)![0].id.split(':')[0] !== e.id.split(':')[0])) {
+    const lastTurn = turns.at(-1)
+    const lastHead = lastTurn?.[0]
+    const lastHeadLocal = lastHead ? parseLocalCommandEvent(lastHead) : null
+    const isContinuationWork = e.kind === 'thinking' || e.kind === 'start' || e.kind === 'assistant'
+    if (
+      !turns.length ||
+      (e.kind === 'user' && lastHead && lastHead.id.split(':')[0] !== e.id.split(':')[0]) ||
+      (isContinuationWork && lastHead && (endedTurns.has(lastHead.id) || (lastHeadLocal && lastHeadLocal.kind !== 'caveat')))
+    ) {
       turns.push([])
     }
     turns[turns.length - 1].push(e)

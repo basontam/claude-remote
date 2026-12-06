@@ -14,6 +14,6 @@ export function findDelivery(ref:FileRef,inspect:(path:string,root?:string)=>Pro
 export function projectQueryPath(root:string,path:string,name:string):string;
 export interface ReadBlock {kind:string;depth:number;text:string;refs:FileRef[]}
 export function markdownBlocks(text:string,cwd:string,root:string):ReadBlock[];
-export interface MarkdownRun {text:string;bold?:boolean;italic?:boolean;strike?:boolean;code?:boolean;href?:string;token?:string}
+export interface MarkdownRun {text:string;bold?:boolean;italic?:boolean;strike?:boolean;code?:boolean;math?:boolean;href?:string;token?:string}
 export interface MarkdownBlock {kind:string;language:string;align:string[];depth:number;prefix:string;indent:number;quote:boolean;runs:MarkdownRun[];cells:MarkdownRun[][][]}
 export function chatMarkdown(text:string,cwd?:string,root?:string):MarkdownBlock[];

@@ -25,6 +25,16 @@ export function messageWithAttachments(body:string,files:Attachment[]):string {
   return [body,...files.map((a:Attachment) => '"' + a.path.replace(/"/g,'\\"') + '"')].filter((v:string) => !!v).join(' ');
 }
 export interface AttachmentMessage {body:string;files:Attachment[]}
+export function attachmentDisplayName(files:Attachment[], index:number):string {
+  const item = files[index];
+  if (!item) return '';
+  if (!item.photo) return item.name;
+  let seq = 0;
+  for (let i = 0; i <= index && i < files.length; i++) {
+    if (files[i].photo) seq += 1;
+  }
+  return '图片' + String(Math.max(1, seq));
+}
 export function attachmentMessage(text:string,root:string,known:Attachment[]):AttachmentMessage {
   const prefix=root.replace(/^\/opt\/claude-code\/workspace(?=\/|$)/,'/workspace')+'/.tmp/';
   const files:Attachment[]=[];

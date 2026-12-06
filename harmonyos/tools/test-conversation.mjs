@@ -1,8 +1,10 @@
 // Run from harmonyos after building the desktop adapters.
 import assert from 'node:assert/strict'
+import {runInNewContext} from 'node:vm'
+import {readFileSync as readAsset} from 'node:fs'
 import {build} from 'esbuild'
 async function load(file,plugins=[]) {
-  const out=await build({entryPoints:[file],bundle:true,format:'esm',write:false,platform:'node',plugins,loader:{'.ets':'ts'}})
+  const out=await build({entryPoints:[file],bundle:true,format:'esm',write:false,platform:'node',plugins,resolveExtensions:['.ets','.ts','.js'],loader:{'.ets':'ts'}})
   return import('data:text/javascript;base64,'+Buffer.from(out.outputFiles[0].contents).toString('base64'))
 }
 const {reconcileGuides}=await load('entry/src/main/ets/services/Outbox.ets',[{name:'native-test-imports',setup(b){
@@ -27,7 +29,28 @@ const mixedReply='产物：out/report_v1.pptx、out/report_v1.pdf，工程在 `p
 const mixedRefs=messageFiles(mixedReply,root,root)
 assert.deepEqual(attachmentFiles(mixedRefs).map(r=>r.path),['out/report_v1.pptx','out/report_v1.pdf'])
 assert.ok(!mixedRefs.some(r=>r.path.includes('pˢ') || r.path.endsWith('/2') || r.path.includes('build.sh v2')))
-const {conversationRows}=await load('entry/src/main/ets/desktop/interactions.js')
+const {conversationRows: harmonyRows}=await load('entry/src/main/ets/desktop/interactions.js')
+const ios = process.argv.includes('--ios')
+  ? runInNewContext(readAsset(new URL('../../ios/App/ConversationEngine.txt',import.meta.url),'utf8')+';Harmony')
+  : undefined
+let comparisons = 0
+function conversationRows(records,active,fold,overrides,background='',busy=false) {
+  const rows = harmonyRows(records,active,fold,overrides,background,busy)
+  if (ios) {
+    const cwd = '/workspace/claude'
+    const rendered = JSON.parse(ios.project(records,active,fold,overrides,background,busy,cwd))
+    const visible = rows.filter(row => !row.pairedWithStart)
+    assert.equal(rendered.length,visible.length)
+    visible.forEach((row,index) => {
+      for (const [key,value] of Object.entries(JSON.parse(JSON.stringify(row)))) {
+        const expected = key === 'text' && row.kind === 'user' ? ios.attachmentMessage(value,cwd,[]).body : value
+        assert.deepEqual(rendered[index][key],expected,'iOS/Harmony '+row.kind+' '+key)
+      }
+    })
+    comparisons++
+  }
+  return rows
+}
 const records=[{kind:'user',id:'u',text:'question'},{kind:'thinking',id:'t',text:'process'},{kind:'assistant',id:'a',text:'answer'},{kind:'end',id:'e',text:''}]
 assert.deepEqual(conversationRows(records,false,true,{}).map(x=>x.kind),['user','process','assistant'])
 assert.deepEqual(conversationRows(records,true,true,{}),conversationRows(records,false,true,{}))
@@ -88,7 +111,8 @@ console.log('PASS desktop command dividers, hidden caveats, grouped compact deta
 const {Remote}=await load('entry/src/main/ets/services/Remote.ets',[{name:'ssh-test-boundary',setup(b){
   b.onResolve({filter:/^(?:@kit\.|@ohos\.|libremote\.so$)/},a=>({path:a.path,namespace:'harmony'}))
   b.onLoad({filter:/.*/,namespace:'harmony'},()=>({contents:`
-    export const preferences={},util={generateRandomUUID:()=>"fresh-token"},fileIo={},picker={},pasteboard={};
+    export const preferences={},hilog={info:()=>{},warn:()=>{},error:()=>{}},fileIo={},picker={},pasteboard={};
+    export const util={generateRandomUUID:()=>"fresh-token",TextEncoder:class{encodeInto(s){return new TextEncoder().encode(s)}},TextDecoder:{create:()=>({decodeToString:(u)=>new TextDecoder().decode(u)})}};
     export default {};
     export const request=(...args)=>globalThis.mobileInput(...args);
   `}))
@@ -364,3 +388,144 @@ execFileSync('python3',['-I','-B','-c',
   "import sys,base64,zlib; n={'__name__':'mobile'}; exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())),n); exec(sys.stdin.buffer.read(),n)"],
   {input:readFileSync('entry/src/main/resources/rawfile/controls.txt','utf8')+'\n'+sharedWorkerTest})
 console.log('PASS packaged worker verifies wrapped Chinese draft and changing peer activity')
+
+const timedTurn = [
+  {kind:'user',id:'tm:u',text:'检查并汇总',time:'2026-12-05T09:00:00.000Z'},
+  {kind:'assistant',id:'tm:a1',text:'先执行检查脚本。',time:'2026-12-05T09:00:03.000Z',usage:{input:100,output:40,cacheRead:1000,cacheCreate:200,messageId:'msg-1'}},
+  {kind:'start',id:'tm:s1',tool:'t1',name:'Bash',text:'npm test',time:'2026-12-05T09:00:04.000Z',usage:{input:100,output:40,cacheRead:1000,cacheCreate:200,messageId:'msg-1'}},
+  {kind:'agent',id:'tm:ag1',text:'',time:'2026-12-05T09:00:05.000Z',agent:{key:'ag1',phase:'queued',record:'spawn',name:'分析子任务'}},
+  {kind:'agent',id:'tm:ag2',text:'',time:'2026-12-05T09:00:06.000Z',agent:{key:'ag1',phase:'running',childId:'c1'}}
+]
+const liveTimed = conversationRows(timedTurn,true,true,{})
+assert.equal(liveTimed.at(-1).kind,'live-work')
+assert.equal(liveTimed.at(-1).liveSteps.length,1)
+assert.equal(liveTimed.at(-1).liveSteps[0].text,'先执行检查脚本。')
+assert.equal(liveTimed.at(-1).liveSteps[0].command,'Bash · npm test')
+assert.equal(liveTimed.at(-1).liveSteps[0].running,true)
+assert.equal(liveTimed.at(-1).cmdStartedAt,Date.parse('2026-12-05T09:00:04.000Z'))
+assert.equal(liveTimed.at(-1).agentCount,1)
+assert.equal(liveTimed.at(-1).agentName,'分析子任务')
+assert.equal(liveTimed.at(-1).agentStartedAt,Date.parse('2026-12-05T09:00:05.000Z'))
+
+const doneTurn = [
+  ...timedTurn,
+  {kind:'result',id:'tm:r1',tool:'t1',text:'ok',time:'2026-12-05T09:00:15.000Z'},
+  {kind:'agent',id:'tm:ag3',text:'',time:'2026-12-05T09:00:18.000Z',agent:{key:'ag1',phase:'completed',record:'notice',taskId:'c1'}},
+  {kind:'assistant',id:'tm:final',text:'全部通过，结论如下。',time:'2026-12-05T09:00:22.000Z',usage:{input:200,output:80,cacheRead:2000,cacheCreate:0,messageId:'msg-2'}},
+  {kind:'end',id:'tm:end',text:'',time:'2026-12-05T09:00:22.500Z',durationMs:22500}
+]
+const doneRows = conversationRows(doneTurn,false,true,{})
+assert.deepEqual(doneRows.map(r=>r.kind),['user','process','assistant'])
+assert.equal(doneRows[1].expanded,false)
+assert.equal(doneRows[2].text,'全部通过，结论如下。')
+assert.equal(doneRows[2].turnStats.durationMs,22500)
+assert.equal(doneRows[2].turnStats.finishedAt,Date.parse('2026-12-05T09:00:22.500Z'))
+// msg-1 deduplicated (1340) + msg-2 (2280) = 3620
+assert.equal(doneRows[2].turnStats.totalTokens,3620)
+console.log('PASS liveSteps pairing, ticking timestamps, subagent metadata and deduplicated turnStats')
+
+// Regression: post-compact active work, post-end_turn subagent continuation, terminalBusy persistence, per-command reset & fallback diff patch
+const continuationRecords = [
+  {kind:'user',id:'ct:u',text:'开始重构',time:'2026-12-05T15:50:00.000Z'},
+  {kind:'user',id:'ct:cmp',text:'Summary: compacted',compactSummary:true,time:'2026-12-05T15:52:00.000Z'},
+  {kind:'start',id:'ct:e1',tool:'ed1',name:'Edit',path:'/workspace/a.js',before:'const a = 1',after:'const a = 2',time:'2026-12-05T15:54:00.000Z'},
+  {kind:'result',id:'ct:er1',tool:'ed1',text:'ok',time:'2026-12-05T15:54:01.000Z'},
+  {kind:'assistant',id:'ct:wait',text:'等待子智能体交回。',time:'2026-12-05T15:59:46.000Z'},
+  {kind:'end',id:'ct:end1',text:'',time:'2026-12-05T15:59:47.000Z'},
+  {kind:'thinking',id:'ct:th2',text:'继续构建',time:'2026-12-05T16:03:06.000Z'},
+  {kind:'start',id:'ct:b1',tool:'bash1',name:'Bash',text:'npm run build',time:'2026-12-05T16:03:11.000Z'}
+]
+const contRows = conversationRows(continuationRecords, true, true, {'ct:e1': true}, '', true)
+assert.equal(contRows.at(-1).kind, 'live-work')
+assert.equal(contRows.at(-1).activeToolId, 'bash1')
+assert.equal(contRows.at(-1).activeToolName, 'Bash')
+assert.equal(contRows.at(-1).cmdStartedAt, Date.parse('2026-12-05T16:03:11.000Z'))
+assert.ok(contRows.some(r => r.kind === 'command-divider'))
+assert.ok(contRows.some(r => r.kind === 'assistant' && r.text === '等待子智能体交回。'))
+assert.ok(!contRows.some(r => r.turnStats))
+const editRow = contRows.find(r => r.id === 'ct:e1')
+assert.ok(editRow && editRow.patch && editRow.patch.includes('-const a = 1') && editRow.patch.includes('+const a = 2'))
+
+// Even if latest turn is ended, terminalBusy=true keeps a live-work indicator visible across restarts
+const busyRestartRows = conversationRows(doneTurn, true, true, {}, '', true)
+assert.equal(busyRestartRows.at(-1).kind, 'live-work')
+assert.ok(!busyRestartRows.some(r => r.turnStats))
+console.log('PASS post-compact & continuation active turns, terminalBusy persistence, per-command timer and fallback diff patch')
+
+// LaTeX math parsing & pure SVG 1.1 compilation + attachment display naming & .tmp safe deletion
+const mathBlocks = chatMarkdown('取的是 \\(x=10^{8.6}\\) 与 $10^9$，费用 $100 到 $200：\n\n\\[\\zeta(s)=\\sum_{n=1}^{\\infty}\\frac{1}{n^s}\\]\n\n`$not_math$`', root, root)
+assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === 'x=10^{8.6}'))
+assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === '10^9'))
+assert.ok(!mathBlocks[0].runs.some(r => r.math && r.text.includes('100')))
+assert.equal(mathBlocks[1].kind, 'math')
+assert.match(mathBlocks[1].runs[0].text, /\\zeta\(s\)/)
+assert.ok(mathBlocks[2].runs.some(r => r.code && r.text === '$not_math$'))
+const {renderLatexToSvg} = await load('entry/src/main/ets/desktop/mathRenderer.js')
+const svgRes = renderLatexToSvg('\\xi(s)=\\frac{1}{2}s(s-1)\\pi^{-s/2}\\Gamma(s/2)\\zeta(s)', true, '#F0F0F0')
+assert.ok(svgRes.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'))
+assert.ok(!svgRes.svg.includes('<use') && !svgRes.svg.includes('currentColor') && !svgRes.svg.includes('ex"'))
+assert.ok(svgRes.svg.includes('fill="#F0F0F0"'))
+assert.ok(svgRes.widthEm > 5 && svgRes.heightEm > 1)
+const {attachmentDisplayName} = await import('data:text/javascript;base64,'+Buffer.from(attachmentSource.outputFiles[0].contents).toString('base64'))
+const mixedAtts = [
+  {path:'/workspace/a/.tmp/IMG_1.jpg',name:'IMG_1.jpg',photo:true},
+  {path:'/workspace/a/.tmp/设计方案.pdf',name:'设计方案.pdf',photo:false},
+  {path:'/workspace/a/.tmp/IMG_2.png',name:'IMG_2.png',photo:true}
+]
+assert.deepEqual(mixedAtts.map((_,i)=>attachmentDisplayName(mixedAtts,i)), ['图片1','设计方案.pdf','图片2'])
+const {realpathSync} = await import('node:fs')
+const tmpFixture = realpathSync(mkdtempSync(join(tmpdir(), 'mobile-upload-del-')))
+try {
+  mkdirSync(join(tmpFixture, '.tmp'), {recursive: true})
+  writeFileSync(join(tmpFixture, '.tmp', 'shot.png'), 'png')
+  const delSpec = Buffer.from(JSON.stringify({op:'delete',root:tmpFixture,name:'shot.png'})).toString('base64')
+  const delOut = JSON.parse(execFileSync('python3', ['-I','-B',resolve('../resources/remote/workspace-upload.py'), delSpec], {encoding:'utf8'}))
+  assert.equal(delOut.deleted, true)
+  const delAgain = JSON.parse(execFileSync('python3', ['-I','-B',resolve('../resources/remote/workspace-upload.py'), delSpec], {encoding:'utf8'}))
+  assert.equal(delAgain.deleted, false)
+} finally { rmSync(tmpFixture, {force:true, recursive:true}) }
+console.log('PASS HarmonyOS LaTeX SVG 1.1 compilation, currency safety, image numbering and remote .tmp deletion')
+
+// SSH foreground keepalive, silent network monitor & auto-reconnect contract checks (no intrusive DATA_TRANSFER banner)
+const moduleJson = JSON.parse(readFileSync(resolve('entry/src/main/module.json5'), 'utf8'))
+const permNames = (moduleJson.module.requestPermissions || []).map(p => p.name)
+assert.ok(permNames.includes('ohos.permission.GET_NETWORK_INFO'))
+assert.ok(!permNames.includes('ohos.permission.KEEP_BACKGROUND_RUNNING'))
+assert.ok(!(moduleJson.module.abilities?.[0]?.backgroundModes || []).includes('dataTransfer'))
+const remoteCpp = readFileSync(resolve('entry/src/main/cpp/remote.cpp'), 'utf8')
+assert.ok(remoteCpp.includes('TCP_USER_TIMEOUT') && remoteCpp.includes('ssh_channel_open_session'))
+assert.ok(remoteCpp.includes('op=="abort"') && remoteCpp.includes('abortActiveSocket'))
+const remoteEts = readFileSync(resolve('entry/src/main/ets/services/Remote.ets'), 'utf8')
+assert.ok(remoteEts.includes('DEVICE_FIRST_UNLOCKED') && remoteEts.includes('keySecretCache'))
+assert.ok(remoteEts.includes('export function isSshTransportError') && remoteEts.includes('export function isPreSendDropError'))
+const bgEts = readFileSync(resolve('entry/src/main/ets/services/BackgroundKeepAlive.ets'), 'utf8')
+assert.ok(bgEts.includes('createNetConnection') && !bgEts.includes('startBackgroundRunning') && !bgEts.includes('DATA_TRANSFER'))
+const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'utf8')
+assert.ok(indexEts.includes('Circle().width(this.d0d)') && indexEts.includes('#D97757'))
+assert.ok(indexEts.includes('refreshConversationBtn') && indexEts.includes('manualRefreshConversation') && indexEts.includes('syncSavedMetadataFromCatalog'))
+assert.ok(remoteEts.includes("'fastForward': true") || remoteEts.includes("'fastForward':true"))
+const liveViewEts = readFileSync(resolve('entry/src/main/ets/services/LiveViewActivity.ets'), 'utf8')
+assert.ok(liveViewEts.includes("from '@kit.LiveViewKit'") && liveViewEts.includes('startLiveView') && liveViewEts.includes('updateLiveView') && liveViewEts.includes('stopLiveView'))
+assert.ok(liveViewEts.includes('claude_buddy.png') && liveViewEts.includes('claude_buddy_stride.png'))
+assert.ok(indexEts.includes('syncLiveView') && indexEts.includes('liveViewActivity'))
+assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/claude_buddy.png')).length > 100)
+assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/claude_buddy_stride.png')).length > 100)
+console.log('PASS HarmonyOS SSH 1-RTT keepalive, silent network monitor, 3-dot orbital animation, LiveViewKit and cross-client refresh contract')
+
+if (ios) {
+  const math = runInNewContext(readAsset(new URL('../../ios/App/MathEngine.txt',import.meta.url),'utf8')+';HarmonyMath')
+  for (const dark of [false,true]) {
+    for (const display of [false,true]) {
+      const color = dark ? '#F0F0F0' : '#1A1A1A'
+      const formula = String.raw`\sum_{i=1}^{n} i=\frac{n(n+1)}{2}`
+      const result = math.renderLatexToSvg(formula,display,color)
+      assert.deepEqual(JSON.parse(JSON.stringify(result)),renderLatexToSvg(formula,display,color))
+    }
+  }
+  const text = ['说明',...mixedAtts.map(file=>'"'+file.path+'"')].join(' ')
+  assert.deepEqual(Array.from(ios.attachmentPresentation(text,'/workspace/a').files,file=>file.displayName),
+    mixedAtts.map((_,i)=>attachmentDisplayName(mixedAtts,i)))
+  console.log('MATCHED iOS/Harmony formula SVG and mixed attachment labels')
+}
+
+if (ios) console.log('MATCHED iOS/Harmony transcript projections:',comparisons)

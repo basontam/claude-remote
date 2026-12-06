@@ -44,8 +44,11 @@ export function attachmentFiles(refs:DeliveryReference[]):DeliveryReference[] {
 import {unified} from 'unified'
 import remarkParse from 'remark-parse'
 import remarkGfm from 'remark-gfm'
-const parser=unified().use(remarkParse).use(remarkGfm)
+import remarkMath from 'remark-math'
+import {preprocessMathMarkdown} from '../../../src/renderer/utils/mathMarkdown'
+const parser=unified().use(remarkParse).use(remarkGfm).use(remarkMath)
 function display(node:any):string {
+  if (node.type==='math' || node.type==='inlineMath') return node.value || ''
   if (typeof node.value==='string') return node.value
   if (node.type==='break') return '\n'
   if (node.type==='image') return node.alt || ''
@@ -65,7 +68,7 @@ import { highlightCode } from '../../../src/renderer/utils/codeHighlight'
 import { managedSiblingProjectRoot, referencePattern, resolveReference, resolveSiblingReference } from '../../../src/shared/conversation'
 import { implicitValue, isCommandWithArgs } from '../../../src/renderer/utils/implicitPath'
 // Native text spans share the same Markdown and GFM parser as the document reader.
-type Style = {bold?:boolean; italic?:boolean; strike?:boolean; code?:boolean; href?:string; token?:string}
+type Style = {bold?:boolean; italic?:boolean; strike?:boolean; code?:boolean; math?:boolean; href?:string; token?:string}
 type Run = Style & {text:string}
 type Block = {kind:string; language:string; align:string[]; depth:number; prefix:string; indent:number; quote:boolean; runs:Run[]; cells:Run[][][]}
 // Only infer alignment when the Markdown author left the column unspecified.
@@ -86,7 +89,7 @@ function tableAlign(explicit:(string|null)[],cells:Run[][][]):string[] {
   })
 }
 export function chatMarkdown(text:string,cwd='',root=''):Block[] {
-  const tree=parser.parse(text)
+  const tree=parser.parse(preprocessMathMarkdown(text))
   const definitions=new Map<string,string>()
   function collect(n:any) {
     if(n.type==='definition') definitions.set(n.identifier,n.url)
@@ -109,6 +112,7 @@ export function chatMarkdown(text:string,cwd='',root=''):Block[] {
   }
   function inline(n:any,style:Style={},autoFiles=true):Run[] {
     if(n.type==='html') return []
+    if(n.type==='inlineMath') return [{...style,math:true,text:n.value || ''}]
     if(autoFiles && n.type==='text' && !style.href) return linked(n.value,style)
     if(autoFiles && n.type==='inlineCode' && !style.href && !implicitValue(n.value) && !isCommandWithArgs(n.value) && !/^\.\/[^/.\s]+$/.test(n.value.trim()) && /[./]/.test(n.value) && local(n.value)) return [{...style,text:fileLabel(n.value),code:true,href:n.value}]
     if(n.type==='break') return [{...style,text:'\n'}]
@@ -138,6 +142,10 @@ export function chatMarkdown(text:string,cwd='',root=''):Block[] {
         const marker=item.checked==null ? (n.ordered ? String((n.start ?? 1)+i)+'.' : '•') : item.checked ? '☑' : '☐'
         item.children.forEach((c:any,j:number)=>visit(c,indent+(c.type==='list'?1:0),j?'':marker,quote))
       })
+      return
+    }
+    if(n.type==='math') {
+      out.push({kind:'math',language:'latex',align:[],depth:0,indent,prefix,quote,runs:[{text:n.value || '',math:true}],cells:[]})
       return
     }
     const cells=n.type==='table' ? n.children.map((r:any)=>r.children.map((c:any)=>inline(c,{},!numericValue(display(c))))) : []

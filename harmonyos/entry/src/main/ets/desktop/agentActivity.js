@@ -103,8 +103,8 @@ function terminalAgentPhase(phase) {
 }
 
 // tools/mobile/agentActivity.ts
-function activeAgentLabel(records) {
-  if (!records.some((e) => e.kind === "agent")) return "";
+function activeAgentInfo(records) {
+  if (!records.some((e) => e.kind === "agent")) return null;
   const agents = /* @__PURE__ */ new Map();
   for (const { agent } of records) {
     if (!agent?.key) continue;
@@ -116,17 +116,37 @@ function activeAgentLabel(records) {
   const events = linkAgentPage({ agents, pendingAgentNotices: /* @__PURE__ */ new Map(), pendingAgentUpdates: /* @__PURE__ */ new Map(), agentStops: /* @__PURE__ */ new Set() }, records);
   const phases = /* @__PURE__ */ new Map();
   const labels = /* @__PURE__ */ new Map();
-  for (const { agent } of events) {
+  const starts = /* @__PURE__ */ new Map();
+  for (const event of events) {
+    const { agent } = event;
     if (!agent || agent.record === "link") continue;
     if (agent.activity || agent.name) labels.set(agent.key, (agent.activity || agent.name).trim().replace(/\s+/g, " "));
+    const ts = event.time ? Date.parse(event.time) : NaN;
+    if (Number.isFinite(ts) && (!starts.has(agent.key) || ts < starts.get(agent.key))) starts.set(agent.key, ts);
     if (!terminalAgentPhase(phases.get(agent.key) ?? "unknown")) phases.set(agent.key, agent.phase);
   }
   const active = [...phases].filter(([, phase]) => phase === "running" || phase === "queued");
-  if (!active.length) return "";
+  if (!active.length) return null;
   const status = active.some(([, phase]) => phase === "running") ? "\u5DE5\u4F5C\u4E2D" : "\u5DF2\u8C03\u5EA6";
-  const name = labels.get(active[0][0]);
-  return (active.length > 1 ? active.length + " \u4E2A\u5B50 Agent " : "\u5B50 Agent ") + status + (name ? " \xB7 " + name : "");
+  const name = labels.get(active[0][0]) || "";
+  let earliest = Infinity;
+  for (const [key] of active) {
+    const t = starts.get(key);
+    if (t && t < earliest) earliest = t;
+  }
+  const label = (active.length > 1 ? active.length + " \u4E2A\u5B50 Agent " : "\u5B50 Agent ") + status + (name ? " \xB7 " + name : "");
+  return {
+    label,
+    count: active.length,
+    name,
+    status,
+    startedAt: Number.isFinite(earliest) ? earliest : 0
+  };
+}
+function activeAgentLabel(records) {
+  return activeAgentInfo(records)?.label ?? "";
 }
 export {
+  activeAgentInfo,
   activeAgentLabel
 };
