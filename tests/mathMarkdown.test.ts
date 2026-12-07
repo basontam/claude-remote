@@ -106,6 +106,24 @@ describe('LaTeX 数学公式预处理与 Mac 端 KaTeX 渲染', () => {
     expect(css).toContain('.katex .strut')
     expect(css).toContain('.katex .mfrac .frac-line')
   })
+
+  it('支持 mhchem 化学式 \\ce 与物理单位 \\pu 渲染且不报未知宏红字错误', () => {
+    const md = '化学式示例（mhchem）：$\\ce{2H2 + O2 -> 2H2O}$，单位 $\\pu{123 kJ/mol}$。'
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: md,
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    expect(html).toContain('class="katex"')
+    expect(html).not.toContain('#cc0000')
+    expect(html).not.toContain('katex-error')
+    const visibleHtml = html.replace(/<annotation[^>]*>[\s\S]*?<\/annotation>/g, '')
+    expect(visibleHtml).not.toContain('\\ce')
+    expect(visibleHtml).not.toContain('\\pu')
+    expect(visibleHtml).toContain('kJ')
+    expect(visibleHtml).toContain('mol')
+  })
 })
 
 describe('用户消息附件解析：图片按序号命名、文件保留原名', () => {
