@@ -568,11 +568,12 @@
 .md-article .katex {
   font-size: 1.04em;
   color: inherit;
+  line-height: 1.2;
 }
 
 .md-article .katex-display {
   margin: 0.9em 0;
-  padding: 10px 12px;
+  padding: 12px 14px;
   overflow-x: auto;
   overflow-y: hidden;
   border-radius: 8px;

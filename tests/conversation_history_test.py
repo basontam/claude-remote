@@ -275,6 +275,17 @@ class TranscriptTests(unittest.TestCase):
         self.assertGreater(fourth["offset"], third["offset"])
         self.assertEqual(fourth["events"], [])
 
+    def test_stop_reasons_only_close_assistant_messages_without_tool_use(self):
+        text = dict(type="text", text="说明")
+        tool = dict(type="tool_use", id="t1", name="Read", input={})
+        for reason in ("end_turn", "stop_sequence", "max_tokens", "tool_use", None):
+            for blocks in ([text], [text, tool]):
+                with self.subTest(reason=reason, blocks=blocks):
+                    row = dict(type="assistant", uuid="a", message=dict(content=blocks, stop_reason=reason))
+                    ended = [e.get("history") for e in history.events(row, self.sid, 0) if e["kind"] == "end"]
+                    expected = ["end_turn"] if reason in ("end_turn", "stop_sequence", "max_tokens") and tool not in blocks else []
+                    self.assertEqual(ended, expected)
+
     def test_compact_summary_emits_single_marked_event_without_prompt_history(self):
         row = dict(
             sessionId=self.sid,

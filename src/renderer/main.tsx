@@ -1,9 +1,9 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import App from './App'
 import './styles.css'
-import './macos.css'
 import '@xterm/xterm/css/xterm.css'
+import App from './App'
+import './macos.css'
 
 if (/Mac/.test(navigator.platform)) {
   document.documentElement.dataset.platform = 'mac'

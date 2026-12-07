@@ -64,8 +64,8 @@
 .chat-md ul,.chat-md ol{padding-left:1.6em;margin:8px 0 14px}.chat-md ul{list-style:disc}.chat-md ol{list-style:decimal}
 .chat-md blockquote{margin:12px 0;padding:0 12px;border-left:2px solid var(--desk-line);color:var(--desk-muted)}
 .chat-md :not(pre)>code{font:inherit;font-family:var(--chat-mono);background:var(--desk-field);border-radius:4px;padding:1px 4px}
-.chat-md .katex{font-size:1.05em;color:inherit}
-.chat-md .katex-display{margin:10px 0;padding:8px 10px;overflow-x:auto;overflow-y:hidden;border-radius:8px;background:color-mix(in srgb,var(--desk-field) 55%,transparent)}
+.chat-md .katex{font-size:1.05em;color:inherit;line-height:1.2}
+.chat-md .katex-display{margin:10px 0;padding:12px 14px;overflow-x:auto;overflow-y:hidden;border-radius:8px;background:color-mix(in srgb,var(--desk-field) 55%,transparent)}
 .chat-md .katex-display>.katex{display:inline-block;text-align:center;min-width:100%}
 .user-msg-body{white-space:pre-wrap;word-break:break-word}
 .user-attachments{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;align-items:center}

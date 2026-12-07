@@ -161,26 +161,11 @@ function blockHasWork(block: TurnBlock): boolean {
   return false
 }
 
-function countFailedInBlocks(blocks: TurnBlock[], results: Map<string, Event>): number {
-  let failed = 0
-  for (const block of blocks) {
-    if (block.type === 'tool-group') {
-      for (const item of block.items) {
-        if (item.tool && results.get(item.tool)?.failed) failed++
-      }
-    } else if (block.type === 'event' && block.event.kind === 'start') {
-      if (block.event.tool && results.get(block.event.tool)?.failed) failed++
-    }
-  }
-  return failed
+function endsWithFailedTool(block: TurnBlock, results: Map<string, Event>): boolean {
+  const last = block.type === 'tool-group' ? block.items.at(-1) : block.type === 'event' ? block.event : undefined
+  return last?.kind === 'start' && last.tool !== undefined && results.get(last.tool)?.failed === true
 }
 
-/**
- * 将一轮对话按「用户输入前缀 / 可折叠工作过程（思考、工具、中间说明）/ 最终答复正文」切分。
- * - 纯问答（无思考且无工具）或纯命令轮次不生成折叠块。
- * - 最终答复之前的全部思考、工具和中间过渡性说明归入 process；末尾连续最终答复（及末尾 notice）留在外层。
- * - 若不存在最终答复且工具出现失败，保持展开，避免隐藏报错信息。
- */
 export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Event>): PartitionedTurnBlocks {
   if (!blocks.some(blockHasWork)) {
     return { collapsible: false, leading: blocks, process: [], final: [] }
@@ -206,7 +191,8 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
       splitIdx--
       continue
     }
-    if (candidate.type === 'event' && candidate.event.kind === 'notice' && !sawFinalAssistant) {
+    if (!sawFinalAssistant && (candidate.type === 'command-divider' ||
+        (candidate.type === 'event' && (candidate.event.kind === 'notice' || candidate.event.kind === 'assistant')))) {
       splitIdx--
       continue
     }
@@ -221,13 +207,12 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
     }
   }
 
-  // 无最终答复的纯工具/思考轮次：无失败且包含多步过程时也可折叠，有失败则保持展开以便排查
-  if (!sawFinalAssistant) {
-    const process = body.slice(0, splitIdx)
-    const final = body.slice(splitIdx)
-    const failed = countFailedInBlocks(process, results)
-    if (failed === 0 && process.length >= 2 && process.some(blockHasWork)) {
-      return { collapsible: true, leading, process, final }
+  if (!sawFinalAssistant && splitIdx >= 2) {
+    // 最后一步失败时保留在外层；中途失败仍计入折叠摘要。
+    const processEnd = endsWithFailedTool(body[splitIdx - 1], results) ? splitIdx - 1 : splitIdx
+    const process = body.slice(0, processEnd)
+    if (process.length >= 2 && process.some(blockHasWork)) {
+      return { collapsible: true, leading, process, final: body.slice(processEnd) }
     }
   }
 
