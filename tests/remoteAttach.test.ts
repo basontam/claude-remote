@@ -616,7 +616,7 @@ describe('attach-only transport', () => {
         probe: vi.fn(async () => '1'),
         protocol: 'v1',
         hostVersion: async () => ({ version: '1', supportsLaunch: true }),
-        hostConfirm: async () => ({ confirmed: true, identity, session: 'ttmux-claude--' + sid, detachedPeers: 1 }),
+        hostConfirm: async () => ({ confirmed: true, identity, session: 'ttmux-claude--' + sid, detachedPeers: 1, peersDetachComplete: true }),
       },
       () => {},
       () => {},

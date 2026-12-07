@@ -187,6 +187,113 @@ describe('RemoteAttach 共享会话协议 v1 状态机', () => {
     }
   })
 
+  function terminal() {
+    return { write: vi.fn(), resize: vi.fn(), kill: vi.fn(), onData: vi.fn(), onExit: vi.fn() }
+  }
+  const target = { host: 'demo-host', session: canonical, claudeSessionId: sid }
+  const proof = { confirmed: true, identity, session: canonical }
+
+  it.each(['rpc', 'ssh'])('版本探测断线后只恢复一次，%s 收到统一的宿主机目录', async transport => {
+    vi.useFakeTimers()
+    const network = Object.assign(Error('Connection timed out'), { code: 255 })
+    const paths: string[] = []
+    const probe = vi.fn(async (args: string[]) => {
+      const cmd = args.at(-1)!
+      if (cmd === versionCommand()) throw network
+      if (cmd.includes(' ensure ')) { paths.push(cmd); return activeReport }
+      throw Error('unexpected: ' + cmd)
+    })
+    const hostVersion = vi.fn().mockRejectedValueOnce(network).mockResolvedValue({version: '1', supportsLaunch: true})
+    const hostEnsure: AttachDeps['hostEnsure'] = async (_rt, _id, dir, _signal, sent) => {
+      if (transport === 'ssh') throw Error('not dispatched')
+      sent(); paths.push(dir); return activeReport
+    }
+    const client = new RemoteAttach(target, { protocol:'v1', spawn:terminal, probe, hostVersion, hostEnsure, hostConfirm:async()=>proof }, ()=>{}, ()=>{}, 80, 24)
+    try {
+      client.requestContinue('/workspace/claude/demo')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(client.status.phase).toBe('waiting')
+      expect(paths).toEqual([])
+      await vi.advanceTimersByTimeAsync(1800)
+      expect(client.status.phase).toBe('connected')
+      const dir = '/opt/claude-code/workspace/claude/demo'
+      expect(paths).toEqual([transport === 'rpc' ? dir : ensureCommand('managed', sid, dir)])
+    } finally { client.close(); vi.useRealTimers() }
+  })
+
+  it.each(['rpc', 'ssh'])('恢复已派发而 %s 回执丢失时只查询状态，不再创建', async transport => {
+    vi.useFakeTimers()
+    const hostInspect = vi.fn(async () => activeReport)
+    const hostEnsure = vi.fn<NonNullable<AttachDeps['hostEnsure']>>(async (_rt, _id, _dir, _signal, sent) => {
+      if (transport === 'ssh') throw Error('not dispatched')
+      sent(); throw Object.assign(Error('no reply'), {deliveryUnknown:true})
+    })
+    const probe = vi.fn(async () => { throw Object.assign(Error('Connection timed out'), {code:255}) })
+    const client = new RemoteAttach(target, { protocol:'v1', spawn:terminal, probe, hostEnsure, hostInspect,
+      hostVersion:async()=>({version:'1',supportsLaunch:true}), hostConfirm:async()=>proof }, ()=>{}, ()=>{}, 80, 24)
+    try {
+      client.requestContinue('/workspace/demo')
+      await vi.advanceTimersByTimeAsync(2200)
+      expect(client.status.phase).toBe('connected')
+      expect(hostInspect).toHaveBeenCalledOnce()
+      expect(hostEnsure).toHaveBeenCalledOnce()
+      expect(probe).toHaveBeenCalledTimes(transport === 'rpc' ? 0 : 1)
+    } finally { client.close(); vi.useRealTimers() }
+  })
+
+  it.each([false, undefined, true])('慢握手也能接入，只有显式完成才跳过接管回退：%s', async complete => {
+    vi.useFakeTimers()
+    const start = Date.now(), term = terminal()
+    const client = new RemoteAttach(target, { protocol:'v1', spawn:()=>term, probe:async()=>'1',
+      hostConfirm:async()=>({...proof, confirmed:Date.now()-start >= 5000, detachedPeers:0, peersDetachComplete:complete}) }, ()=>{}, ()=>{}, 80, 24)
+    try {
+      client.request()
+      await vi.advanceTimersByTimeAsync(4900)
+      expect(client.status.phase).toBe('connecting')
+      await vi.advanceTimersByTimeAsync(600)
+      expect(client.status.phase).toBe('connected')
+      expect(client.peersDetachedOnConfirm).toBe(complete === true)
+      await vi.advanceTimersByTimeAsync(20000)
+      expect(term.kill).not.toHaveBeenCalled()
+    } finally { client.close(); vi.useRealTimers() }
+  })
+
+  it('到期终止未经核验的 PTY，迟到的确认和退出不改写暂停状态', async () => {
+    vi.useFakeTimers()
+    let reply!: (value:typeof proof)=>void
+    const term = terminal()
+    const client = new RemoteAttach(target, { protocol:'v1', spawn:()=>term, probe:async()=>'1',
+      hostConfirm:()=>new Promise(resolve=>{reply=resolve}) }, ()=>{}, ()=>{}, 80, 24)
+    try {
+      client.request()
+      await vi.advanceTimersByTimeAsync(20001)
+      expect(client.status.phase).toBe('paused')
+      expect(term.kill).toHaveBeenCalledOnce()
+      reply(proof); term.onExit.mock.calls[0][0]({exitCode:255})
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(client.status.phase).toBe('paused')
+      expect(client.connectedSession).toBeUndefined()
+    } finally { client.close(); vi.useRealTimers() }
+  })
+
+  it('不同主机最多并行两个握手，同主机即使提升优先级仍要等候', async () => {
+    vi.useFakeTimers()
+    const started: number[] = [], release: Array<()=>void> = []
+    const clients = ['host-a','HOST-A','host-b','host-c'].map((host, i) => new RemoteAttach({...target, host}, {
+      protocol:'v1', spawn:terminal, hostConfirm:async()=>proof,
+      probe:()=>new Promise(resolve=>{started.push(i); release[i]=()=>resolve('1')}) }, ()=>{}, ()=>{}, 80, 24))
+    try {
+      clients.forEach(c=>c.request()); clients[1].request(true)
+      expect(started).toEqual([0,2])
+      release[2](); await vi.advanceTimersByTimeAsync(100)
+      expect(started).toEqual([0,2,3])
+      release[0](); await vi.advanceTimersByTimeAsync(100)
+      expect(started).toEqual([0,2,3,1])
+      release[1](); release[3](); await vi.advanceTimersByTimeAsync(100)
+      expect(clients.every(c=>c.status.phase === 'connected')).toBe(true)
+    } finally { clients.forEach(c=>c.close()); vi.useRealTimers() }
+  })
+
   it('自动恢复遇到 absent 时只停止并提示「继续」，绝不自动调用 ensure', async () => {
     const probes: string[] = []
     let onDataCb: ((d: string) => void) | undefined

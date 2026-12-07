@@ -11,13 +11,14 @@ interface MockFileWorkerChild {
   requests: Array<{ id: number; req: Record<string, unknown> }>
   kill: ReturnType<typeof vi.fn>
   crash: () => void
+  reply: (id:number,data:unknown) => void
 }
 
 const harness = vi.hoisted(() => {
   const handlers = new Map<string, Function>()
   const quitHooks: Function[] = []
   const children: MockFileWorkerChild[] = []
-  let responder: (id: number, req: Record<string, unknown>) => Record<string, unknown> = (id) => ({
+  let responder: (id: number, req: Record<string, unknown>) => Record<string, unknown> | undefined = (id) => ({
     id,
     ok: true,
     data: {},
@@ -44,6 +45,7 @@ const harness = vi.hoisted(() => {
       requests: [],
       kill: child.kill,
       crash: () => child.emit('close', 1),
+      reply: (id,data) => { child.stdout.write(JSON.stringify({id,ok:true,data}) + '\n') },
     }
     child.stdin = new Writable({
       write(chunk, _enc, done) {
@@ -59,7 +61,7 @@ const harness = vi.hoisted(() => {
             const parsed = JSON.parse(line) as { id: number; req: Record<string, unknown> }
             record.requests.push(parsed)
             const reply = responder(parsed.id, parsed.req)
-            setImmediate(() => {
+            if (reply !== undefined) setImmediate(() => {
               if (!child.stdout.writableEnded) {
                 child.stdout.write(JSON.stringify(reply) + '\n')
               }
@@ -96,7 +98,7 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
 }))
 
-import { closeAllFileWorkers, runPersistentFileOp, warmFileWorker } from '../src/main/remoteFileWorker'
+import { closeAllFileWorkers, closeIdleFileWorkers, runPersistentFileOp, warmFileWorker } from '../src/main/remoteFileWorker'
 import { setupRemoteFiles } from '../src/main/remoteFiles'
 
 afterEach(() => {
@@ -105,6 +107,7 @@ afterEach(() => {
   harness.handlers.clear()
   harness.children.length = 0
   harness.spawn.mockClear()
+  vi.useRealTimers()
 })
 
 function makeClient(key = 'tmux:1:1:$1:100'): FileClient {
@@ -181,6 +184,63 @@ describe('常驻单向出向 RemoteFileWorker 与秒开预览缓存', () => {
     expect(inspectedAgain.kind).toBe('file')
     expect(worker.requests.at(-1)?.req.cachedVersion).toBe(version)
     expect(harness.spawn).toHaveBeenCalledTimes(1)
+  })
+
+  it('预热后首次响应耗时五秒不重连，已就绪读超时后的并发请求只共用一个替代连接', async () => {
+    vi.useFakeTimers()
+    const client = makeClient()
+    harness.setResponder(() => undefined)
+    warmFileWorker(client)
+    const first = runPersistentFileOp(client,{op:'list'})
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(harness.children).toHaveLength(1)
+    const original = harness.children[0]
+    expect(original.kill).not.toHaveBeenCalled()
+    original.reply(1,'ready')
+    await expect(first).resolves.toBe('ready')
+
+    const requests = ['a','b','c'].map(path=>runPersistentFileOp(client,{op:'list',path}))
+    harness.setResponder((id,req)=>({id,ok:true,data:req.path}))
+    await vi.advanceTimersByTimeAsync(3501)
+    expect(harness.children).toHaveLength(2)
+    expect(original.kill).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(10)
+    expect(await Promise.all(requests)).toEqual(['a','b','c'])
+    expect(harness.children[1].requests.map(r=>r.req.path)).toEqual(['a','b','c'])
+  })
+
+  it('旧生命周期读失败时不能反向替换同键的新通道', async () => {
+    const oldClient = makeClient(), newClient = makeClient()
+    warmFileWorker(oldClient)
+    harness.setResponder(() => undefined)
+    const oldRead = runPersistentFileOp(oldClient,{op:'list'})
+    const rejected = expect(oldRead).rejects.toThrow()
+    const newRead = runPersistentFileOp(newClient,{op:'list'})
+    await rejected
+    expect(harness.children).toHaveLength(2)
+    const newWorker = harness.children[1]
+    expect(newWorker.kill).not.toHaveBeenCalled()
+    newWorker.reply(1,'new')
+    await expect(newRead).resolves.toBe('new')
+  })
+
+  it('唤醒只回收空闲文件通道，不打断正在处理和排队的读取', async () => {
+    const client = makeClient()
+    harness.setResponder(() => undefined)
+    warmFileWorker(makeClient('idle'))
+    const first = runPersistentFileOp(client,{op:'list'})
+    const queued = runPersistentFileOp(client,{op:'inspect'})
+    const [idle,busy] = harness.children
+    closeIdleFileWorkers()
+    expect(idle.kill).toHaveBeenCalledOnce()
+    expect(busy.kill).not.toHaveBeenCalled()
+    busy.reply(1,'first')
+    closeIdleFileWorkers()
+    expect(busy.kill).not.toHaveBeenCalled()
+    busy.reply(2,'second')
+    expect(await Promise.all([first,queued])).toEqual(['first','second'])
+    closeIdleFileWorkers()
+    expect(busy.kill).toHaveBeenCalledOnce()
   })
 
   it('复用连接意外断开时自动重建并无感重试一次', async () => {

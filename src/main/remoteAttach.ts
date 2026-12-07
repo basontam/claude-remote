@@ -15,6 +15,7 @@ import {
   inspectCommand,
   launchCommand,
   newSessionCommand,
+  normalizeHostDirectory,
   parseClientMetadata,
   parseEnsureReport,
   PROTOCOL_VERSION,
@@ -255,14 +256,14 @@ export type AttachDeps = {
   probe: (args: string[], signal: AbortSignal) => Promise<string>
   protocol?: 'v1' | 'legacy'
   hostVersion?: (signal: AbortSignal) => Promise<{ version: string; supportsLaunch: boolean }>
-  hostEnsure?: (runtime: 'managed' | 'native', sid: string, directory: string, signal: AbortSignal) => Promise<string>
+  hostEnsure?: (runtime: 'managed' | 'native', sid: string, directory: string, signal: AbortSignal, onDispatch: () => void) => Promise<string>
   hostInspect?: (runtime: 'managed' | 'native', sid: string, signal: AbortSignal) => Promise<string>
   hostConfirm?: (
     runtime: 'managed' | 'native',
     sid: string,
     token: string,
     signal: AbortSignal,
-  ) => Promise<{ confirmed: boolean; identity?: string; session?: string; detachedPeers?: number }>
+  ) => Promise<{ confirmed: boolean; identity?: string; session?: string; detachedPeers?: number; peersDetachComplete?: boolean }>
 }
 export const probe: AttachDeps['probe'] = (args, signal) =>
   new Promise((resolve, reject) =>
@@ -286,20 +287,21 @@ function errorDiagnostic(e: unknown): { text: string; code?: number | string; ki
   return { text, code: err?.code, killed: err?.killed }
 }
 
-type Job = { run: () => Promise<void>; priority: boolean }
+type Job = { run: () => Promise<void>; priority: boolean; host: string }
 const queue: Job[] = []
-let busy = false
+const connectingHosts = new Set<string>()
 function pump() {
-  if (busy || !queue.length) return
-  busy = true
-  const i = queue.findIndex((j) => j.priority)
-  void queue
-    .splice(i < 0 ? 0 : i, 1)[0]
-    .run()
-    .finally(() => {
-      busy = false
+  while (connectingHosts.size < 2) {
+    let i = queue.findIndex(j => j.priority && !connectingHosts.has(j.host))
+    if (i < 0) i = queue.findIndex(j => !connectingHosts.has(j.host))
+    if (i < 0) return
+    const [job] = queue.splice(i, 1)
+    connectingHosts.add(job.host)
+    void job.run().finally(() => {
+      connectingHosts.delete(job.host)
       pump()
     })
+  }
 }
 export class RemoteAttach {
   readonly lifetime = new AbortController()
@@ -610,6 +612,7 @@ export class RemoteAttach {
     this.clientToken = token
     this.state('connecting')
     this.job = {
+      host: this.target.host.toLowerCase(),
       priority: priority || this.preferred,
       run: async () => {
         this.job = undefined
@@ -653,7 +656,8 @@ export class RemoteAttach {
     // 只读能力探测可重试。创建请求一旦发出，重连只接回同一 UUID。
     const ensureDir = this.pendingEnsureDir
     const freshLaunch = this.pendingFreshLaunch
-    this.pendingEnsureDir = undefined
+    let ensureSent = false
+    const markEnsureSent = () => { ensureSent = true; this.pendingEnsureDir = undefined }
     this.first = undefined
     const runtime = 'managed' as const
     let supportsLaunch = false
@@ -734,85 +738,56 @@ export class RemoteAttach {
           return
         }
       } else if (!freshLaunch && ensureDir !== undefined) {
-        let cmd: string
+        const signal = this.lifetime.signal
+        const active = (report?: ReturnType<typeof parseEnsureReport>) => report?.state === 'active' &&
+          report.instances.length === 1 && (!report.unidentified?.length || report.instances[0].canonical === true)
         try {
-          cmd = ensureCommand(runtime, id, ensureDir)
-        } catch (err) {
-          this.state('paused', err instanceof Error ? err.message : String(err))
-          return
-        }
-        let ensureOk = false
-        for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
-          try {
-            let ensureOut: string
-            if (this.deps.hostEnsure) {
-              try {
-                ensureOut = await this.deps.hostEnsure(runtime, id, ensureDir, this.lifetime.signal)
-              } catch (err) {
-                if ((err as { protocolError?: boolean })?.protocolError) throw err
-                ensureOut = await this.deps.probe(
-                  [...sshArgs(this.target.host, false), cmd],
-                  this.lifetime.signal,
-                )
-              }
-            } else {
-              ensureOut = await this.deps.probe(
-                [...sshArgs(this.target.host, false), cmd],
-                this.lifetime.signal,
-              )
+          const dir = normalizeHostDirectory(ensureDir, runtime)
+          const runStandalone = () => {
+            const cmd = ensureCommand(runtime, id, dir)
+            markEnsureSent()
+            return this.deps.probe([...sshArgs(this.target.host, false), cmd], signal)
+          }
+          let out: string
+          if (this.deps.hostEnsure) {
+            try {
+              out = await this.deps.hostEnsure(runtime, id, dir, signal, markEnsureSent)
+              markEnsureSent()
+            } catch (err) {
+              if (signal.aborted) return
+              const failure = err as { protocolError?: boolean; deliveryUnknown?: boolean }
+              if (ensureSent || failure?.protocolError || failure?.deliveryUnknown) throw err
+              out = await runStandalone()
             }
+          } else out = await runStandalone()
+          if (this.stopped) return
+          const report = parseEnsureReport(out)
+          if (!active(report) && !active(await this.inspectSession())) {
             if (this.stopped) return
-            const report = parseEnsureReport(ensureOut)
-            const canonicalActive =
-              report.state === 'active' &&
-              report.instances.length === 1 &&
-              (!report.unidentified?.length || report.instances[0].canonical === true)
-            if (canonicalActive) {
-              ensureOk = true
-              break
-            }
-            if (ensureAttempt === 0) {
-              const inspected = await this.inspectSession()
-              if (this.stopped) return
-              if (
-                inspected &&
-                inspected.state === 'active' &&
-                inspected.instances.length === 1 &&
-                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
-              ) {
-                const alive = await sleepAbortable(220, this.lifetime.signal)
-                if (!alive || this.stopped) return
-                continue
-              }
-            }
             const pids = [...report.instances.map(i => i.pid), ...(report.unidentified ?? [])]
             const failure = classifyProtocolError(`Session ${report.state}; PIDs ${JSON.stringify(pids)}`)
             this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids, blockInstances: report.instances })
             return
-          } catch (e) {
-            if (this.stopped) return
-            const { text, code, killed } = errorDiagnostic(e)
-            const failure = classifyProtocolError(text, killed ? 255 : code)
-            if (ensureAttempt === 0 && (failure.blockKind === 'uncertain' || failure.blockKind === 'conflict' || failure.blockKind === 'unmapped')) {
-              const inspected = await this.inspectSession()
-              if (this.stopped) return
-              if (
-                inspected &&
-                inspected.state === 'active' &&
-                inspected.instances.length === 1 &&
-                (!inspected.unidentified?.length || inspected.instances[0].canonical === true)
-              ) {
-                const alive = await sleepAbortable(220, this.lifetime.signal)
-                if (!alive || this.stopped) return
-                continue
-              }
-            }
-            if (failure.transient) this.lost(255, text || 'Connection timed out')
+          }
+        } catch (err) {
+          if (this.stopped) return
+          const { text, code, killed } = errorDiagnostic(err)
+          const failure = classifyProtocolError(text, killed ? 255 : code)
+          const unknown = (err as { deliveryUnknown?: boolean })?.deliveryUnknown || (ensureSent && failure.transient)
+          if (unknown) markEnsureSent()
+          const current = (unknown || failure.blockKind) ? await this.inspectSession() : undefined
+          if (this.stopped) return
+          if (!active(current)) {
+            if (current && current.state !== 'active') {
+              const pids = [...current.instances.map(i => i.pid), ...(current.unidentified ?? [])]
+              const actual = classifyProtocolError(`Session ${current.state}; PIDs ${JSON.stringify(pids)}`)
+              this.state('paused', actual.reason, actual.missingTmux, { blockKind: actual.blockKind, blockPids: actual.blockPids, blockInstances: current.instances })
+            } else if (failure.transient || unknown) this.lost(255, failure.transient ? text : 'Connection lost')
             else this.state('paused', failure.reason, failure.missingTmux, { blockKind: failure.blockKind, blockPids: failure.blockPids })
             return
           }
         }
-        if (!ensureOk) return
+        if (this.stopped) return
       }
     } finally {
       this.resolving = false
@@ -886,11 +861,19 @@ export class RemoteAttach {
     let confirmedSession: string | undefined
     let peersDetached = false
     let useFastConfirm = Boolean(this.deps.hostConfirm)
-    const maxAttempts = useFastConfirm ? 24 : 16
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const confirmTimer = setTimeout(() => {
+      if (this.proc !== proc) return
+      this.proc = undefined
+      check.abort()
+      proc.kill()
+      this.connectedSession = undefined
+      this.state('paused', '在 20 秒内未能核验当前 SSH 客户端，已停止连接')
+    }, 20_000)
+    check.signal.addEventListener('abort', () => clearTimeout(confirmTimer), { once: true })
+    for (let attempt = 0; ; attempt++) {
       if (this.proc !== proc || this.stopped || check.signal.aborted) return
       if (useFastConfirm) {
-        const delayMs = attempt === 0 ? 50 : attempt < 8 ? 80 : 140
+        const delayMs = attempt === 0 ? 50 : attempt < 8 ? 80 : attempt < 24 ? 140 : 450
         const alive = await new Promise<boolean>(resolve => {
           if (check.signal.aborted) { resolve(false); return }
           if (attempt === 0 && firstOutputSeen) { resolve(true); return }
@@ -913,7 +896,7 @@ export class RemoteAttach {
             confirmedOk = true
             confirmedIdentity = res.identity
             confirmedSession = res.session
-            peersDetached = res.detachedPeers !== undefined
+            peersDetached = res.peersDetachComplete === true
             break
           }
           continue
@@ -943,6 +926,7 @@ export class RemoteAttach {
         }
       }
     }
+    clearTimeout(confirmTimer)
     if (this.proc !== proc || this.stopped) return
     if (!confirmedOk) {
       this.proc = undefined

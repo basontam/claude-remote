@@ -37,6 +37,7 @@ export interface HostConfirmResult {
   identity?: string
   session?: string
   detachedPeers?: number
+  peersDetachComplete?: boolean
 }
 
 export interface HostSessionCandidate {
@@ -63,15 +64,18 @@ interface QueuedRequest {
   id: number
   payload: string
   timeoutMs: number
+  signal?: AbortSignal
+  onDispatch?: () => void
   resolve: (stdout: string) => void
   reject: (error: Error) => void
 }
 
 interface ControlWorker {
   readonly closed: boolean
+  readonly idle: boolean
   token: string
   rebind: (nextToken: string, signal?: AbortSignal) => void
-  send: (req: Record<string, unknown>, timeoutMs?: number) => Promise<{ stdout: string }>
+  send: (req: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal, onDispatch?: () => void) => Promise<{ stdout: string }>
   close: (error?: Error) => void
 }
 
@@ -150,9 +154,16 @@ function openRawWorker(host: string, initialToken: string, idleTimeoutMs: number
     if (closed || active || queue.length === 0) return
     clearTimeout(idleTimer)
     const item = queue.shift()!
+    if (item.signal?.aborted) {
+      item.reject(Error('已取消'))
+      if (queue.length) pump()
+      else armIdle()
+      return
+    }
     active = item
     requestTimer = setTimeout(() => close(Error('远端控制请求超时')), item.timeoutMs)
     try {
+      item.onDispatch?.()
       child.stdin.write(item.payload)
     } catch (error) {
       close(error instanceof Error ? error : Error('远端控制写入失败'))
@@ -232,6 +243,9 @@ function openRawWorker(host: string, initialToken: string, idleTimeoutMs: number
     get closed() {
       return closed
     },
+    get idle() {
+      return !active && !queue.length
+    },
     get token() {
       return boundToken
     },
@@ -252,12 +266,26 @@ function openRawWorker(host: string, initialToken: string, idleTimeoutMs: number
       armIdle()
     },
     close,
-    send(req: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT_MS) {
+    send(req, timeoutMs = REQUEST_TIMEOUT_MS, signal, onDispatch) {
+      if (signal?.aborted) return Promise.reject(Error('已取消'))
       if (closed) return Promise.reject(Error('远端控制通道已关闭'))
       const id = nextId++
       const payload = JSON.stringify({ id, req }) + '\n'
       return new Promise<{ stdout: string }>((resolve, reject) => {
-        queue.push({ id, payload, timeoutMs, resolve: stdout => resolve({ stdout }), reject })
+        const cancel = () => {
+          const index = queue.indexOf(item)
+          if (index >= 0) queue.splice(index, 1)
+          // 已写入的请求仍占用序号，必须先收完它的回执才能发送下一条。
+          item.reject(Error('已取消'))
+        }
+        const cleanup = () => signal?.removeEventListener('abort', cancel)
+        const item: QueuedRequest = {
+          id, payload, timeoutMs, signal, onDispatch,
+          resolve: stdout => { cleanup(); resolve({ stdout }) },
+          reject: error => { cleanup(); reject(error) },
+        }
+        signal?.addEventListener('abort', cancel, { once: true })
+        queue.push(item)
         pump()
       })
     },
@@ -288,34 +316,35 @@ async function sendHostProbe(
   req: Record<string, unknown>,
   signal?: AbortSignal,
   timeoutMs = HOST_PROBE_TIMEOUT_MS,
+  onDispatch?: () => void,
 ): Promise<any> {
   if (!canUsePersistentControlWorker()) throw Error('不可用')
   if (signal?.aborted) throw Error('已取消')
-  const runOnce = async (freshOnly: boolean) => {
-    if (freshOnly) {
-      const old = hostProbeWorkers.get(host)
-      if (old) {
-        hostProbeWorkers.delete(host)
-        old.close()
-      }
-    }
-    const worker = getOrOpenHostProbeWorker(host)
-    const { stdout } = await worker.send(req, timeoutMs)
+  const existing = hostProbeWorkers.get(host)
+  const worker = getOrOpenHostProbeWorker(host)
+  const readOnly = req.op === 'host-version' || req.op === 'host-inspect' || req.op === 'list-commands' || req.op === 'list-sessions'
+  let dispatched = false
+  const send = async (channel: ControlWorker) => {
+    const { stdout } = await channel.send(req, timeoutMs, signal, () => { dispatched = true; onDispatch?.() })
     return JSON.parse(stdout)
   }
-  const hadExisting = Boolean(hostProbeWorkers.get(host) && !hostProbeWorkers.get(host)!.closed)
   try {
-    return await runOnce(false)
+    return await send(worker)
   } catch (err) {
-    if (hadExisting && !signal?.aborted) {
-      return runOnce(true)
+    if (!readOnly && dispatched) {
+      throw Object.assign(Error(err instanceof Error ? err.message : '未收到远端回执'), { deliveryUnknown: true })
     }
-    throw err
+    if (!readOnly || signal?.aborted || existing !== worker || !worker.closed || !hostProbeWorkers.has(host)) throw err
+    return send(getOrOpenHostProbeWorker(host))
   }
 }
 
-export function getCachedHostCaps(host: string): HostCapabilities | undefined {
-  const cached = hostCapsCache.get(host)
+function hostCapsKey(host: string, configDir?: string) {
+  return JSON.stringify([host, configDir || ''])
+}
+
+export function getCachedHostCaps(host: string, configDir?: string): HostCapabilities | undefined {
+  const cached = hostCapsCache.get(hostCapsKey(host, configDir))
   if (!cached) return undefined
   if (Date.now() - cached.checkedAt > HOST_CAPS_TTL_MS) return undefined
   return cached
@@ -336,7 +365,7 @@ export async function probeHostVersion(
   force = false,
 ): Promise<HostCapabilities> {
   if (!force) {
-    const cached = getCachedHostCaps(host)
+    const cached = getCachedHostCaps(host, configDir)
     if (cached && cached.version === '1') return cached
   }
   const reply = await sendHostProbe(host, { op: 'host-version', ...(configDir ? { config: configDir } : {}) }, signal)
@@ -350,7 +379,7 @@ export async function probeHostVersion(
     ...(defaults && Object.keys(defaults).length ? { defaults } : {}),
     checkedAt: Date.now(),
   }
-  if (version) hostCapsCache.set(host, caps)
+  if (version) hostCapsCache.set(hostCapsKey(host, configDir), caps)
   return caps
 }
 
@@ -368,6 +397,7 @@ export async function probeHostConfirm(
     identity: typeof reply?.identity === 'string' ? reply.identity : undefined,
     session: typeof reply?.session === 'string' ? reply.session : undefined,
     detachedPeers: typeof reply?.detachedPeers === 'number' ? reply.detachedPeers : undefined,
+    peersDetachComplete: reply?.peersDetachComplete === true,
   }
 }
 
@@ -377,14 +407,16 @@ export async function probeHostEnsure(
   sid: string,
   directory: string,
   signal?: AbortSignal,
+  onDispatch?: () => void,
 ): Promise<string> {
   const reply = await sendHostProbe(
     host,
     { op: 'host-ensure', runtime, sid, directory },
     signal,
     HOST_ENSURE_TIMEOUT_MS,
+    onDispatch,
   )
-  if (typeof reply?.reason === 'string') throw Error(reply.reason)
+  if (typeof reply?.reason === 'string') throw Object.assign(Error(reply.reason), { protocolError: true })
   const rc = typeof reply?.returncode === 'number' ? reply.returncode : 1
   const stdout = typeof reply?.stdout === 'string' ? reply.stdout : ''
   const stderr = typeof reply?.stderr === 'string' ? reply.stderr : ''
@@ -523,18 +555,19 @@ export function warmupHostSession(host: string, configDir?: string): Promise<Hos
     return Promise.resolve(undefined)
   }
   prewarmControlWorker(host)
-  const cached = getCachedHostCaps(host)
+  const cached = getCachedHostCaps(host, configDir)
   if (cached && cached.version === '1' && hostProbeWorkers.get(host) && !hostProbeWorkers.get(host)!.closed) {
     return Promise.resolve(cached)
   }
-  const inflight = hostWarmups.get(host)
+  const key = hostCapsKey(host, configDir)
+  const inflight = hostWarmups.get(key)
   if (inflight) return inflight
   const task = probeHostVersion(host, configDir, undefined, true)
     .catch(() => undefined)
     .finally(() => {
-      if (hostWarmups.get(host) === task) hostWarmups.delete(host)
+      if (hostWarmups.get(key) === task) hostWarmups.delete(key)
     })
-  hostWarmups.set(host, task)
+  hostWarmups.set(key, task)
   return task
 }
 
@@ -573,6 +606,16 @@ export async function probeHostCommands(
   return task
 }
 
+export function closeIdleHostWorkers(): void {
+  for (const pool of [standbyWorkers, hostProbeWorkers]) {
+    for (const [key, worker] of pool) {
+      if (!worker.idle) continue
+      pool.delete(key)
+      worker.close()
+    }
+  }
+}
+
 export function closeAllHostWorkers(): void {
   for (const worker of standbyWorkers.values()) worker.close()
   standbyWorkers.clear()
@@ -588,26 +631,30 @@ export function closeAllHostWorkers(): void {
 
 export async function runPersistentControl(client: RemoteAttach, req: Record<string, unknown>): Promise<{ stdout: string }> {
   const token = client.status.clientToken ?? ''
-  let worker = workers.get(client)
-  const reused = Boolean(worker && !worker.closed && worker.token === token)
-  const idempotent = req.op === 'read' || req.op === 'approval-read'
-  if (!reused) {
-    worker?.close()
-    worker = openWorker(client, token)
-    workers.set(client, worker)
+  const getOrOpen = () => {
+    const current = workers.get(client)
+    if (current && !current.closed && current.token === token) return current
+    current?.close()
+    const fresh = openWorker(client, token)
+    workers.set(client, fresh)
+    return fresh
   }
+  const existing = workers.get(client)
+  const worker = getOrOpen()
+  const reused = existing === worker
+  const idempotent = req.op === 'read' || req.op === 'approval-read'
   try {
-    // 复用长连接若遇 NAT/防火墙静默断链，读请求 2.5s 快速失败并立即切换新连接，避免卡满 10 秒。
-    return await worker!.send(req, reused && idempotent ? REUSED_READ_TIMEOUT_MS : REQUEST_TIMEOUT_MS)
+    return await worker.send(req, reused && idempotent ? REUSED_READ_TIMEOUT_MS : REQUEST_TIMEOUT_MS)
   } catch (error) {
-    if (reused && idempotent && !client.lifetime.signal.aborted && (client.status.clientToken ?? '') === token) {
-      worker?.close()
-      const fresh = openWorker(client, token)
-      workers.set(client, fresh)
-      return fresh.send(req, REQUEST_TIMEOUT_MS)
+    if (reused && idempotent && worker.closed && workers.has(client) && !client.lifetime.signal.aborted && (client.status.clientToken ?? '') === token) {
+      return getOrOpen().send(req, REQUEST_TIMEOUT_MS)
     }
     throw error
   }
+}
+
+export function closeIdleControlWorker(client: RemoteAttach): void {
+  if (workers.get(client)?.idle) closeControlWorker(client)
 }
 
 export function closeControlWorker(client: RemoteAttach): void {

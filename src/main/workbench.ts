@@ -16,7 +16,7 @@ import { sshHostAliases } from './sshHostAliases'
 import { installQuotaProvider } from './quotas'
 import { workbenchPipe } from './socket'
 import { loadConfig } from './config'
-import { ActiveSyncTargets, runBackgroundPairs } from './syncTargets'
+import { ActiveSyncTargets, BackgroundPairScheduler } from './syncTargets'
 import { quote, sshArgs, sshExecutable } from './remoteAttach'
 import guardScript from '../../resources/remote/workbench-guarded-upgrade.py?raw'
 import guardGuide from '../../resources/remote/guard-protocol-2.zh-CN.txt?raw'
@@ -84,31 +84,32 @@ type BackgroundPair={host:string;local:string;remote:string;paused:boolean}
 export function scheduleBackground(){
   let quitting=false, migrated=false
   const directory=join(app.getPath('userData'),'operations')
+  const scheduler=new BackgroundPairScheduler(async pair=>{
+    const release=activeTargets.take(pair.host,pair.local,pair.remote)
+    if(!release)return
+    const cancelPath=join(directory,randomUUID()+'.cancel')
+    try{
+      mkdirSync(directory,{recursive:true})
+      backgroundOperations.add(cancelPath)
+      await engineRequest({op:'tick',host:pair.host,local:pair.local,remote:pair.remote,cancelPath})
+    }finally{release();backgroundOperations.delete(cancelPath);rmSync(cancelPath,{force:true})}
+  })
   const poll=async()=>{
     try{
       if(!migrated){
         await engineRequest({op:'migrate-watchers',host:'localhost'})
         migrated=true
       }
+      if(quitting)return
       const pairs=await engineRequest<BackgroundPair[]>({op:'managed-pairs',host:'localhost'})
-      await runBackgroundPairs(pairs.filter(p=>!p.paused),()=>quitting,async pair=>{
-        const release=activeTargets.take(pair.host,pair.local,pair.remote)
-        if(!release)return
-        const cancelPath=join(directory,randomUUID()+'.cancel')
-        try{
-          mkdirSync(directory,{recursive:true})
-          backgroundOperations.add(cancelPath)
-          await engineRequest({op:'tick',host:pair.host,local:pair.local,remote:pair.remote,cancelPath})
-        }
-        catch(error){console.warn('后台目录检查失败',String(error))}
-        finally{release();backgroundOperations.delete(cancelPath);rmSync(cancelPath,{force:true})}
-      })
-    }catch(error){console.warn('后台同步调度失败',String(error))}
+      scheduler.update(pairs.filter(p=>!p.paused))
+    }catch(error){scheduler.update([]);console.warn('后台同步调度失败',String(error))}
     finally{if(!quitting)timer=setTimeout(poll,15000)}
   }
   let timer=setTimeout(poll,2500)
   app.once('will-quit',()=>{
     quitting=true
+    scheduler.stop()
     clearTimeout(timer)
     for(const path of backgroundOperations)writeFileSync(path,'')
   })
