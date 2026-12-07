@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- macOS HIG 连续圆角超椭圆底板（纯白，四周留 100px 透明安全边距） -->
+  <rect x="100" y="100" width="824" height="824" rx="185.4" fill="#FFFFFF" />
+
+  <!-- 12 道有机圆头星芒（中心点 446, 572） -->
+  <g transform="translate(446, 572)" fill="#D97757">
+    <circle cx="0" cy="0" r="62" />
+    <path d="M 0,-15 L 200,-22 A 22,22 0 0,1 200,22 L 0,15 Z" transform="rotate(-82)" />
+    <path d="M 0,-16 L 186,-26 A 26,26 0 0,1 186,26 L 0,16 Z" transform="rotate(-50)" />
+    <path d="M 0,-13 L 188,-18 A 18,18 0 0,1 188,18 L 0,13 Z" transform="rotate(-16)" />
+    <path d="M 0,-14 L 199,-21 A 21,21 0 0,1 199,21 L 0,14 Z" transform="rotate(8)" />
+    <path d="M 0,-11 L 183,-15 A 15,15 0 0,1 183,15 L 0,11 Z" transform="rotate(38)" />
+    <path d="M 0,-14 L 207,-21 A 21,21 0 0,1 207,21 L 0,14 Z" transform="rotate(57)" />
+    <path d="M 0,-14 L 216,-20 A 20,20 0 0,1 216,20 L 0,14 Z" transform="rotate(94)" />
+    <path d="M 0,-12 L 202,-16 A 16,16 0 0,1 202,16 L 0,12 Z" transform="rotate(127)" />
+    <path d="M 0,-15 L 204,-22 A 22,22 0 0,1 204,22 L 0,15 Z" transform="rotate(150)" />
+    <path d="M 0,-13 L 213,-17 A 17,17 0 0,1 213,17 L 0,13 Z" transform="rotate(182)" />
+    <path d="M 0,-16 L 197,-25 A 25,25 0 0,1 197,25 L 0,16 Z" transform="rotate(216)" />
+    <path d="M 0,-17 L 209,-27 A 27,27 0 0,1 209,27 L 0,17 Z" transform="rotate(244)" />
+  </g>
+
+  <!-- 右上角三道紧凑 Wi-Fi 信号弧线（同心圆心 662, 366） -->
+  <g fill="none" stroke="#D97757" stroke-width="26" stroke-linecap="round">
+    <path d="M 662,324 A 42,42 0 0,1 704,366" />
+    <path d="M 662,274 A 92,92 0 0,1 754,366" />
+    <path d="M 662,224 A 142,142 0 0,1 804,366" />
+  </g>
+</svg>
