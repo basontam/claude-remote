@@ -2,7 +2,7 @@ import {describe,expect,it,vi} from 'vitest'
 import {createElement} from 'react'
 import {renderToStaticMarkup} from 'react-dom/server'
 import ChatMarkdown from '../src/renderer/components/ChatMarkdown'
-import {deliveryMessage,deliveryReference,findDelivery,locateDelivery,projectQueryPath} from '../src/renderer/components/fileReference'
+import {deliveryMessage,deliveryReference,extractBashWorkspaceRefs,findDelivery,locateDelivery,mentionedProjectFromMountPath,projectQueryPath} from '../src/renderer/components/fileReference'
 import {remoteFileError} from '../src/renderer/utils/implicitPath'
 
 const mount='/opt/claude-code/workspace'
@@ -290,5 +290,55 @@ describe('受管工作区跨项目只读引用与同消息相对路径回退',()
     expect(html).toContain('<span>季度 汇总 2026.md</span></button>')
     expect(html).toContain('data-file-type="folder"')
     expect(html).toContain('<span>02_work/calc</span></button>')
+  })
+
+  it('挂载根或子目录会话中，通过 Bash 构建产物（如 `黎曼猜想互动_v2.html`）自动关联项目候选并可经 BFS 打开',async()=>{
+    const mountRoot='/opt/claude-code/workspace/claude'
+    const msg='已修好并重新构建 `黎曼猜想互动_v2.html`。'
+
+    // 1. 挂载根 + Bash 命令 cd /workspace/claude/RH_demo/web（同时忽略 .tmp 临时目录）
+    const bashRefs=extractBashWorkspaceRefs('Q=/workspace/claude/.tmp/qa_end && cd /workspace/claude/RH_demo/web && node tools/build.cjs','/workspace/claude',mountRoot)
+    expect(bashRefs.some(r=>r.path.includes('.tmp') || r.root?.includes('.tmp'))).toBe(false)
+    const fromBash=deliveryMessage(msg,'/workspace/claude',mountRoot,bashRefs)
+    const ref1=fromBash.refs.find(r=>r.path==='黎曼猜想互动_v2.html')!
+    expect(ref1).toBeDefined()
+    expect(ref1.siblingCandidates).toContainEqual({
+      root:'/opt/claude-code/workspace/claude/RH_demo',
+      path:'黎曼猜想互动_v2.html',
+    })
+    // findDelivery 在挂载根 find 报错时自动回退到 siblingCandidates 中的具体项目执行 BFS 查找
+    const inspect=async(path:string,targetRoot?:string)=>{
+      if(targetRoot==='/opt/claude-code/workspace/claude/RH_demo' && path==='dist/黎曼猜想互动_v2.html')return {kind:'file'}
+      throw missing
+    }
+    const find=vi.fn(async(_name:string,targetRoot?:string)=>{
+      if(!targetRoot)throw Error('尚未定位到具体项目，请使用完整项目路径')
+      if(targetRoot==='/opt/claude-code/workspace/claude/RH_demo')return {complete:true,matches:['dist/黎曼猜想互动_v2.html']}
+      return {complete:true,matches:[]}
+    })
+    await expect(findDelivery(ref1,inspect,find)).resolves.toEqual({
+      root:'/opt/claude-code/workspace/claude/RH_demo',
+      path:'dist/黎曼猜想互动_v2.html',
+      info:{kind:'file'},
+    })
+
+    // 2. 挂载根 + 消息 cwd 位于项目子目录 RH_demo/web：可识别出所属项目根 RH_demo 供 exists-batch 开启项目内 BFS
+    const fromMountCwd=deliveryMessage(msg,'/workspace/claude/RH_demo/web',mountRoot)
+    const ref2=fromMountCwd.refs.find(r=>r.path==='RH_demo/web/黎曼猜想互动_v2.html')!
+    expect(ref2).toBeDefined()
+    expect(mentionedProjectFromMountPath(mountRoot,ref2.path)).toEqual({
+      root:'/opt/claude-code/workspace/claude/RH_demo',
+      path:'web/黎曼猜想互动_v2.html',
+    })
+
+    // 3. 会话根本身为深层子目录 .../RH_demo/web：自动把所属受管项目根 .../RH_demo 加入候选，定位上级产物
+    const subRoot='/opt/claude-code/workspace/claude/RH_demo/web'
+    const fromSubRoot=deliveryMessage(msg,subRoot,subRoot)
+    const ref3=fromSubRoot.refs.find(r=>r.path==='黎曼猜想互动_v2.html')!
+    expect(ref3).toBeDefined()
+    expect(ref3.siblingCandidates).toContainEqual({
+      root:'/opt/claude-code/workspace/claude/RH_demo',
+      path:'黎曼猜想互动_v2.html',
+    })
   })
 })

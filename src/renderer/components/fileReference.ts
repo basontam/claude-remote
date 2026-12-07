@@ -1,5 +1,5 @@
 import type {Reference} from '../../shared/conversation'
-import {resolveReference,resolveSiblingReference} from '../../shared/conversation'
+import {managedSiblingProjectRoot,resolveReference,resolveSiblingReference} from '../../shared/conversation'
 import {unified} from 'unified'
 import remarkParse from 'remark-parse'
 import gfm from 'remark-gfm'
@@ -17,7 +17,7 @@ function mountRelative(raw:string,root:string){
     /^\/(?:opt\/claude-code\/)?workspace(?:\/claude(?:\/|$)|\/?$)/.test(root)
 }
 
-function mentionedProjectFromMountPath(root:string,relPath:string):{root:string;path:string}|null{
+export function mentionedProjectFromMountPath(root:string,relPath:string):{root:string;path:string}|null{
   const normRoot=root.replace(/^\/workspace(?=\/|$)/,'/opt/claude-code/workspace').replace(/\/+$/,'')
   const parts=relPath.split('/').filter(Boolean)
   if(normRoot==='/opt/claude-code/workspace' && parts[0]==='claude' && parts.length>=3){
@@ -41,6 +41,28 @@ export function projectQueryPath(root:string,path:string,name:string){
 
 export function referenceKey(ref:Pick<Reference,'root'|'path'>){
   return ref.root?ref.root+'\0'+ref.path:ref.path
+}
+
+export function extractBashWorkspaceRefs(command:string,cwd:string,root:string):Reference[] {
+  if(!command || !root)return []
+  const refs:Reference[]=[]
+  const seen=new Set<string>()
+  const re=/(?:\/opt\/claude-code)?\/workspace\/claude\/(?!\.)[^/\s"'`;&|<>()]+(?:\/[^\s"'`;&|<>()]+)*/g
+  for(const m of command.matchAll(re)){
+    const raw=m[0].replace(/[.,;:!?)]+$/,'')
+    const ref=deliveryReference(raw,cwd,root)
+    if(ref){
+      const k=(ref.root||'')+'\0'+ref.path
+      if(!seen.has(k)){seen.add(k);refs.push(ref)}
+      continue
+    }
+    const proj=managedSiblingProjectRoot(raw)
+    if(proj){
+      const k=proj+'\0'
+      if(!seen.has(k)){seen.add(k);refs.push({root:proj,path:''})}
+    }
+  }
+  return refs
 }
 
 export function deliveryReference(raw:string,cwd:string,root:string):Reference|null {
@@ -103,7 +125,12 @@ export async function findDelivery<T>(reference:DeliveryReference,inspect:(path:
     if(!find)throw error
     if(!reference.path || !String(error).endsWith('TTMUX_PATH_MISSING'))throw error
     const name=reference.path.split('/').at(-1)!
-    const result=await callFind(name,reference.root)
+    let result:ProjectMatches={matches:[],complete:true}
+    try{
+      result=await callFind(name,reference.root)
+    }catch(findError){
+      if(reference.root || !reference.siblingCandidates?.length)throw findError
+    }
     if(!result.complete && !result.matches.length)throw Error('项目查询未完成，请使用完整路径')
     if(!result.complete || result.matches.length>1){
       const choiceItems=reference.root?result.matches.map(p=>({root:reference.root,path:p})):undefined
@@ -121,9 +148,13 @@ export async function findDelivery<T>(reference:DeliveryReference,inspect:(path:
       const matches:DeliveryChoice[]=[]
       let allComplete=true
       for(const siblingRoot of siblingRoots){
-        const sibResult=await callFind(name,siblingRoot)
-        if(!sibResult.complete)allComplete=false
-        for(const match of sibResult.matches)matches.push({root:siblingRoot,path:match})
+        try{
+          const sibResult=await callFind(name,siblingRoot)
+          if(!sibResult.complete)allComplete=false
+          for(const match of sibResult.matches)matches.push({root:siblingRoot,path:match})
+        }catch{
+          // 跳过不可访问的候选兄弟项目，继续检查其余候选
+        }
       }
       if(!allComplete && !matches.length)throw Error('项目查询未完成，请使用完整路径')
       if(!allComplete || matches.length>1)
@@ -336,22 +367,29 @@ export function deliveryMessage(value:string,cwd:string,root:string,turnToolRefs
     }else if('children' in node)node.children.forEach(visit)
   }
   visit(parser.parse(value))
-  // 将同轮次工具已真实读写过的路径补充为候选目录/精确文件，确保回复中只写裸文件名（如 mc_stoploss.py）时也能直达。
+  // 若当前会话根是受管项目的深层子目录（如 .../RH_demo/web），将所属项目根（.../RH_demo）加入候选，
+  // 便于引用构建到上级项目目录的产物（如 `黎曼猜想互动_v2.html`）。
+  const normRoot=root.replace(/^\/workspace(?=\/|$)/,'/opt/claude-code/workspace').replace(/\/+$/,'')
+  const enclosingProject=managedSiblingProjectRoot(root)
+  if(enclosingProject && enclosingProject!==normRoot){
+    recordSibling(enclosingProject,'')
+  }
+  // 将同轮次工具已真实读写或执行命令涉及的路径补充为候选目录/精确文件，确保回复中只写裸文件名（如 mc_stoploss.py）时也能直达。
   if(turnToolRefs?.length){
     for(const toolRef of turnToolRefs){
-      if(!toolRef.path)continue
       if(toolRef.root){
         recordSibling(toolRef.root,toolRef.path)
-      }else{
-        const mountProj=mentionedProjectFromMountPath(root,toolRef.path)
-        if(mountProj)recordSibling(mountProj.root,mountProj.path)
-        const slash=toolRef.path.lastIndexOf('/')
-        if(slash>0){
-          const dir=toolRef.path.slice(0,slash)
-          if(dir && !dir.split('/').includes('..') && !seenRelDirs.has(dir)){
-            seenRelDirs.add(dir)
-            relativeDirs.push(dir)
-          }
+        continue
+      }
+      if(!toolRef.path)continue
+      const mountProj=mentionedProjectFromMountPath(root,toolRef.path)
+      if(mountProj)recordSibling(mountProj.root,mountProj.path)
+      const slash=toolRef.path.lastIndexOf('/')
+      if(slash>0){
+        const dir=toolRef.path.slice(0,slash)
+        if(dir && !dir.split('/').includes('..') && !seenRelDirs.has(dir)){
+          seenRelDirs.add(dir)
+          relativeDirs.push(dir)
         }
       }
     }
@@ -371,9 +409,9 @@ export function deliveryMessage(value:string,cwd:string,root:string,turnToolRefs
       }
       for(const raw of raws){
         const isBareFile=!raw.includes('/') && !raw.endsWith('/')
+        const cleanRaw=raw.replace(/^\.\//,'').replace(/\/+$/,'').replace(/(?::|#L)\d+(?::\d+)?$/,'')
         // 若同轮次工具已直接读写过同名文件，优先关联其精确路径。
         if(turnToolRefs?.length){
-          const cleanRaw=raw.replace(/^\.\//,'').replace(/\/+$/,'').replace(/(?::|#L)\d+(?::\d+)?$/,'')
           for(const toolRef of turnToolRefs){
             if(!toolRef.path)continue
             const matched=isBareFile

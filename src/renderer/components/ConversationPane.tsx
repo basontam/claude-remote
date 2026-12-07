@@ -1,6 +1,6 @@
 import React,{useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react'
 import { ProjectFilesVisible } from '../utils/projectFilesVisible'
-import {resolveReference,type ConversationEvent as Event,type ConversationHistoryUpdate,type Reference} from '../../shared/conversation'
+import {managedSiblingProjectRoot,resolveReference,type ConversationEvent as Event,type ConversationHistoryUpdate,type Reference} from '../../shared/conversation'
 import {terminalReady,type FileDirectory} from '../../shared/remoteWorkspace'
 import type {PaneInfo} from '../App'
 import {createPortal} from 'react-dom'
@@ -19,7 +19,7 @@ import {useConversationHistory} from './useConversationHistory'
 import {captureBookmark,optimisticConversationMessages,pendingConversationMessage,restoreBookmark,type ConversationBookmark} from './ConversationTimeline'
 import {savedSessionPair} from '../utils/sessionPair'
 import RemoteFilesPane from './RemoteFilesPane'
-import {deliveryMessage,deliveryReference,findDelivery,projectQueryPath,type DeliveryChoice,type DeliveryReference} from './fileReference'
+import {deliveryMessage,deliveryReference,extractBashWorkspaceRefs,findDelivery,mentionedProjectFromMountPath,projectQueryPath,type DeliveryChoice,type DeliveryReference} from './fileReference'
 import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
@@ -582,29 +582,55 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const reader=useRef<HTMLDivElement>(null)
   const root=directory?.root || pane.remote?.attachmentRoot || pane.remote?.root || '', sessionCwd=directory?.cwd || root
   const {turns,results,snapshots,net,endedTurns,endTimes,endDurations}=useMemo(()=>groupConversationRecords(records),[records])
-  const turnToolRefsByEvent=useMemo(()=>{
+  const {turnToolRefsByEvent,latestTurnToolRefs}=useMemo(()=>{
     const map=new WeakMap<Event,Reference[]>()
-    if(!root)return map
+    if(!root)return {turnToolRefsByEvent:map,latestTurnToolRefs:undefined as Reference[]|undefined}
     const fileTools=new Set(['Read','Write','Edit','MultiEdit','NotebookEdit'])
+    const isGenericMount=/^\/(?:opt\/claude-code\/)?workspace(?:\/claude)?\/?$/.test(root)
+    const recentProjects:string[]=[]
+    const touchProject=(proj:string|null)=>{
+      if(!proj || /\/\.[^/]+$/.test(proj))return
+      const idx=recentProjects.indexOf(proj)
+      if(idx>=0)recentProjects.splice(idx,1)
+      recentProjects.unshift(proj)
+      if(recentProjects.length>3)recentProjects.length=3
+    }
+    let lastRefs:Reference[]|undefined
     for(const turn of turns){
       const refs:Reference[]=[]
       const seen=new Set<string>()
+      const addRef=(ref:Reference|null)=>{
+        if(!ref || (!ref.path && !ref.root))return
+        const k=(ref.root||'')+'\0'+ref.path
+        if(!seen.has(k)){seen.add(k);refs.push(ref)}
+        if(ref.root)touchProject(ref.root)
+        else if(ref.path){
+          const full=root.replace(/\/+$/,'')+'/'+ref.path
+          touchProject(managedSiblingProjectRoot(full))
+        }
+      }
       for(const ev of turn){
-        if(ev.kind==='start'&&ev.path&&fileTools.has(ev.name||'')&&results.get(ev.tool||'')?.failed!==true){
-          const ref=deliveryReference(ev.path,ev.cwd||sessionCwd,root)
-          if(ref?.path){
-            const k=(ref.root||'')+'\0'+ref.path
-            if(!seen.has(k)){seen.add(k);refs.push(ref)}
+        if(ev.cwd)touchProject(managedSiblingProjectRoot(ev.cwd))
+        if(ev.kind==='start'){
+          if(ev.path&&fileTools.has(ev.name||'')&&results.get(ev.tool||'')?.failed!==true){
+            addRef(deliveryReference(ev.path,ev.cwd||sessionCwd,root))
+          }else if(ev.name==='Bash'&&ev.text){
+            for(const bRef of extractBashWorkspaceRefs(ev.text,ev.cwd||sessionCwd,root))addRef(bRef)
           }
         }
       }
+      // 挂载根会话在压缩切轮或短续跑轮次未调用文件工具时，回退最近活跃的受管项目根，确保裸文件名可直达。
+      if(isGenericMount && recentProjects.length){
+        for(const proj of recentProjects)addRef({root:proj,path:''})
+      }
       if(refs.length){
+        lastRefs=refs
         for(const ev of turn){
           if(ev.kind==='assistant')map.set(ev,refs)
         }
       }
     }
-    return map
+    return {turnToolRefsByEvent:map,latestTurnToolRefs:lastRefs}
   },[turns,results,root,sessionCwd])
   const messageFor=useMemo(()=>{
     const cache=new WeakMap<Event,ReturnType<typeof deliveryMessage>>()
@@ -939,6 +965,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   },[isBusyExternalSpectator,pane.ptyId,pane.remote?.attachmentRoot,pane.remote?.root,applyPeekPage])
   const fileExistsCache=useRef(new Map<string,boolean>())
   const fileExistsPending=useRef(new Set<string>())
+  const fileExistsChecked=useRef(new Set<string>())
   const [fileExistsVersion,setFileExistsVersion]=useState(0)
   const prevLiveForFiles=useRef({liveCount:0,busy:false})
   const fileExistsEpochRef=useRef(0)
@@ -947,6 +974,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     fileExistsEpochRef.current+=1
     fileExistsCache.current.clear()
     fileExistsPending.current.clear()
+    fileExistsChecked.current.clear()
     setFileExistsVersion(v=>v+1)
   },[pane.ptyId,directory?.key,root])
   useEffect(()=>{
@@ -958,6 +986,8 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     const enqueued=new Map<string,{key:string;paths:string[];name:string}>()
     const enqueue=(targetRoot:string,key:string,paths:string[],name:string)=>{
       const dk=targetRoot+'\0'+key
+      if(fileExistsPending.current.has(dk))return
+      if(!recheckMissing && fileExistsChecked.current.has(dk))return
       const existing=enqueued.get(dk)
       if(existing){
         for(const p of paths){
@@ -974,19 +1004,24 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     const enqueueRef=(ref:DeliveryReference)=>{
       if(!ref.path)return
       const key=(ref.root||root)+'\0'+ref.path
-      if(fileExistsPending.current.has(key))return
-      const cached=fileExistsCache.current.get(key)
-      if(cached===true)return
-      if(cached===false&&!recheckMissing)return
+      if(fileExistsCache.current.get(key)===true)return
       const primaryRoot=ref.root||root
       const paths=[ref.path,...(ref.alternatives||[]).filter(p=>p!==ref.path)]
       const name=ref.path.split('/').filter(Boolean).pop()||ref.path
       enqueue(primaryRoot,key,paths,name)
-      if(!ref.root&&ref.siblingCandidates?.length){
-        for(const sib of ref.siblingCandidates){
-          if(sib.root&&sib.path){
-            const sibName=sib.path.split('/').filter(Boolean).pop()||sib.path
-            enqueue(sib.root,key,[sib.path],sibName)
+      if(!ref.root){
+        // 挂载总目录会话中，带项目前缀的引用额外以该项目根执行一次存在性检查，以便在项目内开启受控 BFS。
+        const mountProj=mentionedProjectFromMountPath(root,ref.path)
+        if(mountProj){
+          const mountPaths=mountProj.path===name?[mountProj.path]:[mountProj.path,name]
+          enqueue(mountProj.root,key,mountPaths,name)
+        }
+        if(ref.siblingCandidates?.length){
+          for(const sib of ref.siblingCandidates){
+            if(sib.root&&sib.path){
+              const sibName=sib.path.split('/').filter(Boolean).pop()||sib.path
+              enqueue(sib.root,key,[sib.path],sibName)
+            }
           }
         }
       }
@@ -994,7 +1029,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     if(effectiveLiveParts?.length){
       for(const part of effectiveLiveParts){
         if(part.kind!=='assistant'||!part.text)continue
-        for(const ref of deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root).refs){
+        for(const ref of deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root,latestTurnToolRefs).refs){
           enqueueRef(ref)
         }
       }
@@ -1017,14 +1052,15 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       const projectRootArg=targetRoot!==root?targetRoot:undefined
       for(let start=0;start<allItems.length;start+=60){
         const items=allItems.slice(start,start+60)
-        for(const it of items)fileExistsPending.current.add(it.key)
+        for(const it of items)fileExistsPending.current.add(targetRoot+'\0'+it.key)
         void window.ttmux.remote.files(ptyId,dirKey,crypto.randomUUID(),'exists-batch',JSON.stringify(items),0,projectRootArg)
           .then((res:{exists?:Record<string,boolean>})=>{
-            for(const it of items)fileExistsPending.current.delete(it.key)
+            for(const it of items)fileExistsPending.current.delete(targetRoot+'\0'+it.key)
             if(fileExistsEpochRef.current!==epoch)return
             const map=res?.exists||{}
             let changed=false
             for(const it of items){
+              fileExistsChecked.current.add(targetRoot+'\0'+it.key)
               const ok=map[it.key]===true
               const prior=fileExistsCache.current.get(it.key)
               const merged=prior===true||ok
@@ -1036,11 +1072,11 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
             if(changed)setFileExistsVersion(v=>v+1)
           })
           .catch(()=>{
-            for(const it of items)fileExistsPending.current.delete(it.key)
+            for(const it of items)fileExistsPending.current.delete(targetRoot+'\0'+it.key)
           })
       }
     }
-  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,effectiveLiveParts,liveCount,hasLiveActivity])
+  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,latestTurnToolRefs,effectiveLiveParts,liveCount,hasLiveActivity])
   const canLinkRemoteFile=useCallback((ref:Reference)=>fileExistsCache.current.get((ref.root||root)+'\0'+ref.path)===true,[root])
   const latestTurnStartTs=useMemo(()=>{
     const last=turns.at(-1)
@@ -1288,7 +1324,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       <div className="chat-author"><ClaudeMark/>Claude <span>实时输出</span></div>
       {liveThinking&&<ConversationThinking text={liveThinking} streaming/>}
       {effectiveLiveParts!.filter(p=>p.kind==='assistant').map((part,i)=>{
-        const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)
+        const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root,latestTurnToolRefs)
         return <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
           <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+i} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
         </article>
