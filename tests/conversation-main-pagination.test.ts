@@ -148,4 +148,32 @@ describe('主进程会话前翻', () => {
       onSessionCwdObserved(() => {})
     }
   })
+
+  it('冷启动或重连命中缓存游标时补种已知子智能体并触发一次终态对账，不丢弃完成通知', async () => {
+    const client = connect()
+    transport.mockResolvedValueOnce(tail({ reset: false, before: undefined, offset: 380, events: [notice] }))
+    const first = await readTranscript(client, identity, 300, [
+      { key: 'tool-a', childId: 'child-a', active: true },
+      { key: 'tool-done', childId: 'child-done' },
+    ])
+    expect(transport).toHaveBeenLastCalledWith(expect.objectContaining({
+      identity,
+      offset: 300,
+      reconcileAgents: [{ key: 'tool-a', childId: 'child-a' }],
+    }))
+    expect(first.events).toEqual([{ ...notice, agent: { ...notice.agent, key: 'tool-a' } }])
+
+    // 已缓存的已完成子智能体也已补种映射，可直接打开其子会话记录
+    transport.mockResolvedValueOnce(tail({ identity: '11:22', before: undefined }))
+    expect(await readSubagentTranscript(client, 'tool-done', 'child-done', '', 0)).toMatchObject({ identity: '11:22' })
+
+    // 同一连接后续轮询不再重复对账，除非显式 forceReconcile
+    transport.mockResolvedValueOnce(tail({ reset: false, before: undefined, offset: 380, events: [] }))
+    await readTranscript(client, identity, 380, [{ key: 'tool-a', childId: 'child-a', active: true }])
+    expect(transport.mock.calls.at(-1)?.[0]).not.toHaveProperty('reconcileAgents')
+
+    transport.mockResolvedValueOnce(tail({ reset: false, before: undefined, offset: 380, events: [] }))
+    await readTranscript(client, identity, 380, [{ key: 'tool-a', childId: 'child-a', active: true }], true)
+    expect(transport.mock.calls.at(-1)?.[0]).toMatchObject({ reconcileAgents: [{ key: 'tool-a', childId: 'child-a' }] })
+  })
 })

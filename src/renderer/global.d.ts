@@ -24,7 +24,7 @@ declare global {
       remote: {
         prefer(id:number|null,selectedHost?:string):Promise<void>
         subagentTranscript(id:number,tool:string,childId:string,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
-        transcript(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
+        transcript(id:number,identity:string,offset:number,knownAgents?:import('../shared/conversation').KnownAgentHint[],forceReconcile?:boolean):Promise<import('../shared/conversation').TranscriptPage>
         peekTranscript?(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         earlierTranscript(id:number,identity:string,before:number):Promise<import('../shared/conversation').TranscriptPage>
         verifyFile(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string):Promise<{state:string;at?:number;relative?:string}>
