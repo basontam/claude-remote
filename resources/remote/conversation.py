@@ -605,7 +605,7 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                                **({"stoppedAgentTask": stopped_task} if stopped_task else {})))
     if usage_info is not None and result:
         result[0]["usage"] = usage_info
-    if role == "assistant" and msg_obj.get("stop_reason") == "end_turn" and not any(
+    if role == "assistant" and msg_obj.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens") and not any(
         isinstance(block, dict) and block.get("type") == "tool_use" for block in blocks
     ):
         end_ev = dict(kind="end", id=str(row.get("uuid") or position)+":end", cwd=row.get("cwd", ""),

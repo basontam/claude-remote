@@ -175,11 +175,29 @@ function countFailedInBlocks(blocks: TurnBlock[], results: Map<string, Event>): 
   return failed
 }
 
+function isEmptyAssistantBlock(block: TurnBlock): boolean {
+  return block.type === 'event' && block.event.kind === 'assistant' && block.event.text.trim().length === 0
+}
+
+function isFailedToolBlock(block: TurnBlock, results: Map<string, Event>): boolean {
+  if (block.type === 'event' && block.event.kind === 'start') {
+    return Boolean(block.event.tool && results.get(block.event.tool)?.failed)
+  }
+  if (block.type === 'tool-group' && block.items.length > 0) {
+    const last = block.items[block.items.length - 1]
+    return Boolean(last.tool && results.get(last.tool)?.failed)
+  }
+  return false
+}
+
 /**
  * 将一轮对话按「用户输入前缀 / 可折叠工作过程（思考、工具、中间说明）/ 最终答复正文」切分。
  * - 纯问答（无思考且无工具）或纯命令轮次不生成折叠块。
  * - 最终答复之前的全部思考、工具和中间过渡性说明归入 process；末尾连续最终答复（及末尾 notice）留在外层。
- * - 若不存在最终答复且工具出现失败，保持展开，避免隐藏报错信息。
+ * - 无最终答复的多步过程轮次（如自动压缩切分、中断或纯工具/思考轮次）：
+ *   - 若未以失败工具收尾（例如中途 grep 返回非零退出码后仍继续执行），整段过程可折叠并在摘要栏标红提示失败项；
+ *   - 若以失败工具收尾且此前已有 >=2 步过程，仅折叠前置中间过程、将末尾失败工具留在外层以便直接排查；
+ *   - 极短的失败轮次保持展开，避免隐藏报错信息。
  */
 export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Event>): PartitionedTurnBlocks {
   if (!blocks.some(blockHasWork)) {
@@ -196,7 +214,7 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
   const leading = blocks.slice(0, bodyStart)
   const body = blocks.slice(bodyStart)
 
-  // 从末尾向前收集最终答复（连续的非空 assistant / notice 块）
+  // 从末尾向前收集最终答复（连续的非空 assistant；忽略末尾空白 assistant、notice 与 command-divider）
   let splitIdx = body.length
   let sawFinalAssistant = false
   while (splitIdx > 0) {
@@ -206,7 +224,12 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
       splitIdx--
       continue
     }
-    if (candidate.type === 'event' && candidate.event.kind === 'notice' && !sawFinalAssistant) {
+    if (
+      !sawFinalAssistant &&
+      (isEmptyAssistantBlock(candidate) ||
+        candidate.type === 'command-divider' ||
+        (candidate.type === 'event' && candidate.event.kind === 'notice'))
+    ) {
       splitIdx--
       continue
     }
@@ -221,13 +244,23 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
     }
   }
 
-  // 无最终答复的纯工具/思考轮次：无失败且包含多步过程时也可折叠，有失败则保持展开以便排查
+  // 无最终答复的纯工具/思考轮次（含自动压缩切轮或中断前的多步调试过程）
   if (!sawFinalAssistant) {
     const process = body.slice(0, splitIdx)
     const final = body.slice(splitIdx)
-    const failed = countFailedInBlocks(process, results)
-    if (failed === 0 && process.length >= 2 && process.some(blockHasWork)) {
-      return { collapsible: true, leading, process, final }
+    if (process.length >= 2 && process.some(blockHasWork)) {
+      const failed = countFailedInBlocks(process, results)
+      if (failed === 0) {
+        return { collapsible: true, leading, process, final }
+      }
+      const lastMeaningfulIdx = process.length - 1
+      if (!isFailedToolBlock(process[lastMeaningfulIdx], results)) {
+        return { collapsible: true, leading, process, final }
+      }
+      const prior = process.slice(0, lastMeaningfulIdx)
+      if (prior.length >= 2 && prior.some(blockHasWork)) {
+        return { collapsible: true, leading, process: prior, final: body.slice(lastMeaningfulIdx) }
+      }
     }
   }
 

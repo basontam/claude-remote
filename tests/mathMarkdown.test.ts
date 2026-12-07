@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
@@ -85,6 +87,24 @@ describe('LaTeX 数学公式预处理与 Mac 端 KaTeX 渲染', () => {
     expect(html).not.toContain('$-5{,}396$')
     expect(html).not.toContain('$5%$')
     expect(html).not.toContain('$0.75%$')
+  })
+
+  it('rehype-katex 渲染出的分数与上下标布局类名与 katex.min.css 完全一致（防止 0.16/0.19 错配导致公式重叠）', () => {
+    const md = '波动方程 $\\nabla^2 \\mathbf{E} = \\mu_0 \\varepsilon_0 \\frac{\\partial^2 \\mathbf{E}}{\\partial t^2}$。'
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: md,
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    const css = readFileSync(resolve('node_modules/katex/dist/katex.min.css'), 'utf8')
+    expect(html).toContain('class="sizing reset-size6 size3 mtight"')
+    expect(html).toContain('class="base"')
+    expect(html).toContain('class="strut"')
+    expect(css).toContain('.katex .sizing.reset-size6.size3')
+    expect(css).toContain('.katex .base')
+    expect(css).toContain('.katex .strut')
+    expect(css).toContain('.katex .mfrac .frac-line')
   })
 })
 
