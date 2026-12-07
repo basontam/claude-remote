@@ -14,6 +14,75 @@ export function findDelivery(ref:FileRef,inspect:(path:string,root?:string)=>Pro
 export function projectQueryPath(root:string,path:string,name:string):string;
 export interface ReadBlock {kind:string;depth:number;text:string;refs:FileRef[]}
 export function markdownBlocks(text:string,cwd:string,root:string):ReadBlock[];
-export interface MarkdownRun {text:string;bold?:boolean;italic?:boolean;strike?:boolean;code?:boolean;math?:boolean;href?:string;token?:string}
-export interface MarkdownBlock {kind:string;language:string;align:string[];depth:number;prefix:string;indent:number;quote:boolean;runs:MarkdownRun[];cells:MarkdownRun[][][]}
+
+export interface InlineSegment { text: string; changed: boolean }
+export interface DiffRow {
+  kind: 'meta' | 'hunk' | 'ctx' | 'del' | 'add';
+  oldLine?: number;
+  newLine?: number;
+  prefix: string;
+  text: string;
+  segments?: InlineSegment[];
+}
+export interface ParsedDiff {
+  rows: DiffRow[];
+  added: number;
+  removed: number;
+  hasLineNumbers: boolean;
+}
+export function parseDiff(raw: string): ParsedDiff;
+
+export interface AnsiStyle {
+  bold?: boolean;
+  dim?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  fgPalette?: number;
+  bgPalette?: number;
+  fgHex?: string;
+  bgHex?: string;
+}
+export interface AnsiSegment { text: string; style: AnsiStyle }
+export function hasAnsiCodes(input: string): boolean;
+export function parseAnsiSegments(input: string): AnsiSegment[];
+
+export interface JsonNodeItem {
+  id: string;
+  parentId: string;
+  depth: number;
+  key: string;
+  valueText: string;
+  valueKind: 'object' | 'array' | 'string' | 'number' | 'boolean' | 'null';
+  childCount: number;
+}
+
+export interface MarkdownRun {text:string;bold?:boolean;italic?:boolean;strike?:boolean;code?:boolean;math?:boolean;footnote?:boolean;href?:string;token?:string}
+export interface MarkdownBlock {
+  kind:string;
+  language:string;
+  align:string[];
+  depth:number;
+  prefix:string;
+  indent:number;
+  quote:boolean;
+  runs:MarkdownRun[];
+  cells:MarkdownRun[][][];
+  rawText?:string;
+  taskChecked?:boolean;
+  alertKind?:string;
+  alertTitle?:string;
+  summary?:string;
+  defaultOpen?:boolean;
+  bodyMarkdown?:string;
+  imageAlt?:string;
+  imageHref?:string;
+  diffRows?:DiffRow[];
+  diffAdded?:number;
+  diffRemoved?:number;
+  tableMeta?:string;
+  jsonSummary?:string;
+  jsonNodes?:JsonNodeItem[];
+  children?:MarkdownBlock[];
+}
 export function chatMarkdown(text:string,cwd?:string,root?:string):MarkdownBlock[];

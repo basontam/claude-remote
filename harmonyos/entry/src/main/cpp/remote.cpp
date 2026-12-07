@@ -6,11 +6,13 @@
 #include <atomic>
 #include <chrono>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <unistd.h>
 #include <cerrno>
@@ -39,9 +41,17 @@ std::string uploadControl(const std::string& op,const std::string& id) {
     if(op=="upload-cancel")cancelledUpload=id;
     return id==uploadId ? std::to_string(uploadedBytes) : "0";
 }
+struct PtySlot {
+    Channel ch;
+    uint64_t lastUsed;
+    std::string tail;
+    PtySlot(Channel c, uint64_t t) : ch(std::move(c)), lastUsed(t) {}
+};
+constexpr size_t MAX_PTYS = 6;
 Session live(nullptr, ssh_free);
-Channel pty(nullptr, ssh_channel_free);
-std::string owner, attachment;
+std::unordered_map<std::string, PtySlot> ptys;
+uint64_t ptyUseSeq = 0;
+std::string owner;
 void setActiveSocket(socket_t fd, const std::string& own) {
     std::lock_guard<std::mutex> lock(fdLock);
     activeFd = fd;
@@ -71,17 +81,61 @@ void require(bool test, const char* msg) { if (!test) throw std::runtime_error(m
 void check(int rc, ssh_session session) {
     if (rc != SSH_OK) throw std::runtime_error(ssh_get_error(session));
 }
-void closePty() {
-    if (pty) {
-        ssh_channel_send_eof(pty.get());
-        ssh_channel_close(pty.get());
-        pty.reset();
+void closeChannel(Channel& ch) {
+    if (ch) {
+        ssh_channel_send_eof(ch.get());
+        ssh_channel_close(ch.get());
+        ch.reset();
     }
-    attachment.clear();
+}
+void closeAllPtys() {
+    for (auto& kv : ptys) {
+        closeChannel(kv.second.ch);
+    }
+    ptys.clear();
+}
+void evictOldestPtyIfFull(const std::string& keepToken) {
+    while (ptys.size() >= MAX_PTYS) {
+        auto oldest = ptys.end();
+        for (auto it = ptys.begin(); it != ptys.end(); ++it) {
+            if (it->first == keepToken) continue;
+            if (oldest == ptys.end() || it->second.lastUsed < oldest->second.lastUsed) {
+                oldest = it;
+            }
+        }
+        if (oldest == ptys.end()) break;
+        closeChannel(oldest->second.ch);
+        ptys.erase(oldest);
+    }
+}
+void drainSlot(PtySlot& slot, bool& peerDetached, bool& eof) {
+    char b[8192];
+    for (int i = 0; i < 64; ++i) {
+        int n = ssh_channel_read_nonblocking(slot.ch.get(), b, sizeof(b), 0);
+        if (n == SSH_ERROR) {
+            eof = true;
+            return;
+        }
+        if (n <= 0) break;
+        size_t keep = static_cast<size_t>(n);
+        if (keep >= 256) {
+            slot.tail.assign(b + (keep - 256), 256);
+        } else {
+            slot.tail.append(b, keep);
+            if (slot.tail.size() > 256) slot.tail.erase(0, slot.tail.size() - 256);
+        }
+    }
+    if (ssh_channel_is_eof(slot.ch.get())) {
+        eof = true;
+        int exitCode = ssh_channel_get_exit_status(slot.ch.get());
+        if (slot.tail.find("[detached") != std::string::npos || exitCode == 0) {
+            peerDetached = true;
+        }
+    }
 }
 void reset() {
     setActiveSocket(SSH_INVALID_SOCKET, "");
-    closePty(); owner.clear();
+    closeAllPtys(); owner.clear();
     if (live) ssh_disconnect(live.get());
     live.reset();
 }
@@ -289,7 +343,15 @@ std::string perform(const std::string& op,const std::vector<std::string>& a) {
     require(live&&a.at(0)==owner,"SSH 连接已更换或已断开");
     if(op=="close"){reset();return "";}
     if(op=="detach"){
-        if(attachment==a.at(1)) closePty();
+        const std::string& tok = a.at(1);
+        if(tok.empty()) closeAllPtys();
+        else {
+            auto it = ptys.find(tok);
+            if(it != ptys.end()) {
+                closeChannel(it->second.ch);
+                ptys.erase(it);
+            }
+        }
         return "";
     }
     if(op=="online"){
@@ -333,19 +395,59 @@ std::string perform(const std::string& op,const std::vector<std::string>& a) {
             return "";
         }
         if(op=="attach"){
+            const std::string& tok = a.at(2);
+            auto prev = ptys.find(tok);
+            if(prev != ptys.end()){
+                closeChannel(prev->second.ch);
+                ptys.erase(prev);
+            }
+            evictOldestPtyIfFull(tok);
             auto c=openChannel(live.get());
             check(ssh_channel_request_pty_size(c.get(),"xterm-256color",110,38),live.get());
             check(ssh_channel_request_exec(c.get(),a.at(1).c_str()),live.get());
-            closePty();
-            pty=std::move(c);attachment=a.at(2);return "";
-        }
-        require(pty && attachment==a.at(1)&&!ssh_channel_is_eof(pty.get()),"远端会话已结束或已切换");
-        if(op=="drain"){
-            char b[8192];int n;
-            for(int i=0;i<64;++i){n=ssh_channel_read_nonblocking(pty.get(),b,sizeof(b),0);if(n<=0){require(n!=SSH_ERROR,"会话读取失败");break;}}
+            ptys.emplace(tok, PtySlot(std::move(c), ++ptyUseSeq));
             return "";
         }
-        if(op=="input"){writeAll(pty.get(),a.at(2));return "";}
+        if(op=="drain"){
+            const std::string& targetTok = a.at(1);
+            bool targetWasDead = false;
+            bool targetPeerDetached = false;
+            std::string deadReport;
+            for(auto it = ptys.begin(); it != ptys.end(); ){
+                bool peerDetached = false, eof = false;
+                drainSlot(it->second, peerDetached, eof);
+                if(eof){
+                    if(it->first == targetTok){
+                        targetWasDead = true;
+                        targetPeerDetached = peerDetached;
+                    } else {
+                        if(!deadReport.empty()) deadReport.push_back('\n');
+                        deadReport += it->first + "\t" + (peerDetached ? "detached" : "eof");
+                    }
+                    closeChannel(it->second.ch);
+                    it = ptys.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if(!targetTok.empty()){
+                if(targetWasDead){
+                    if(targetPeerDetached && !isSocketLocallyDead(live.get())) throw std::runtime_error("PEER_DETACHED");
+                    throw std::runtime_error("远端会话已结束或已切换");
+                }
+                auto active = ptys.find(targetTok);
+                require(active != ptys.end() && active->second.ch && !ssh_channel_is_eof(active->second.ch.get()), "远端会话已结束或已切换");
+                active->second.lastUsed = ++ptyUseSeq;
+            }
+            return deadReport;
+        }
+        if(op=="input"){
+            auto it = ptys.find(a.at(1));
+            require(it != ptys.end() && it->second.ch && !ssh_channel_is_eof(it->second.ch.get()), "远端会话已结束或已切换");
+            it->second.lastUsed = ++ptyUseSeq;
+            writeAll(it->second.ch.get(),a.at(2));
+            return "";
+        }
         throw std::runtime_error("未知传输操作");
     } catch (...) {
         if (live && (isSocketLocallyDead(live.get()) || abortGen.load(std::memory_order_acquire) != opGen)) {

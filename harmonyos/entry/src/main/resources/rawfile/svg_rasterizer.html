@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+</style>
+</head>
+<body>
+<script>
+window.__mathResults = Object.create(null);
+window.rasterizeMathSvg = function(id, svg, widthPx, heightPx) {
+  try {
+    var img = new Image();
+    img.onload = function() {
+      try {
+        var w = Math.max(1, Math.min(4096, Math.round(widthPx)));
+        var h = Math.max(1, Math.min(4096, Math.round(heightPx)));
+        var canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('no-ctx');
+        var nw = img.naturalWidth || w;
+        var nh = img.naturalHeight || h;
+        var fit = Math.min(w / nw, h / nh);
+        var dw = nw * fit;
+        var dh = nh * fit;
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+        var dataUrl = canvas.toDataURL('image/png');
+        var comma = dataUrl.indexOf(',');
+        window.__mathResults[id] = comma >= 0 ? dataUrl.slice(comma + 1) : '';
+        console.info('__MATH_PNG_READY__:' + id);
+      } catch (err) {
+        window.__mathResults[id] = '';
+        console.info('__MATH_PNG_READY__:' + id);
+      }
+    };
+    img.onerror = function() {
+      window.__mathResults[id] = '';
+      console.info('__MATH_PNG_READY__:' + id);
+    };
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+  } catch (err) {
+    window.__mathResults[id] = '';
+    console.info('__MATH_PNG_READY__:' + id);
+  }
+};
+</script>
+</body>
+</html>

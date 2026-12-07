@@ -23,6 +23,10 @@ class MobileControl(Control):
         if (state['phase'] not in ('idle', 'draft', 'busy') and
                 not state.get('openMenuField') and not state.get('pendingApprovalCount')):
             data['promptLines'] = lines[-100:]
+            styled = getattr(self, 'last_styled', None)
+            if isinstance(styled, list) and styled:
+                # 保留与 lines 对齐的尾部 ANSI 样式行，供 parseTabBar 精准识别高亮激活页签。
+                data['promptStyledLines'] = styled[:len(lines)][-100:]
         return data
 
 Control = MobileControl

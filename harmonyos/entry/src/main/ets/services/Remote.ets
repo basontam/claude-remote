@@ -31,6 +31,13 @@ export function directoryPath(value: string): string {
   if ((path !== WORKSPACE && !path.startsWith(WORKSPACE + '/')) || path.split('/').includes('..') || /[\x00-\x1f\x7f]/.test(path)) throw Error('请选择受管工作区内的目录');
   return path;
 }
+export function browseRootPath(value: string): string {
+  const path = (value || '').trim().replace(/^\/workspace(?=\/|$)/, WORKSPACE).replace(/\/+$/, '');
+  if (!path.startsWith('/') || path === '/' || path.split('/').includes('..') || path.split('/').includes('.') || /[\\\x00-\x1f\x7f]/.test(path)) {
+    throw Error('请输入有效的远端目录绝对路径');
+  }
+  return path;
+}
 function directory(value: string): string { return directoryPath(value); }
 export interface SessionConflict {
   session: Session;
@@ -60,7 +67,7 @@ export interface LifecycleQuota { sampled_ts?: number; matched?: boolean; source
 interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
 interface Hook { kind?: string }
 export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string }
-export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
+export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; promptStyledLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
 export interface Menu { choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
 interface Envelope { ok: boolean; data: ControlData }
 export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
@@ -68,9 +75,28 @@ export function validateMessage(text:string):void {
   if (!text.trim() || text.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw Error('消息为空、过长或含控制字符');
 }
 
-export function isSshTransportError(msg: string): boolean {
+export interface AttachedSession {
+  sid: string;
+  token: string;
+  identity: string;
+  session: string;
+  root: string;
+  transcript: string;
+  cursor: number;
+  atTail: boolean;
+}
+export interface BackgroundDetachEvent {
+  sid: string;
+  peerDetached: boolean;
+}
+export function isPeerDetachedError(msg: string): boolean {
   if (!msg) return false;
-  return /SSH|断开|已结束|已切换|已更换|读取中断|写入中断|远端命令超时|Socket|disconnected|Timeout|timed out|reset|refused|unreachable|EOF|Broken pipe|Channel|Write failed|Connection|screen lock|无法分配 SSH/i.test(msg);
+  return /PEER_DETACHED|原终端连接已更换|已在其他设备接管|已在其他终端接管/.test(msg);
+}
+
+export function isSshTransportError(msg: string): boolean {
+  if (!msg || isPeerDetachedError(msg)) return false;
+  return /SSH|断开|已结束|已切换|读取中断|写入中断|远端命令超时|Socket|disconnected|Timeout|timed out|reset|refused|unreachable|EOF|Broken pipe|Channel|Write failed|Connection|screen lock|无法分配 SSH/i.test(msg);
 }
 
 export function isPreSendDropError(msg: string): boolean {
@@ -116,7 +142,7 @@ function requireActiveReport(raw:string):EnsureReport {
 function applyHook(data: ControlData): void {
   const kind = data.hook?.kind;
   if (data.view && kind && ['prompt','pre_tool','post_tool','approval'].includes(kind)) {
-    if (kind !== 'approval' && data.view.phase === 'idle' && data.view.nativeInput === 'idle') {
+    if (kind !== 'approval' && (data.view.phase === 'menu' || (data.view.phase === 'idle' && data.view.nativeInput === 'idle'))) {
       return;
     }
     data.view.phase = kind === 'approval' ? 'approval' : 'busy';
@@ -145,8 +171,12 @@ export class Remote {
   private workspaceReadProgram:string='';
   private catalogRows:Map<string,Session>=new Map();
   private verifiedProtocolOwner:string='';
+  private launchCapCheckedOwner:string='';
+  private supportsLaunch:boolean=false;
   private priorTokensBySid:Map<string,string[]>=new Map();
   private keySecretCache:Map<string,string>=new Map();
+  private attached:Map<string,AttachedSession>=new Map();
+  onBackgroundDetached?:(events:BackgroundDetachEvent[]) => void = undefined;
 
   constructor(ctx: common.UIAbilityContext) {
     this.context = ctx;
@@ -239,7 +269,8 @@ export class Remote {
     const prevAtTail = preserveCursor ? this.atTail : false;
     const next = util.generateRandomUUID();
     await request('login', this.endpoint(h).concat([h.pin, this.context.filesDir + '/' + key.id, await this.keySecret(key.id, false), next]));
-    this.catalogRows.clear(); this.owner = next; this.verifiedProtocolOwner = ''; this.resetSession();
+    this.attachedMap().clear();
+    this.catalogRows.clear(); this.owner = next; this.verifiedProtocolOwner = ''; this.launchCapCheckedOwner = ''; this.supportsLaunch = false; this.resetSession();
     if (preserveCursor) {
       this.sid = prevSid; this.peekSid = prevPeek; this.transcript = prevTranscript;
       this.cursor = prevCursor; this.atTail = prevAtTail;
@@ -255,12 +286,115 @@ export class Remote {
     try { this.root = directory(root || WORKSPACE); } catch { this.root = WORKSPACE; }
   }
   resetSession(): void { this.sid = ''; this.identity = ''; this.session = ''; this.token = ''; this.cursor = 0; this.transcript = ''; this.peekSid = ''; this.atTail=false; }
+  private attachedMap(): Map<string, AttachedSession> {
+    if (!this.attached) this.attached = new Map();
+    return this.attached;
+  }
+  private syncCurrentToMap(): void {
+    if (this.sid && this.owner && this.token && this.identity && this.session) {
+      this.attachedMap().set(this.sid, {
+        sid: this.sid,
+        token: this.token,
+        identity: this.identity,
+        session: this.session,
+        root: this.root,
+        transcript: this.transcript,
+        cursor: this.cursor,
+        atTail: this.atTail
+      });
+    }
+  }
+  isAttached(sid: string): boolean {
+    return !!sid && !!this.owner && this.attachedMap().has(sid);
+  }
+  attachedSids(): string[] {
+    if (!this.owner) return [];
+    const list: string[] = [];
+    this.attachedMap().forEach((_slot: AttachedSession, id: string) => { list.push(id); });
+    return list;
+  }
+  switchToAttached(sid: string): boolean {
+    if (!sid || !this.owner) return false;
+    this.syncCurrentToMap();
+    const slot = this.attachedMap().get(sid);
+    if (!slot) return false;
+    this.sid = slot.sid;
+    this.token = slot.token;
+    this.identity = slot.identity;
+    this.session = slot.session;
+    this.root = slot.root;
+    this.transcript = slot.transcript;
+    this.cursor = slot.cursor;
+    this.atTail = slot.atTail;
+    this.peekSid = '';
+    return true;
+  }
+  forgetAttached(sid: string): void {
+    if (!sid) return;
+    this.attachedMap().delete(sid);
+    if (this.sid === sid) {
+      this.sid = '';
+      this.token = '';
+      this.identity = '';
+      this.session = '';
+    }
+  }
+  async detachSession(sid: string): Promise<void> {
+    if (!sid) return;
+    const map = this.attachedMap();
+    const slot = map.get(sid);
+    const tok = slot?.token || (this.sid === sid ? this.token : '');
+    map.delete(sid);
+    if (this.sid === sid) this.resetSession();
+    if (this.owner && tok) {
+      try { await request('detach', [this.owner, tok]); } catch { /* best effort */ }
+    }
+  }
+  private processDrainReport(report: string): void {
+    const trimmed = (report || '').trim();
+    if (!trimmed) return;
+    const map = this.attachedMap();
+    const events: BackgroundDetachEvent[] = [];
+    const lines = trimmed.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const parts = lines[i].split('\t');
+      const deadTok = parts[0] || '';
+      const reason = parts[1] || 'eof';
+      if (!deadTok) continue;
+      let matchedSid = '';
+      map.forEach((slot: AttachedSession, id: string) => {
+        if (slot.token === deadTok) matchedSid = id;
+      });
+      if (matchedSid) {
+        map.delete(matchedSid);
+        if (this.sid === matchedSid && this.token === deadTok) {
+          this.sid = ''; this.token = ''; this.identity = ''; this.session = '';
+        }
+        events.push({ sid: matchedSid, peerDetached: reason === 'detached' });
+      }
+    }
+    if (events.length > 0 && this.onBackgroundDetached) {
+      this.onBackgroundDetached(events);
+    }
+  }
+  async drainBackground(): Promise<void> {
+    if (!this.owner || this.attachedMap().size === 0) return;
+    try {
+      const report = await request('drain', [this.owner, '']);
+      this.processDrainReport(report);
+    } catch { /* best-effort background PTY maintenance */ }
+  }
   boundTo(sid:string):boolean {
     return !!sid && sid===this.sid && !!this.owner && !!this.token && !!this.identity && !!this.session;
   }
   async detach():Promise<void> {
-    if (this.owner && this.token) await request('detach',[this.owner,this.token]);
+    const tok = this.token;
+    const curSid = this.sid;
+    if (curSid) this.attachedMap().delete(curSid);
     this.resetSession();
+    if (this.owner && tok) {
+      try { await request('detach',[this.owner,tok]); } catch { /* best effort */ }
+    }
   }
   async abort(): Promise<void> {
     const owner = this.owner;
@@ -293,6 +427,7 @@ export class Remote {
   }
   async close(): Promise<void> {
     const old = this.owner;
+    this.attachedMap().clear();
     this.catalogRows.clear(); this.owner = ''; this.resetSession();
     if (old) await request('close', [old]);
   }
@@ -367,7 +502,7 @@ export class Remote {
     const token=this.token;
     const reply = await this.rpc(op,fields);
     if (!reply.ok || reply.data.reason) {
-      if (op==='read' && this.token===token && reply.data.reason==='原终端连接已更换') await this.detach();
+      if (this.token===token && reply.data.reason==='原终端连接已更换') await this.detach();
       throw Error(reply.data.reason || '远端控制失败');
     }
     applyHook(reply.data);
@@ -383,6 +518,15 @@ export class Remote {
     if (!this.sid || !this.token || !this.identity || !this.session) return undefined;
     try {
       const res = await this.control('detach-peers', { 'includeSnapshot': true });
+      return res.snapshot || res;
+    } catch {
+      return undefined;
+    }
+  }
+  async detachPeersForce(): Promise<ControlData | undefined> {
+    if (!this.sid || !this.token || !this.identity || !this.session) return undefined;
+    try {
+      const res = await this.control('detach-peers', { 'force': true, 'includeSnapshot': true });
       return res.snapshot || res;
     } catch {
       return undefined;
@@ -462,63 +606,88 @@ export class Remote {
     this.lastConflict = undefined;
     const root = directory(s.cwd || WORKSPACE);
     if (this.verifiedProtocolOwner !== this.owner) {
-      const version = (await this.exec(ENTRY + ' version')).trim();
-      if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
-      this.verifiedProtocolOwner = this.owner;
+      if (create) {
+        const probeOut = (await this.exec(
+          ENTRY + ' version && (grep -q \'action == "launch"\' ' + ENTRY + ' && echo LAUNCH_OK || true)'
+        )).trim();
+        const lines = probeOut.split('\n').map((l: string) => l.trim()).filter((l: string) => l.length > 0);
+        const version = lines[0] || '';
+        if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
+        this.verifiedProtocolOwner = this.owner;
+        this.launchCapCheckedOwner = this.owner;
+        this.supportsLaunch = lines.indexOf('LAUNCH_OK') >= 0;
+      } else {
+        const version = (await this.exec(ENTRY + ' version')).trim();
+        if (version !== '1') throw Error('服务器需要共享会话协议 v1，当前回传 ' + version);
+        this.verifiedProtocolOwner = this.owner;
+      }
+    } else if (create && this.launchCapCheckedOwner !== this.owner) {
+      const capOut = (await this.exec('grep -q \'action == "launch"\' ' + ENTRY + ' && echo LAUNCH_OK || true')).trim();
+      this.launchCapCheckedOwner = this.owner;
+      this.supportsLaunch = capOut.indexOf('LAUNCH_OK') >= 0;
     }
     if (create && (s.summary.length > 120 || /[\x00-\x1f\x7f]/.test(s.summary))) throw Error('会话标题无效');
-    const cmd = ENTRY + (create ? ' new managed ' : ' ensure managed ') + s.id + ' ' + quote(root) + (create && s.summary ? ' ' + quote('--name=' + s.summary) : '');
-    let raw:string = '';
-    for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
-      try {
-        raw = await this.exec(cmd);
-        break;
-      } catch (e) {
-        const failure = classifyProtocolError((e as Error).message);
-        if (failure.blockKind === 'conflict' || failure.blockKind === 'unmapped' || failure.blockKind === 'uncertain') {
-          let inspected: EnsureReport | undefined = undefined;
-          try {
-            inspected = await this.inspectSession(s.id);
-          } catch { /* fallback below */ }
-          if (inspected && inspected.state === 'active' && inspected.instances.length === 1 &&
-              (!inspected.unidentified?.length || inspected.instances[0].canonical === true) && ensureAttempt === 0) {
-            appLog.info('Session', 'Transient ' + failure.blockKind + ' cleared on inspect; retrying ensure sid=' + s.id.slice(0, 8));
-            await new Promise<void>((resolve) => setTimeout(resolve, 220));
-            continue;
+    const useDirectLaunch = create && this.supportsLaunch;
+    if (!useDirectLaunch) {
+      const cmd = ENTRY + (create ? ' new managed ' : ' ensure managed ') + s.id + ' ' + quote(root) + (create && s.summary ? ' ' + quote('--name=' + s.summary) : '');
+      let raw:string = '';
+      for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
+        try {
+          raw = await this.exec(cmd);
+          break;
+        } catch (e) {
+          const failure = classifyProtocolError((e as Error).message);
+          if (failure.blockKind === 'conflict' || failure.blockKind === 'unmapped' || failure.blockKind === 'uncertain') {
+            let inspected: EnsureReport | undefined = undefined;
+            try {
+              inspected = await this.inspectSession(s.id);
+            } catch { /* fallback below */ }
+            if (inspected && inspected.state === 'active' && inspected.instances.length === 1 &&
+                (!inspected.unidentified?.length || inspected.instances[0].canonical === true) && ensureAttempt === 0) {
+              appLog.info('Session', 'Transient ' + failure.blockKind + ' cleared on inspect; retrying ensure sid=' + s.id.slice(0, 8));
+              await new Promise<void>((resolve) => setTimeout(resolve, 220));
+              continue;
+            }
+            if (inspected) {
+              this.lastConflict = buildConflictFromReport(s, inspected, failure.reason);
+            } else {
+              const fallbackInstances: ProcessInstance[] = (failure.blockPids || []).map((pid: number): ProcessInstance => ({ pid: pid }));
+              this.lastConflict = {
+                session: s,
+                kind: failure.blockKind,
+                reason: failure.reason,
+                instances: fallbackInstances,
+                unidentified: failure.blockKind === 'uncertain' ? (failure.blockPids || []) : [],
+                keepPid: 0,
+                terminatePids: failure.blockPids || [],
+                planReason: '清理远端冲突或残留进程并接回',
+                busyExternal: false
+              };
+            }
           }
-          if (inspected) {
-            this.lastConflict = buildConflictFromReport(s, inspected, failure.reason);
-          } else {
-            const fallbackInstances: ProcessInstance[] = (failure.blockPids || []).map((pid: number): ProcessInstance => ({ pid: pid }));
-            this.lastConflict = {
-              session: s,
-              kind: failure.blockKind,
-              reason: failure.reason,
-              instances: fallbackInstances,
-              unidentified: failure.blockKind === 'uncertain' ? (failure.blockPids || []) : [],
-              keepPid: 0,
-              terminatePids: failure.blockPids || [],
-              planReason: '清理远端冲突或残留进程并接回',
-              busyExternal: false
-            };
-          }
+          throw Error(failure.reason);
         }
-        throw Error(failure.reason);
       }
-    }
-    try {
-      requireActiveReport(raw);
-    } catch (e) {
       try {
-        const parsed = parseEnsureReport(raw);
-        this.lastConflict = buildConflictFromReport(s, parsed, (e as Error).message);
-      } catch { /* ignore */ }
-      throw e as Error;
+        requireActiveReport(raw);
+      } catch (e) {
+        try {
+          const parsed = parseEnsureReport(raw);
+          this.lastConflict = buildConflictFromReport(s, parsed, (e as Error).message);
+        } catch { /* ignore */ }
+        throw e as Error;
+      }
     }
     const token=util.generateRandomUUID();
     await this.rememberAttachToken(s.id, token);
-    await request('attach',[this.owner, ENTRY + ' attach managed ' + s.id + ' ' + token, token]);
-    // The native channel is replaced only after attach succeeds.
+    this.syncCurrentToMap();
+    const prevSlot = this.attachedMap().get(s.id);
+    const oldToken = prevSlot && prevSlot.token !== token ? prevSlot.token : '';
+    const ptyCmd = useDirectLaunch
+      ? ENTRY + ' launch managed ' + s.id + ' ' + token + ' ' + quote(root) + (s.summary ? ' ' + quote('--name=' + s.summary) : '')
+      : ENTRY + ' attach managed ' + s.id + ' ' + token;
+    await request('attach',[this.owner, ptyCmd, token]);
+    // Keep other attached sessions in this.attached; only switch active pointers to the new channel.
     this.resetSession();
     this.root=root; this.sid=s.id; this.token=token;
     if (keepCursor) {
@@ -527,14 +696,20 @@ export class Remote {
       this.atTail = savedAtTail;
     }
     try {
-      for (let i = 0; i < 8; i++) {
-        const proof = await this.control('host-confirm');
+      const maxConfirm = useDirectLaunch ? 16 : 8;
+      const confirmDelay = useDirectLaunch ? 160 : 300;
+      for (let i = 0; i < maxConfirm; i++) {
+        const proof = await this.control('host-confirm', { 'detachPeers': true });
         if (proof.confirmed && proof.identity && proof.session) {
           this.identity = proof.identity; this.session = proof.session; this.lastConflict = undefined;
-          appLog.info('Session', 'Opened sid=' + s.id.slice(0, 8) + ' keepCursor=' + String(keepCursor) + ' in ' + String(Date.now() - t0) + 'ms');
+          this.syncCurrentToMap();
+          if (oldToken && this.owner) {
+            try { await request('detach', [this.owner, oldToken]); } catch { /* best effort */ }
+          }
+          appLog.info('Session', (useDirectLaunch ? 'Launched ' : 'Opened ') + 'sid=' + s.id.slice(0, 8) + ' keepCursor=' + String(keepCursor) + ' in ' + String(Date.now() - t0) + 'ms');
           return;
         }
-        await new Promise<void>((resolve) => setTimeout(resolve, 350));
+        await new Promise<void>((resolve) => setTimeout(resolve, confirmDelay));
       }
       // A competing process can appear between ensure and PTY attach.
       const afterRaw = await this.exec(ENTRY+' inspect managed '+s.id);
@@ -548,7 +723,10 @@ export class Remote {
       }
       throw Error('未收到当前终端的接回确认，请重新接回');
     } catch (e) {
-      try { await this.detach(); } finally { this.resetSession(); }
+      try {
+        if (this.owner && token) await request('detach', [this.owner, token]);
+      } catch { /* best effort */ }
+      if (this.token === token) this.resetSession();
       throw e as Error;
     }
   }
@@ -590,9 +768,12 @@ export class Remote {
   }
   async messages(reconcileAgents?: Object[]): Promise<Page> {
     const token=this.token;
-    try { await request('drain', [this.owner, token]); }
-    catch (e) {
-      if (token===this.token && (e as Error).message.includes('远端会话已结束或已切换')) await this.detach();
+    try {
+      const report = await request('drain', [this.owner, token]);
+      this.processDrainReport(report);
+    } catch (e) {
+      const msg = (e as Error).message || '';
+      if (token===this.token && (isPeerDetachedError(msg) || msg.includes('远端会话已结束或已切换'))) await this.detach();
       throw e as Error;
     }
     const req: Record<string, Object> = {'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':2,'turnBoundary':true,'fastForward':true,'skipSnapshots':true};
@@ -600,7 +781,9 @@ export class Remote {
       req['reconcileAgents'] = reconcileAgents;
     }
     const page = await this.transcriptPage(req);
-    this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more; return page;
+    this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more;
+    this.syncCurrentToMap();
+    return page;
   }
   async earlier(before:number,historyTurns:number):Promise<Page> {
     const log=this.transcript, session=this.sid || this.peekSid, token=this.token;
@@ -627,7 +810,7 @@ export class Remote {
   }
   async fileCall(op: string, path: string, offset: number = 0, root: string = this.root, query: string = ''): Promise<string> {
     if (!this.owner) throw Error('请先连接远端主机');
-    const req: Record<string,Object> = { 'op':op, 'root':directory(root), 'query':query, 'path':path, 'offset':offset, 'inlineLimit':524288 };
+    const req: Record<string,Object> = { 'op':op, 'root':browseRootPath(root), 'query':query, 'path':path, 'offset':offset, 'inlineLimit':524288 };
     const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
     let cmd = 'python3 -I -B - ' + quote(param);
     if (op === 'open-preview') {
@@ -668,7 +851,7 @@ export class Remote {
   }
   async existsBatch(items: ExistsBatchItem[], root: string = this.projectRoot): Promise<Record<string, boolean>> {
     if (!items.length || !this.owner || !root) return {};
-    const req: Record<string, Object> = { 'op': 'exists-batch', 'root': directory(root), 'path': '', 'items': items };
+    const req: Record<string, Object> = { 'op': 'exists-batch', 'root': browseRootPath(root), 'path': '', 'items': items };
     const param = new util.Base64Helper().encodeToStringSync(this.encoder.encodeInto(JSON.stringify(req)));
     const raw = await this.exec('python3 -I -B - ' + quote(param), await this.raw('workspace-read.py'));
     const parsed = JSON.parse(raw) as ExistsBatchReply;
@@ -763,37 +946,67 @@ export class Remote {
       throw e as Error;
     }
   }
-  async answer(shown: Question, action: QuestionAction, generation: string): Promise<void> {
+  async sendPromptKey(data: string, generation: string): Promise<ControlData | undefined> {
     const target = this.token;
+    const state = await this.control('read');
+    if (!state.exclusive || this.token !== target || !generation || state.view?.generation !== generation) {
+      throw Error('当前会话已切换或正在共享');
+    }
+    await request('input', [this.owner, target, data]);
+    await new Promise<void>((resolve) => setTimeout(resolve, 220));
+    try {
+      return await this.control('read');
+    } catch {
+      return undefined;
+    }
+  }
+  async answer(shown: Question, action: QuestionAction, generation: string): Promise<ControlData | undefined> {
+    const target = this.token;
+    let lastState: ControlData | undefined = undefined;
     const fetchPrompt = async (): Promise<Question | undefined> => {
       const state = await this.control('read');
+      lastState = state;
       if (!state.exclusive || this.token !== target || !generation || state.view?.generation !== generation) throw Error('当前会话已切换或正在共享');
-      return state.promptLines ? parseTerminalPromptLines(state.promptLines) : undefined;
+      return state.promptLines ? parseTerminalPromptLines(state.promptLines, state.promptStyledLines) : undefined;
     };
     const before = await fetchPrompt();
     if (!before || before.signature !== shown.signature) throw Error('问题已更新，请重新选择');
-    const steps = buildPromptKeystrokes(before,action);
+    const steps = buildPromptKeystrokes(before, action);
     if (!steps.length) throw Error('当前选项不可提交');
+    const isTabSwitch = action.type === 'prevTab' || action.type === 'nextTab' || action.type === 'gotoTab' || action.type === 'skip';
+    const isOptionAction = action.type === 'select' || action.type === 'toggle' || action.type === 'text' || action.type === 'submit';
     let navigated = false;
     for (const step of steps) {
-      if (step.delayMs) await new Promise<void>((resolve) => setTimeout(resolve,step.delayMs));
+      if (step.delayMs) await new Promise<void>((resolve) => setTimeout(resolve, step.delayMs));
       const navigation = step.data === '\x1b[A' || step.data === '\x1b[B';
-      if (navigated && !navigation) {
+      if (navigated && !navigation && isOptionAction) {
         const current = await fetchPrompt();
-        const targetIndex = action.type === 'submit' ? before.options.findIndex(o => o.isSubmit) : action.index;
-        if (!current || current.id !== shown.id || current.selectedIndex !== targetIndex) throw Error('选项位置已变化，请核对后再提交');
+        const targetIndex = action.type === 'submit'
+          ? (action.index !== undefined ? action.index : before.options.findIndex(o => o.isSubmit))
+          : action.index;
+        if (targetIndex !== undefined && targetIndex >= 0 && (!current || current.id !== shown.id || current.selectedIndex !== targetIndex)) {
+          throw Error('选项位置已变化，请核对后再提交');
+        }
         navigated = false;
       }
-      await request('input',[this.owner,target,step.data]);
+      await request('input', [this.owner, target, step.data]);
       if (navigation) navigated = true;
     }
-    for(let i=0;i<4;i++){
-      await new Promise<void>((resolve) => setTimeout(resolve,170));
-      if ((await fetchPrompt())?.signature !== before.signature) return;
+    let tabFallbackSent = false;
+    for (let i = 0; i < 5; i++) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 180));
+      const after = await fetchPrompt();
+      if (!after || after.signature !== before.signature || after.id !== before.id) return lastState;
+      // 若左右方向键在特定终端/焦态下未触发切页，自动用 Tab / Shift+Tab 兜底重发一次。
+      if (isTabSwitch && !tabFallbackSent && i === 1 && (action.type === 'nextTab' || action.type === 'prevTab' || action.type === 'skip')) {
+        tabFallbackSent = true;
+        const fallbackKey = action.type === 'prevTab' ? '\x1b[Z' : '\t';
+        await request('input', [this.owner, target, fallbackKey]);
+      }
     }
     throw Error('远端问题仍未变化，请核对结果');
   }
-  async send(text: string, claim?: () => Promise<void>): Promise<boolean> {
+  async send(text: string, claim?: () => Promise<void>, fastIdle: boolean = false): Promise<boolean> {
     const owner = this.owner;
     const token = this.token;
     const sid=this.sid, identity=this.identity, session=this.session;
@@ -801,6 +1014,19 @@ export class Remote {
       identity===this.identity && session===this.session;
     if (!sameTarget()) throw Error('当前会话尚未接回，草稿已保留');
     validateMessage(text);
+    const normalizedText = text.replace(/\r\n?/g, '\n');
+    const pasteDelayMs = normalizedText.length <= 400 && !normalizedText.includes('\n') ? 60 : 120;
+    if (fastIdle && !claim) {
+      await request('input', [owner, token, '\x1b[200~' + normalizedText.replace(/\n/g, '\r') + '\x1b[201~']);
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, pasteDelayMs));
+        if (!sameTarget()) throw Error('会话已更换');
+        await request('input', [owner, token, '\r']);
+      } catch (e) {
+        throw Error('已粘贴消息，提交回执未确认，请核对远端输入框后再操作。' + (e as Error).message);
+      }
+      return true;
+    }
     const state = await this.control('read');
     if (!sameTarget()) throw Error('当前会话已更换');
     if (!state.exclusive && state.view?.canControl !== true) {
@@ -809,18 +1035,18 @@ export class Remote {
     }
     if (!writablePrompt(state.view,state.exclusive === true)) {
       if (claim || state.view?.openMenuField || state.view?.phase === 'busy' || state.view?.phase === 'approval' ||
-          (state.promptLines && parseTerminalPromptLines(state.promptLines))) return false;
+          (state.promptLines && parseTerminalPromptLines(state.promptLines, state.promptStyledLines))) return false;
       throw Error('远端输入框尚未就绪，请核对终端中的草稿或菜单后重试');
     }
     if (!state.exclusive && (!state.view?.generation || !state.peerRevision)) throw Error('无法确认远端进程，请刷新后重试');
     if (claim) await claim();
     if (!sameTarget()) throw Error('当前会话已更换');
-    await request('input', [owner, token, '\x1b[200~' + text.replace(/\r\n?/g,'\n').replace(/\n/g,'\r') + '\x1b[201~']);
+    await request('input', [owner, token, '\x1b[200~' + normalizedText.replace(/\n/g,'\r') + '\x1b[201~']);
     try {
-      await new Promise<void>((resolve) => setTimeout(resolve, 120));
+      await new Promise<void>((resolve) => setTimeout(resolve, pasteDelayMs));
       if (!sameTarget()) throw Error('会话已更换');
       if (!state.exclusive) {
-        const after=await this.control('read',{'expectedDraft':text.replace(/\r\n?/g,'\n')});
+        const after=await this.control('read',{'expectedDraft':normalizedText});
         if (!after.view || after.view.canControl !== true || after.peerRevision!==state.peerRevision ||
             after.view.generation!==state.view?.generation || !after.draftMatches || !['draft','unknown'].includes(after.view.phase || '') ||
             after.view.openMenuField || after.view.pendingApprovalCount) throw Error('共享输入状态已变化');

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=0.5, maximum-scale=4.0, user-scalable=yes" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      background: transparent;
+      overflow-x: auto;
+      overflow-y: hidden;
+      font-family: -apple-system, "HarmonyOS Sans", "PingFang SC", system-ui, sans-serif;
+    }
+    body.fullscreen {
+      min-height: 100vh;
+      overflow: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    #stage {
+      width: 100%;
+      padding: 10px 8px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    body.fullscreen #stage {
+      width: auto;
+      min-width: 100%;
+      align-items: center;
+      padding: 8px;
+    }
+    #stage svg {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+    body.fullscreen #stage svg {
+      max-width: none;
+    }
+  </style>
+  <script src="./mermaid.min.js"></script>
+</head>
+<body>
+  <div id="stage"></div>
+  <script>
+    (function () {
+      var renderSeq = 0;
+      function emit(payload) {
+        try {
+          console.log('__MERMAID_STATE__:' + JSON.stringify(payload));
+        } catch (_) {}
+      }
+
+      window.renderMermaidDiagram = async function (source, darkMode, isFullscreen) {
+        var stage = document.getElementById('stage');
+        if (!stage) return;
+        document.body.className = isFullscreen ? 'fullscreen' : '';
+        if (typeof mermaid === 'undefined') {
+          emit({ ok: false, error: 'Mermaid 引擎未加载' });
+          return;
+        }
+        var code = String(source || '').trim();
+        if (!code) {
+          stage.innerHTML = '';
+          emit({ ok: false, error: '空的图表内容' });
+          return;
+        }
+        try {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            theme: darkMode ? 'dark' : 'default',
+            fontFamily: '"HarmonyOS Sans", "PingFang SC", system-ui, sans-serif',
+            flowchart: { htmlLabels: true, curve: 'basis' }
+          });
+          var id = 'mmd_' + (++renderSeq) + '_' + Date.now().toString(36);
+          var out = await mermaid.render(id, code);
+          stage.innerHTML = out.svg || '';
+          var svgEl = stage.querySelector('svg');
+          var measured = 180;
+          if (svgEl) {
+            if (!isFullscreen) {
+              svgEl.style.maxWidth = '100%';
+              svgEl.style.height = 'auto';
+            }
+            var rect = svgEl.getBoundingClientRect();
+            if (rect && rect.height > 10) {
+              measured = Math.ceil(rect.height + 24);
+            }
+          }
+          emit({ ok: true, height: measured });
+        } catch (err) {
+          stage.innerHTML = '';
+          var msg = (err && err.message) ? String(err.message) : 'Mermaid 语法解析失败';
+          emit({ ok: false, error: msg });
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

@@ -471,14 +471,18 @@ assert.ok(!busyRestartRows.some(r => r.turnStats))
 console.log('PASS post-compact & continuation active turns, terminalBusy persistence, per-command timer and fallback diff patch')
 
 // LaTeX math parsing & pure SVG 1.1 compilation + attachment display naming & .tmp safe deletion
-const mathBlocks = chatMarkdown('取的是 \\(x=10^{8.6}\\) 与 $10^9$，费用 $100 到 $200：\n\n\\[\\zeta(s)=\\sum_{n=1}^{\\infty}\\frac{1}{n^s}\\]\n\n`$not_math$`', root, root)
+const mathBlocks = chatMarkdown('取的是 \\(x=10^{8.6}\\) 与 $10^9$，风险因子从 $0.27$ 到 $0.45$，费用 $100 到 $200（区间 $100-$200）：\n\n\\[\\zeta(s)=\\sum_{n=1}^{\\infty}\\frac{1}{n^s}\\]\n\n`$not_math$`', root, root)
 assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === 'x=10^{8.6}'))
 assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === '10^9'))
+assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === '0.27'))
+assert.ok(mathBlocks[0].runs.some(r => r.math && r.text === '0.45'))
 assert.ok(!mathBlocks[0].runs.some(r => r.math && r.text.includes('100')))
 assert.equal(mathBlocks[1].kind, 'math')
 assert.match(mathBlocks[1].runs[0].text, /\\zeta\(s\)/)
 assert.ok(mathBlocks[2].runs.some(r => r.code && r.text === '$not_math$'))
 const {renderLatexToSvg} = await load('entry/src/main/ets/desktop/mathRenderer.js')
+const numSvg = renderLatexToSvg('0.27', false, '#1F2328')
+assert.ok(numSvg.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"') && numSvg.widthEm > 1)
 const svgRes = renderLatexToSvg('\\xi(s)=\\frac{1}{2}s(s-1)\\pi^{-s/2}\\Gamma(s/2)\\zeta(s)', true, '#F0F0F0')
 assert.ok(svgRes.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'))
 assert.ok(!svgRes.svg.includes('<use') && !svgRes.svg.includes('currentColor') && !svgRes.svg.includes('ex"'))
@@ -538,6 +542,106 @@ assert.ok(indexEts.includes('syncLiveView') && indexEts.includes('liveViewActivi
 assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/claude_buddy.png')).length > 100)
 assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/claude_buddy_stride.png')).length > 100)
 console.log('PASS HarmonyOS SSH 1-RTT keepalive, silent network monitor, 3-dot orbital animation, LiveViewKit and cross-client refresh contract')
+
+// Web URL clickable links + ANSI-aware AskUserQuestion + sidebar/new-session contracts
+const webBlocks = chatMarkdown('参考 [官方文档](https://docs.example.com/guide) 与裸链https://example.com/a?x=1，代码 `https://api.example.com/v1` 及 [危险](javascript:alert(1))。', root, root)
+const webRuns = webBlocks.flatMap(b => b.runs).filter(r => r.href)
+assert.deepEqual(webRuns.map(r => [r.text, r.href]), [
+  ['官方文档', 'https://docs.example.com/guide'],
+  ['https://example.com/a?x=1', 'https://example.com/a?x=1'],
+  ['https://api.example.com/v1', 'https://api.example.com/v1'],
+])
+assert.ok(!webBlocks.flatMap(b => b.runs).some(r => String(r.href || '').startsWith('javascript:')))
+const {parseTerminalPromptLines, buildPromptKeystrokes} = await load('entry/src/main/ets/desktop/terminalPrompt.js')
+const qStyled = parseTerminalPromptLines(
+  [
+    ' ← ☐ 主题  ☐ 风格  ✔ Submit →',
+    ' 请选择风格？',
+    '   1. 极简',
+    ' ❯ 2. ',
+    ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ],
+  [
+    ' ← ☐ 主题  \x1b[7m☐ 风格\x1b[27m  ✔ Submit →',
+    ' 请选择风格？',
+    '   1. 极简',
+    ' ❯ 2. ',
+    ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ],
+)
+assert.equal(qStyled?.activeTabIndex, 1)
+assert.deepEqual(qStyled?.tabs?.map(t => t.active), [false, true, false])
+assert.deepEqual(buildPromptKeystrokes(qStyled, {type: 'prevTab'}).map(s => s.data), ['\x1b[A', '\x1b[D'])
+assert.deepEqual(buildPromptKeystrokes(qStyled, {type: 'skip'}).map(s => s.data), ['\x1b[A', '\x1b[C'])
+assert.ok(!indexEts.includes("'待恢复'") && !indexEts.includes('"待恢复"'))
+assert.ok(indexEts.includes('promptSkipButton') && indexEts.includes('promptPrimaryButton') && indexEts.includes('fallbackPromptCard') && indexEts.includes('openLink'))
+assert.ok(remoteEts.includes('launch managed') && remoteEts.includes('promptStyledLines'))
+console.log('PASS HarmonyOS clickable web URLs, ANSI AskUserQuestion tab switching, sidebar icon cleanup and fast launch contract')
+
+// Rich rendering blocks (Mermaid, Diff, GitHub Alerts, Inline Image, Details, Tasks, Footnotes, CSV, JSON, ANSI)
+const richMd = [
+  '> [!WARNING] 关键提醒',
+  '> 请先备份数据再执行迁移。',
+  '',
+  '```mermaid',
+  'graph LR',
+  '  A[Client] --> B[Server]',
+  '```',
+  '',
+  '```diff',
+  '@@ -1,2 +1,2 @@',
+  '-const timeout = 1000',
+  '+const timeout = 3000',
+  ' return timeout',
+  '```',
+  '',
+  '```csv',
+  'name,score',
+  'Alice,98',
+  'Bob,91',
+  '```',
+  '',
+  '```json',
+  '{"status":"ok","items":[1,2]}',
+  '```',
+  '',
+  '- [x] 已完成任务',
+  '- [ ] 待处理任务',
+  '',
+  '这里有脚注[^1]。',
+  '',
+  '[^1]: 脚注说明内容',
+  '',
+  '<details>',
+  '<summary>展开查看日志</summary>',
+  '',
+  '内部折叠正文',
+  '</details>',
+  '',
+  '![架构图](docs/arch.png)',
+].join('\n')
+const richBlocks = chatMarkdown(richMd, root, root)
+assert.ok(richBlocks.some(b => b.kind === 'callout' && b.alertKind === 'warning' && b.alertTitle === '关键提醒'))
+assert.ok(richBlocks.some(b => b.kind === 'mermaid' && b.rawText.includes('graph LR')))
+const diffBlk = richBlocks.find(b => b.kind === 'diff')
+assert.ok(diffBlk && diffBlk.diffAdded === 1 && diffBlk.diffRemoved === 1 && diffBlk.diffRows.some(r => r.kind === 'add' && r.segments?.some(s => s.changed && s.text.includes('3000'))))
+const csvBlk = richBlocks.find(b => b.kind === 'code' && b.language === 'csv')
+assert.ok(csvBlk && csvBlk.cells.length === 3 && csvBlk.tableMeta === '2 行 · 2 列')
+const jsonBlk = richBlocks.find(b => b.kind === 'code' && b.language === 'json')
+assert.ok(jsonBlk && jsonBlk.jsonSummary === '对象 · 2 键' && jsonBlk.jsonNodes.length >= 4)
+assert.ok(richBlocks.some(b => b.taskChecked === true) && richBlocks.some(b => b.taskChecked === false))
+assert.ok(richBlocks.some(b => b.kind === 'footnote' && b.prefix === '[1]'))
+assert.ok(richBlocks.some(b => b.kind === 'details' && b.summary === '展开查看日志' && b.bodyMarkdown.includes('内部折叠正文')))
+assert.ok(richBlocks.some(b => b.kind === 'image' && b.imageHref === 'docs/arch.png' && b.imageAlt === '架构图'))
+const {parseAnsiSegments, hasAnsiCodes} = await load('entry/src/main/ets/desktop/references.js')
+assert.equal(hasAnsiCodes('\x1b[32mOK\x1b[0m'), true)
+const ansiSegs = parseAnsiSegments('\x1b[1;31mFAIL\x1b[0m done')
+assert.equal(ansiSegs[0].text, 'FAIL')
+assert.equal(ansiSegs[0].style.fgPalette, 1)
+assert.equal(ansiSegs[0].style.bold, true)
+assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/mermaid.min.js')).length > 100000)
+assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/mermaid_viewer.html'), 'utf8').includes('renderMermaidDiagram'))
+console.log('PASS HarmonyOS rich rendering blocks (Mermaid, Diff, Alerts, Image, Details, Tasks, Footnotes, CSV, JSON, ANSI)')
 
 if (ios) {
   const math = runInNewContext(readAsset(new URL('../../ios/App/MathEngine.txt',import.meta.url),'utf8')+';HarmonyMath')

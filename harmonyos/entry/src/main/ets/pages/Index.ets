@@ -1,16 +1,20 @@
 import { CHAT_BODY_SIZE, ChatMarkdown } from '../components/ChatMarkdown';
+import { DiffViewCard } from '../components/DiffViewCard';
+import { AnsiTextView } from '../components/AnsiTextView';
 import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWithAttachments, attachmentMessage, attachmentDisplayName, cacheThumbnail } from '../services/Attachments';
-import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks } from '../desktop/references';
+import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks, parseDiff, ParsedDiff } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
 import { conversationRows, activeAgentRefs, ActiveAgentRef, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
 import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
+import { attachMathRasterizer, detachMathRasterizer, handleMathRasterConsole } from '../services/MathCache';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { validateMessage, writablePrompt, isSshTransportError, isPreSendDropError, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem } from '../services/Remote';
+import { validateMessage, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent } from '../services/Remote';
 import { ProcessInstance } from '../desktop/sessionProtocol';
 import { LocalStore, LocalDbStats } from '../services/LocalStore';
 import { appLog, LogEntry } from '../services/AppLog';
@@ -22,6 +26,7 @@ interface MessageFileCache {body:string;cwd:string;path?:string;refs:FileRef[]}
 interface ReaderState {path:string;root:string;preview:FilePreview;line:number;reading:boolean;offset:number}
 interface UsageMeter { label:string; percent:number; resetText?:string }
 interface HistoryPageSize { rows:number; turns:number }
+interface PendingOpenRequest { session: Session; forceConnect: boolean }
 
 const ACCENT_ORANGE: string = '#EA7C24';
 const ACCENT_BRAND: string = '#C97552';
@@ -226,24 +231,7 @@ function formatTurnStatsText(stats: TurnStats): string {
     const now = new Date();
     const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
     const hm = pad2Num(d.getHours()) + ':' + pad2Num(d.getMinutes());
-    parts.push((sameDay ? hm : (pad2Num(d.getMonth() + 1) + '-' + pad2Num(d.getDate()) + ' ' + hm)) + ' 完成');
-  }
-  if (stats.durationMs > 0) {
-    if (stats.durationMs < 1000) {
-      parts.push('用时 < 1 秒');
-    } else {
-      const totalSec = Math.round(stats.durationMs / 1000);
-      if (totalSec < 60) parts.push('用时 ' + String(totalSec) + ' 秒');
-      else if (totalSec < 3600) {
-        const m = Math.floor(totalSec / 60);
-        const s = totalSec % 60;
-        parts.push(s > 0 ? ('用时 ' + String(m) + ' 分 ' + String(s) + ' 秒') : ('用时 ' + String(m) + ' 分钟'));
-      } else {
-        const h = Math.floor(totalSec / 3600);
-        const m = Math.floor((totalSec % 3600) / 60);
-        parts.push(m > 0 ? ('用时 ' + String(h) + ' 小时 ' + String(m) + ' 分') : ('用时 ' + String(h) + ' 小时'));
-      }
-    }
+    parts.push(sameDay ? hm : (pad2Num(d.getMonth() + 1) + '-' + pad2Num(d.getDate()) + ' ' + hm));
   }
   if (stats.totalTokens > 0) {
     let tok = '';
@@ -645,6 +633,7 @@ function summarizeWorkStep(m: Message): string {
 struct WorkStepCard {
   @Prop item: Message = { id: '', kind: 'start', text: '' };
   @Prop compact: boolean = false;
+  @Prop wide: boolean = false;
   @State open: boolean = false;
   @State copiedTag: string = '';
 
@@ -683,9 +672,8 @@ struct WorkStepCard {
     } catch { /* ignore */ }
   }
 
-  private diffLines(): string[] {
-    if (!this.item.patch) return [];
-    return this.item.patch.split('\n').slice(0, 80);
+  private parsedPatch(): ParsedDiff {
+    return parseDiff(this.item.patch || '');
   }
 
   private diffStats(): DiffStat {
@@ -772,11 +760,13 @@ struct WorkStepCard {
                 .onClick(() => { void this.copyText('res', this.item.text || ''); })
             }.width('100%')
             Scroll() {
-              Text(this.item.text || '')
-                .fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
-                .fontColor((this.item.failed || this.item.isError) ? '#D9534F' : $r('sys.color.font_primary'))
-                .copyOption(CopyOptions.InApp).width('100%')
-            }.width('100%').constraintSize({ maxHeight: 180 }).scrollBar(BarState.Auto)
+              AnsiTextView({
+                text: this.item.text || '',
+                fontSize: this.compact ? 11 : 12,
+                lineHeight: this.compact ? 16 : 18,
+                failed: this.item.failed === true || this.item.isError === true
+              })
+            }.width('100%').constraintSize({ maxHeight: this.compact ? 140 : this.wide ? 260 : 190 }).scrollBar(BarState.Auto)
               .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
           }.width('100%')
         } else {
@@ -799,39 +789,16 @@ struct WorkStepCard {
             }.width('100%')
           }
           if (this.item.patch) {
-            Column({ space: 4 }) {
-              Row({ space: 6 }) {
-                Text('代码变更').fontSize(11).fontColor($r('sys.color.font_secondary'))
-                if (this.diffStats().added > 0) {
-                  Text('+' + String(this.diffStats().added)).fontSize(11).fontFamily('monospace').fontColor($r('app.color.syntax_diff_add'))
-                }
-                if (this.diffStats().removed > 0) {
-                  Text('-' + String(this.diffStats().removed)).fontSize(11).fontFamily('monospace').fontColor($r('app.color.syntax_diff_del'))
-                }
-                Blank()
-                Text(this.copiedTag === 'patch' ? '已复制' : '复制')
-                  .fontSize(11).fontColor($r('sys.color.font_secondary'))
-                  .padding({ left: 6, right: 2, top: 2, bottom: 2 })
-                  .onClick(() => { void this.copyText('patch', this.item.patch || ''); })
-              }.width('100%').alignItems(VerticalAlign.Center)
-              Scroll() {
-                Column({ space: 0 }) {
-                  ForEach(this.diffLines(), (line: string, idx: number) => {
-                    Text(line || ' ')
-                      .fontSize(this.compact ? 11 : 11.5).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
-                      .fontColor(line.startsWith('+') && !line.startsWith('+++') ? $r('app.color.syntax_diff_add')
-                        : line.startsWith('-') && !line.startsWith('---') ? $r('app.color.syntax_diff_del')
-                        : line.startsWith('@@') ? $r('app.color.syntax_diff_meta') : $r('sys.color.font_secondary'))
-                      .backgroundColor(line.startsWith('+') && !line.startsWith('+++') ? '#1F2E9B63'
-                        : line.startsWith('-') && !line.startsWith('---') ? '#1FD9534F'
-                        : Color.Transparent)
-                      .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                      .width('100%')
-                  }, (_line: string, idx: number) => String(idx))
-                }.width('100%').alignItems(HorizontalAlign.Start)
-              }.width('100%').constraintSize({ maxHeight: 200 }).scrollBar(BarState.Auto)
-                .padding({ top: 6, bottom: 6 }).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
-            }.width('100%')
+            DiffViewCard({
+              rows: this.parsedPatch().rows,
+              rawText: this.item.patch,
+              title: this.item.path ? fileLabel(this.item.path) : '代码变更',
+              added: this.diffStats().added,
+              removed: this.diffStats().removed,
+              bodySize: this.compact ? 13 : 15,
+              available: this.wide ? 540 : 340,
+              compact: this.compact
+            })
           }
           if (this.item.resultText) {
             Column({ space: 4 }) {
@@ -844,11 +811,13 @@ struct WorkStepCard {
                   .onClick(() => { void this.copyText('out', this.item.resultText || ''); })
               }.width('100%')
               Scroll() {
-                Text(this.item.resultText)
-                  .fontSize(this.compact ? 11 : 12).lineHeight(this.compact ? 16 : 18).fontFamily('monospace')
-                  .fontColor(this.item.failed ? '#D9534F' : $r('sys.color.font_secondary'))
-                  .copyOption(CopyOptions.InApp).width('100%')
-              }.width('100%').constraintSize({ maxHeight: 180 }).scrollBar(BarState.Auto)
+                AnsiTextView({
+                  text: this.item.resultText,
+                  fontSize: this.compact ? 11 : 12,
+                  lineHeight: this.compact ? 16 : 18,
+                  failed: this.item.failed === true
+                })
+              }.width('100%').constraintSize({ maxHeight: this.compact ? 140 : this.wide ? 260 : 190 }).scrollBar(BarState.Auto)
                 .padding(8).borderRadius(8).backgroundColor($r('sys.color.comp_background_primary'))
             }.width('100%')
           }
@@ -870,7 +839,7 @@ struct ConnectionLabel {
   @Prop labelSize:number = 12;
   @Prop marker:string = '';
   private isAlertState(): boolean {
-    return !this.online && (this.label === '未连接' || this.label === '待连接' || this.label === '等待网络' || this.label.startsWith('未连接'));
+    return !this.online && (this.label === '未连接' || this.label === '待连接' || this.label === '等待网络' || this.label.startsWith('未连接') || this.label.startsWith('已在其他设备接管'));
   }
   build() {
     Row({space:5}) {
@@ -939,6 +908,8 @@ struct Index {
   @State fileActionStatus: string = '';
   @State manualRefreshing: boolean = false;
   private lastSavedSyncAt: number = 0;
+  private lastControlAt: number = 0;
+  private sendChain: Promise<void> = Promise.resolve();
   private fileActionRunning: boolean = false;
   private notifySid: string = '';
   private wasWorkingForNotify: boolean = false;
@@ -973,6 +944,11 @@ struct Index {
   @State fingerprint: string = '';
   @State titleValue: string = '';
   @State path: string = WORKSPACE;
+  @State claudeWorkspacePath: string = '';
+  @State workspacePathInput: string = '';
+  @State pickingWorkspaceDir: boolean = false;
+  private workspaceBindReturn: string = 'settings';
+  private fileListSource: string = 'default';
   @State keyword: string = '';
   @State catalog: Session[] = [];
   private catalogScroller: Scroller = new Scroller();
@@ -986,7 +962,13 @@ struct Index {
   @State approvals: Approval[] = [];
   @State live: boolean = false;
   @State connecting: boolean = false;
+  @State creatingSession: boolean = false;
   @State ready: boolean = false;
+  @State connectedSids: string[] = [];
+  @State connectingSid: string = '';
+  @State takenOverSids: string[] = [];
+  private wantAttachedSelected: boolean = false;
+  private pendingOpenRequest?: PendingOpenRequest = undefined;
   @State busy: boolean = false;
   @State issue: string = '';
   private refreshError:string = '';
@@ -997,6 +979,7 @@ struct Index {
   private parsedAttachments:Map<string,AttachmentMessage>=new Map();
   private sentThumbCache: Map<string, string> = new Map();
   private sentThumbPending: Set<string> = new Set();
+  private sentThumbFailed: Set<string> = new Set();
   @State sentThumbVersion: number = 0;
   @State uploading:string='';
   @State uploadBytes:number=0;
@@ -1004,7 +987,9 @@ struct Index {
   private stopUploads:boolean=false;
   @State chosenQueueId: string = '';
   @State question?: Question = undefined;
+  @State unparsedPromptLines: string[] = [];
   @State answerDraft: string = '';
+  @State copiedReplyId: string = '';
   @State foldWork: boolean = true;
   private records: Message[] = [];
   private sentEchoes: Message[] = [];
@@ -1076,9 +1061,66 @@ struct Index {
   private connectPromise?: Promise<boolean> = undefined;
   private resumePromise?: Promise<boolean> = undefined;
   private scroller: Scroller = new Scroller();
+  private mathWebCtrl: webview.WebviewController = new webview.WebviewController();
   private hostId(h: Host): string { return JSON.stringify([h.address, h.port, h.user]); }
   private storage(k: string): string { return this.hostId(this.host) + '-' + k; }
+  private syncConnectedSids(): void {
+    this.connectedSids = this.core.attachedSids();
+  }
+  private isSessionConnected(sid: string): boolean {
+    return !!sid && this.live && this.connectedSids.includes(sid);
+  }
+  private isTakenOver(sid: string): boolean {
+    return !!sid && this.takenOverSids.includes(sid);
+  }
+  private clearTakenOver(sid: string): void {
+    if (!sid || !this.takenOverSids.includes(sid)) return;
+    this.takenOverSids = this.takenOverSids.filter((id: string) => id !== sid);
+  }
+  private markTakenOver(sid: string): void {
+    if (!sid) return;
+    this.core.forgetAttached(sid);
+    this.syncConnectedSids();
+    if (!this.takenOverSids.includes(sid)) {
+      this.takenOverSids = this.takenOverSids.concat([sid]);
+    }
+    if (this.selected === sid) {
+      this.wantAttachedSelected = false;
+      this.ready = false;
+      this.exclusive = false;
+      this.screen = {};
+      this.question = undefined;
+      this.approvals = [];
+      if (this.issue === this.refreshError || isPeerDetachedError(this.issue) || this.issue.includes('远端会话已结束或已切换')) {
+        this.issue = '';
+      }
+      this.refreshError = '';
+    }
+    appLog.info('Session', 'Detached by peer sid=' + sid.slice(0, 8));
+  }
+  private persistLastSelected(sid: string): void {
+    if (!this.host.address) return;
+    void this.core.save(this.storage('last-selected'), sid);
+  }
   aboutToAppear(): void {
+    this.core.onBackgroundDetached = (events: BackgroundDetachEvent[]) => {
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (ev.peerDetached) {
+          this.markTakenOver(ev.sid);
+        } else {
+          this.core.forgetAttached(ev.sid);
+          this.syncConnectedSids();
+          if (this.selected === ev.sid) {
+            this.ready = false;
+            this.exclusive = false;
+            this.screen = {};
+            this.question = undefined;
+            this.approvals = [];
+          }
+        }
+      }
+    };
     this.devices = JSON.parse(this.core.get('hosts') || '[]') as Host[];
     const current = this.core.get('current');
     const h = this.devices.find((v: Host) => this.hostId(v) === current) || this.devices[0];
@@ -1098,7 +1140,27 @@ struct Index {
       setTimeout(() => { this.showSplash = false; }, 260);
     }, 580);
     if (this.host.pin && this.deviceKey.id) {
-      this.ensureHostConnected(false, true);
+      const lastSid = this.core.get(this.storage('last-selected'));
+      const restoreTarget = lastSid ? this.saved.find((item: Session) => item.id === lastSid) : undefined;
+      if (restoreTarget) {
+        void this.restoreLastSessionOnLaunch(restoreTarget);
+      } else {
+        void this.ensureHostConnected(false, true);
+      }
+    }
+  }
+  private async restoreLastSessionOnLaunch(target: Session): Promise<void> {
+    this.connectingSid = target.id;
+    this.wantAttachedSelected = true;
+    try {
+      const hydrated = await this.hydrateFromCache(target, false);
+      if (hydrated) this.workspace = false;
+      const ok = await this.ensureHostConnected(hydrated, true);
+      if (!ok) return;
+      if (this.selected && this.selected !== target.id) return;
+      await this.run(() => this.resumeSaved(target, false, hydrated));
+    } finally {
+      if (this.connectingSid === target.id) this.connectingSid = '';
     }
   }
   private onNotifyOpenSid(): void {
@@ -1284,6 +1346,7 @@ struct Index {
       this.live = false;
       this.ready = false;
       this.exclusive = false;
+      this.connectedSids = [];
     }
   }
   private onNetworkChange(): void {
@@ -1303,7 +1366,13 @@ struct Index {
   }
   private headerStatusLabel(): string {
     if (!this.host.name) return '远端工作区';
-    if (this.live) return '已连接';
+    if (this.creatingSession) return '正在新建会话…';
+    if (this.selected && this.connectingSid === this.selected) return '连接中…';
+    if (this.selected && this.isTakenOver(this.selected) && !this.isSessionConnected(this.selected)) return '已在其他设备接管 · 点此重连';
+    if (this.live) {
+      if (this.selected && !this.isSessionConnected(this.selected) && !this.conflict) return '未连接 · 点此重连';
+      return '已连接';
+    }
     if (this.connecting) return '重连中…';
     if (!this.networkOnline) return '等待网络';
     return '未连接 · 点此重连';
@@ -1326,12 +1395,19 @@ struct Index {
         return;
       }
       if (this.selected && this.selected === this.core.sid && this.core.identity && (!this.panel || this.panel==='usage') && !this.previewing) this.refresh();
-      else if (this.conflict && this.selected === this.conflict.session.id && !this.panel && !this.previewing) this.pollConflict();
-      else if (this.selected && !this.core.boundTo(this.selected) && !this.conflict && this.canAutoReconnect() &&
+      else if (this.conflict && this.selected === this.conflict.session.id && !this.panel && !this.previewing) {
+        this.pollConflict();
+        if (this.connectedSids.length > 0) void this.core.drainBackground();
+      }
+      else if (this.selected && !this.core.boundTo(this.selected) && !this.conflict && !this.isTakenOver(this.selected) && this.wantAttachedSelected && this.canAutoReconnect() &&
         !this.connecting && !this.resumePromise && (!this.panel || this.panel==='usage') && !this.previewing &&
         Date.now() - this.lastLinkCheckAt >= 5000) {
         this.lastLinkCheckAt = Date.now();
         void this.ensureAliveAfterResume(false, 'rebind-session');
+      }
+      else if (this.connectedSids.length > 0) {
+        void this.core.drainBackground();
+        if (Date.now() - this.lastLinkCheckAt >= 15000) this.checkLink();
       }
       else if (Date.now() - this.lastLinkCheckAt >= 15000) this.checkLink();
     }, 2400);
@@ -1431,9 +1507,13 @@ struct Index {
     return this.connectPromise;
   }
   private async reattachInPlace(s: Session): Promise<boolean> {
+    if (this.isTakenOver(s.id)) return false;
     try {
       await this.core.open(s, false, true);
+      this.syncConnectedSids();
       if (this.selected !== s.id) return false;
+      this.clearTakenOver(s.id);
+      this.wantAttachedSelected = true;
       this.conflict = undefined;
       this.confirmConflictAction = false;
       this.autoDetachNextAt = 0;
@@ -1441,6 +1521,7 @@ struct Index {
       this.fileRoot = this.core.projectRoot;
       return true;
     } catch {
+      this.syncConnectedSids();
       const detected = this.core.lastConflict;
       if (detected && detected.session.id === s.id && this.selected === s.id) {
         this.conflict = detected;
@@ -1462,12 +1543,20 @@ struct Index {
           this.lastLinkCheckAt = Date.now();
           this.clearReconnectTimer();
           backgroundKeepAlive.setDesired(true);
-          if (this.selected && !this.core.boundTo(this.selected)) {
-            const target = this.saved.find((item: Session) => item.id === this.selected) || this.conflict?.session;
-            if (target) await this.reattachInPlace(target);
+          if (this.selected && !this.core.boundTo(this.selected) && !this.isTakenOver(this.selected) && this.wantAttachedSelected) {
+            if (this.core.isAttached(this.selected)) {
+              this.core.switchToAttached(this.selected);
+              this.syncConnectedSids();
+              this.ready = true;
+            } else {
+              const target = this.saved.find((item: Session) => item.id === this.selected) || this.conflict?.session;
+              if (target) await this.reattachInPlace(target);
+            }
           }
           if (this.selected && this.core.boundTo(this.selected) && !this.polling && !this.busy && (!this.panel || this.panel === 'usage') && !this.previewing) {
             await this.refresh();
+          } else if (this.connectedSids.length > 0) {
+            await this.core.drainBackground();
           }
           return true;
         }
@@ -1475,9 +1564,10 @@ struct Index {
         this.live = false;
         this.ready = false;
         this.exclusive = false;
+        this.connectedSids = [];
         const reconnected = await this.ensureHostConnected(!!this.selected, true, true);
         if (!reconnected) return false;
-        if (this.selected) {
+        if (this.selected && !this.isTakenOver(this.selected) && this.wantAttachedSelected) {
           const target = this.saved.find((item: Session) => item.id === this.selected) || this.conflict?.session;
           if (target) {
             const ok = await this.reattachInPlace(target);
@@ -1547,7 +1637,7 @@ struct Index {
         const recovered = await this.ensureAliveAfterResume(true, 'check-link');
         if (recovered) return;
       }
-      this.live=false; this.meters=[]; this.ready=false; this.exclusive=false; this.question=undefined; this.approvals=[];
+      this.live=false; this.meters=[]; this.ready=false; this.exclusive=false; this.connectedSids=[]; this.question=undefined; this.approvals=[];
       if (this.canAutoReconnect()) this.scheduleReconnect('check-link', false);
     }
   }
@@ -1574,6 +1664,7 @@ struct Index {
     this.clearBottomScrollTimers();
     this.stopBgKeepalive();
     this.resetNotifyState();
+    detachMathRasterizer();
   }
   private clearBottomScrollTimers(): void {
     if (this.bottomScrollTimer !== -1) { clearTimeout(this.bottomScrollTimer); this.bottomScrollTimer = -1; }
@@ -1667,7 +1758,12 @@ struct Index {
     if (this.previewing) { this.closePreview(); return true; }
     if (this.panel) {
       const parent = this.parentPanel();
-      if (parent) { this.panel = parent; this.issue = ''; return true; }
+      if (parent) {
+        if (this.panel === 'files' && this.pickingWorkspaceDir) this.pickingWorkspaceDir = false;
+        this.switchPanel(parent);
+        this.issue = '';
+        return true;
+      }
       this.closePanel();
       return true;
     }
@@ -1675,10 +1771,28 @@ struct Index {
     if (!this.workspace && this.effWidthVp() < 600) { this.workspace = true; return true; }
     return false;
   }
-  private dismiss(): void { this.panel = ''; this.issue = ''; this.password = ''; }
+  private isTallSheet(name: string): boolean {
+    return name === 'manage' || name === 'files' || name === 'matches';
+  }
+  private switchPanel(next: string): void {
+    const heightChanged = !!this.panel && !!next && this.isTallSheet(this.panel) !== this.isTallSheet(next);
+    if (heightChanged) {
+      this.presentSheet = false;
+      this.panel = next;
+      clearTimeout(this.sheetResizeTimer);
+      this.sheetResizeTimer = setTimeout(() => { this.presentSheet = true; }, 60);
+    } else {
+      this.panel = next;
+    }
+  }
+  private dismiss(): void { this.panel = ''; this.issue = ''; this.password = ''; this.pickingWorkspaceDir = false; }
   private choose(h: Host): void {
     this.meters=[]; this.host = h; this.saved = JSON.parse(this.core.get(this.storage('sessions')) || '[]') as Session[];
-    this.live = false; this.ready = false; this.selected = ''; this.titleText = ''; this.messages = []; this.liveWorkRow = undefined; this.sentEchoes=[]; this.earlierError = '';
+    this.claudeWorkspacePath = (this.core.get(this.storage('claude-workspace')) || '').trim();
+    this.workspacePathInput = this.claudeWorkspacePath ? this.displayedPath(this.claudeWorkspacePath, '') : '';
+    this.pickingWorkspaceDir = false;
+    this.live = false; this.ready = false; this.connectedSids = []; this.connectingSid = ''; this.takenOverSids = []; this.wantAttachedSelected = false; this.pendingOpenRequest = undefined;
+    this.selected = ''; this.titleText = ''; this.messages = []; this.liveWorkRow = undefined; this.sentEchoes=[]; this.earlierError = '';
     this.draft = ''; this.queue = []; this.attachments=[]; this.parsedAttachments.clear(); this.screen = {}; this.catalog = []; this.approvals = []; this.exclusive = false;
     this.conflict = undefined; this.confirmConflictAction = false;
   }
@@ -1707,11 +1821,16 @@ struct Index {
       await job();
     } catch (e) {
       const msg = (e as Error).message || String(e);
+      if (isPeerDetachedError(msg)) {
+        if (this.selected) this.markTakenOver(this.selected);
+        return;
+      }
       if (isSshTransportError(msg) && this.canAutoReconnect()) {
         appLog.warn('SSH', 'Action hit transport error, auto-reconnecting: ' + msg);
         this.live = false;
         this.ready = false;
         this.exclusive = false;
+        this.connectedSids = [];
         const safeAutoRetry = isPreSendDropError(msg);
         const recovered = await this.ensureAliveAfterResume(true, 'action-drop');
         if (recovered && safeAutoRetry) {
@@ -1733,7 +1852,14 @@ struct Index {
       this.issue = msg;
       appLog.error('Action', msg);
     }
-    finally { this.busy = false; }
+    finally {
+      this.busy = false;
+      const queued = this.pendingOpenRequest;
+      if (queued) {
+        this.pendingOpenRequest = undefined;
+        setTimeout(() => { this.openSavedImmediate(queued.session, queued.forceConnect); }, 0);
+      }
+    }
   }
   private updateQuotaMeters(data: ControlData): void {
     const usage = data.sample;
@@ -1815,6 +1941,7 @@ struct Index {
       if (this.issue===this.refreshError) this.issue='';
       this.refreshError='';
       this.lastLinkCheckAt = Date.now();
+      this.lastControlAt = this.lastLinkCheckAt;
       this.ready = true; this.screen = data.view || {}; this.exclusive = data.exclusive === true;
       if (!this.exclusive && (this.screen.attachedClients || 0) > 1) {
         appLog.info('Peers', 'sid=' + this.selected.slice(0, 8) + ' clients=' + String(this.screen.attachedClients) +
@@ -1831,7 +1958,7 @@ struct Index {
         }
       }
       const prevQuestionId = this.question?.id;
-      const question = data.promptLines ? parseTerminalPromptLines(data.promptLines) : undefined;
+      const question = data.promptLines ? parseTerminalPromptLines(data.promptLines, data.promptStyledLines) : undefined;
       if (question?.id !== prevQuestionId) {
         this.answerDraft = '';
         this.promptDetailOpen = false;
@@ -1839,16 +1966,20 @@ struct Index {
       if (question && question.id !== prevQuestionId) {
         this.lastPromptLogKey = question.id;
         appLog.info('Prompt', 'Detected ' + question.kind + ' options=' + String(question.options.length) +
-          ' tabs=' + String(question.tabs ? question.tabs.length : 0) + ' title=' + question.title.slice(0, 60));
-      } else if (!question && data.promptLines && data.promptLines.length > 0 && this.screen.phase === 'menu') {
-        const tailText = data.promptLines.slice(-6).map((s: string) => s.trim()).filter((s: string) => s.length > 0).join(' | ');
-        const missKey = 'miss:' + tailText.slice(0, 80);
+          ' tabs=' + String(question.tabs ? question.tabs.length : 0) + ' activeTab=' + String(question.activeTabIndex ?? -1) +
+          ' title=' + question.title.slice(0, 60));
+      } else if (!question && data.promptLines && data.promptLines.length > 0 && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
+        const tailText = data.promptLines.slice(-8).map((s: string) => s.trim()).filter((s: string) => s.length > 0).join(' | ');
+        const missKey = 'miss:' + (this.screen.phase || '') + ':' + tailText.slice(0, 80);
         if (missKey !== this.lastPromptLogKey) {
           this.lastPromptLogKey = missKey;
-          appLog.warn('Prompt', 'Unparsed menu promptLines tail=' + tailText.slice(0, 140));
+          appLog.warn('Prompt', 'Unparsed ' + (this.screen.phase || 'menu') + ' promptLines tail=' + tailText.slice(0, 160));
         }
       }
       this.question = question;
+      this.unparsedPromptLines = (!question && data.promptLines && (this.screen.phase === 'menu' || this.screen.phase === 'approval'))
+        ? data.promptLines.map((s: string) => s.trim()).filter((s: string) => s.length > 0).slice(-8)
+        : [];
       this.updateRows();
       if (page.events.length > 0) {
         this.lastFalseReprobeAt = Date.now();
@@ -1891,6 +2022,17 @@ struct Index {
       }
     } catch(e) {
       const msg = (e as Error).message || '';
+      if (isPeerDetachedError(msg)) {
+        if (this.selected) this.markTakenOver(this.selected);
+        return;
+      }
+      if (msg.includes('远端会话已结束或已切换')) {
+        const sshAlive = await this.core.online().catch((): boolean => false);
+        if (sshAlive) {
+          if (this.selected) this.markTakenOver(this.selected);
+          return;
+        }
+      }
       const dropped = isSshTransportError(msg);
       if (dropped && this.canAutoReconnect() && !this.resumePromise) {
         appLog.warn('SSH', 'Refresh hit transport drop: ' + msg);
@@ -1900,6 +2042,7 @@ struct Index {
         const recovered = await this.ensureAliveAfterResume(true, 'refresh-drop');
         if (recovered) return;
       }
+      this.syncConnectedSids();
       this.ready=this.core.boundTo(this.selected); this.exclusive=false; this.screen={}; this.question=undefined; this.approvals=[];
       this.refreshError=msg; this.issue=this.refreshError;
       await this.checkLink();
@@ -1940,7 +2083,10 @@ struct Index {
       this.draft = this.core.get(this.storage('draft-' + s.id));
     }
     this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
-    this.core.restoreCursor(s.id, cached.transcriptId, cached.tailOffset, s.cwd || WORKSPACE);
+    if (!this.core.boundTo(s.id) || !this.core.transcript) {
+      this.core.restoreCursor(s.id, cached.transcriptId, cached.tailOffset, s.cwd || WORKSPACE);
+    }
+    this.ready = this.core.boundTo(s.id);
     this.updateRows();
     this.workspace = false;
     this.dismiss();
@@ -1951,12 +2097,27 @@ struct Index {
     const sameSession = this.selected === s.id;
     const savedDraft = this.draft;
     const savedAttachments = this.attachments;
+    this.clearTakenOver(s.id);
+    this.wantAttachedSelected = true;
+    this.connectingSid = s.id;
     const hydrated = !create && (alreadyHydrated ? (this.selected === s.id && this.records.length > 0) : await this.hydrateFromCache(s, keepComposer));
     if (create) {
       void this.localDb.saveSessionMeta(this.hostId(this.host), s.id, s.summary || '', s.cwd || '', s.conversationExcerpt || '', s.mtime || 0);
+      this.creatingSession = true;
+      this.selected = s.id;
+      this.titleText = s.summary || '新会话';
+      this.records = []; this.sentEchoes = []; this.messages = []; this.liveWorkRow = undefined;
+      this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {};
+      this.question = undefined; this.unparsedPromptLines = []; this.approvals = [];
+      this.ready = false; this.exclusive = false; this.screen = {};
+      this.workspace = false;
+      this.dismiss();
     }
     try { await this.core.open(s, create, hydrated); }
     catch (e) {
+      this.creatingSession = false;
+      if (this.connectingSid === s.id) this.connectingSid = '';
+      this.syncConnectedSids();
       const detected = this.core.lastConflict;
       if (detected && detected.session.id === s.id) {
         this.conflict = detected;
@@ -1970,7 +2131,15 @@ struct Index {
           this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
         }
         this.selected = s.id; this.titleText = s.summary || '会话';
-        this.saved = [s].concat(this.saved.filter((item: Session) => item.id !== s.id));
+        this.persistLastSelected(s.id);
+        const conflictIdx = this.saved.findIndex((item: Session) => item.id === s.id);
+        if (conflictIdx < 0) {
+          this.saved = [s].concat(this.saved);
+        } else {
+          const nextSaved = this.saved.slice();
+          nextSaved[conflictIdx] = s;
+          this.saved = nextSaved;
+        }
         await this.core.save(this.storage('sessions'), JSON.stringify(this.saved));
         this.workspace = false; this.dismiss();
         try {
@@ -1986,6 +2155,9 @@ struct Index {
       }
       throw e as Error;
     }
+    this.creatingSession = false;
+    if (this.connectingSid === s.id) this.connectingSid = '';
+    this.syncConnectedSids();
     this.conflict = undefined; this.confirmConflictAction = false; this.autoDetachNextAt = 0;
     this.ready=false; this.exclusive=false; this.screen={}; this.approvals=[];
     this.fileRoot = this.core.projectRoot;
@@ -2011,7 +2183,15 @@ struct Index {
       this.question = undefined;
       this.selected = s.id; this.titleText = s.summary || '会话';
     }
-    this.saved = [s].concat(this.saved.filter((item: Session) => item.id !== s.id));
+    this.persistLastSelected(s.id);
+    const existingIdx = this.saved.findIndex((item: Session) => item.id === s.id);
+    if (existingIdx < 0) {
+      this.saved = [s].concat(this.saved);
+    } else {
+      const nextSaved = this.saved.slice();
+      nextSaved[existingIdx] = s;
+      this.saved = nextSaved;
+    }
     await this.core.save(this.storage('sessions'), JSON.stringify(this.saved));
     this.ready = true; this.workspace = false; this.dismiss();
     if (!hydrated || this.pendingScrollToBottom) {
@@ -2082,6 +2262,7 @@ struct Index {
     return this.fileExistsCache.get(this.refExistKey(ref)) === true;
   }
   private isMessageHrefExisting(href: string, m: Message): boolean {
+    if (/^https?:\/\/\S+$/i.test(href)) return true;
     const ref = messageFileLink(href, m.cwd || this.core.root, this.core.projectRoot, this.refs(m));
     if (!ref) return false;
     return this.isRefExisting(ref);
@@ -2098,14 +2279,21 @@ struct Index {
     const baseRoot = this.core.projectRoot;
     if (!this.live || !sid || !baseRoot) return;
     const grouped: Map<string, ExistsBatchItem[]> = new Map();
-    const enqueuedKeys: Set<string> = new Set();
+    const enqueuedItems: Map<string, ExistsBatchItem> = new Map();
     const enqueue = (targetRoot: string, key: string, paths: string[], name: string): void => {
       const dedupeKey = targetRoot + '::' + key;
-      if (enqueuedKeys.has(dedupeKey)) return;
-      enqueuedKeys.add(dedupeKey);
+      const existing = enqueuedItems.get(dedupeKey);
+      if (existing) {
+        for (let k = 0; k < paths.length; k++) {
+          if (existing.paths.length < 8 && !existing.paths.includes(paths[k])) existing.paths.push(paths[k]);
+        }
+        return;
+      }
       const list = grouped.get(targetRoot) || [];
       if (list.length >= 60) return;
-      list.push({ key: key, paths: paths, name: name });
+      const entry: ExistsBatchItem = { key: key, paths: paths.slice(0, 8), name: name };
+      enqueuedItems.set(dedupeKey, entry);
+      list.push(entry);
       grouped.set(targetRoot, list);
     };
     for (let i = this.messages.length - 1; i >= 0; i--) {
@@ -2186,17 +2374,125 @@ struct Index {
     this.searchNote = '';
     this.firstFileRow = 0;
     this.issue = '';
+    this.pickingWorkspaceDir = false;
+    this.fileListSource = 'default';
     this.panel = 'files';
     void this.run(() => this.openWorkspaceFiles());
   }
-  private async openWorkspaceFiles():Promise<void> {
-    if (!this.host.pin) { this.startHostForm(); return; }
+  private async ensureRemoteBrowseReady(): Promise<boolean> {
+    if (!this.host.pin) { this.startHostForm(); return false; }
     if (!this.live || !(await this.core.online().catch((): boolean => false))) {
       this.live = false;
-      if (!this.deviceKey.id) { this.panel = 'keys'; return; }
+      if (!this.deviceKey.id) { this.switchPanel('keys'); return false; }
       const ok = await this.ensureHostConnected(!!this.selected, false);
       if (!ok) throw Error(this.issue || 'SSH 连接失败，请检查网络连接');
     }
+    return true;
+  }
+  private async saveClaudeWorkspacePath(raw: string): Promise<boolean> {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      this.claudeWorkspacePath = '';
+      this.workspacePathInput = '';
+      await this.core.save(this.storage('claude-workspace'), '');
+      this.getUIContext().getPromptAction().showToast({ message: '已清除 Claude 工作区路径' });
+      return true;
+    }
+    const normalized = browseRootPath(trimmed);
+    this.claudeWorkspacePath = normalized;
+    this.workspacePathInput = this.displayedPath(normalized, '');
+    await this.core.save(this.storage('claude-workspace'), normalized);
+    this.getUIContext().getPromptAction().showToast({ message: '已绑定 Claude 工作区路径' });
+    return true;
+  }
+  private async openBoundClaudeWorkspace(): Promise<void> {
+    if (!this.claudeWorkspacePath) {
+      this.workspaceBindReturn = 'tools';
+      this.workspacePathInput = '';
+      this.pickingWorkspaceDir = false;
+      this.switchPanel('claudeWorkspace');
+      return;
+    }
+    if (!(await this.ensureRemoteBrowseReady())) return;
+    this.pickingWorkspaceDir = false;
+    this.fileListSource = 'bound';
+    this.fileRoot = this.claudeWorkspacePath;
+    this.filePath = '';
+    this.fileRows = [];
+    this.moreFiles = false;
+    this.fileQuery = '';
+    this.searchNote = '';
+    this.firstFileRow = 0;
+    this.issue = '';
+    this.switchPanel('files');
+    await this.browse('', false, this.claudeWorkspacePath);
+  }
+  private async openWorkspaceDirPicker(): Promise<void> {
+    if (!(await this.ensureRemoteBrowseReady())) return;
+    let initialRoot = CLAUDE_WORKSPACE;
+    const candidate = this.workspacePathInput.trim() || this.claudeWorkspacePath;
+    if (candidate) {
+      try { initialRoot = browseRootPath(candidate); } catch { initialRoot = CLAUDE_WORKSPACE; }
+    }
+    this.pickingWorkspaceDir = true;
+    this.fileListSource = 'pick';
+    this.fileRoot = initialRoot;
+    this.filePath = '';
+    this.fileRows = [];
+    this.moreFiles = false;
+    this.fileQuery = '';
+    this.searchNote = '';
+    this.firstFileRow = 0;
+    this.issue = '';
+    this.switchPanel('files');
+    try {
+      await this.browse('', false, initialRoot);
+    } catch (e) {
+      if (initialRoot !== CLAUDE_WORKSPACE) {
+        try { await this.browse('', false, CLAUDE_WORKSPACE); return; } catch { /* fallback to WORKSPACE */ }
+      }
+      if (initialRoot !== WORKSPACE) {
+        await this.browse('', false, WORKSPACE);
+      } else {
+        throw e as Error;
+      }
+    }
+  }
+  private canGoUpInFileList(): boolean {
+    if (this.filePath) return true;
+    if (!this.pickingWorkspaceDir) return false;
+    const clean = this.fileRoot.replace(/\/+$/, '');
+    const idx = clean.lastIndexOf('/');
+    return idx > 0;
+  }
+  private async goUpInFileList(): Promise<void> {
+    if (this.filePath) {
+      await this.browse(this.filePath.split('/').slice(0, -1).join('/'), false, this.fileRoot);
+      return;
+    }
+    if (this.pickingWorkspaceDir) {
+      const clean = this.fileRoot.replace(/\/+$/, '');
+      const idx = clean.lastIndexOf('/');
+      if (idx > 0) {
+        await this.browse('', false, clean.slice(0, idx));
+      }
+    }
+  }
+  private async confirmPickedWorkspaceDir(): Promise<void> {
+    const chosen = this.filePath ? this.fileRoot.replace(/\/+$/, '') + '/' + this.filePath : this.fileRoot;
+    await this.saveClaudeWorkspacePath(chosen);
+    this.pickingWorkspaceDir = false;
+    if (this.workspaceBindReturn === 'tools') {
+      this.workspaceBindReturn = 'settings';
+      await this.openBoundClaudeWorkspace();
+    } else {
+      this.switchPanel('settings');
+    }
+  }
+  private async openWorkspaceFiles():Promise<void> {
+    if (!(await this.ensureRemoteBrowseReady())) return;
+    this.pickingWorkspaceDir = false;
+    this.fileListSource = 'default';
     try {
       await this.browse('', false, CLAUDE_WORKSPACE);
     } catch (e) {
@@ -2206,7 +2502,8 @@ struct Index {
   }
   private async openRemoteFiles():Promise<void> {
     const preferred = this.core.projectRoot === WORKSPACE ? CLAUDE_WORKSPACE : this.core.projectRoot;
-    const fromFitSheet = !!this.panel && !['manage','files','matches'].includes(this.panel);
+    this.pickingWorkspaceDir = false;
+    this.fileListSource = 'remote';
     this.fileRoot = preferred;
     this.filePath = '';
     this.fileRows = [];
@@ -2215,14 +2512,7 @@ struct Index {
     this.searchNote = '';
     this.firstFileRow = 0;
     this.issue = '';
-    if (fromFitSheet) {
-      this.presentSheet = false;
-      this.panel = 'files';
-      clearTimeout(this.sheetResizeTimer);
-      this.sheetResizeTimer = setTimeout(() => { this.presentSheet = true; }, 60);
-    } else {
-      this.panel = 'files';
-    }
+    this.switchPanel('files');
     try {
       await this.browse('', false, preferred);
     } catch (e) {
@@ -2405,7 +2695,8 @@ struct Index {
     this.risk = false; this.dismiss(); await this.refresh();
   }
   private parentPanel(): string {
-    if (this.panel === 'logs') return 'settings';
+    if (this.panel === 'logs' || this.panel === 'claudeWorkspace') return this.workspaceBindReturn === 'tools' && this.panel === 'claudeWorkspace' ? 'tools' : 'settings';
+    if (this.panel === 'files' && this.pickingWorkspaceDir) return 'claudeWorkspace';
     if (this.panel === 'controls' || this.panel === 'usage') return 'tools';
     return '';
   }
@@ -2456,8 +2747,22 @@ struct Index {
       void this.syncSavedMetadataFromCatalog(list);
     }).catch(() => { /* best-effort background metadata refresh */ });
   }
-  private async manualRefreshConversation(): Promise<void> {
-    if (!this.selected || this.manualRefreshing) return;
+  private async manualRefreshConversation(targetSession?: Session): Promise<void> {
+    const sid = targetSession ? targetSession.id : this.selected;
+    if (!sid || this.manualRefreshing) return;
+    if (targetSession && targetSession.id !== this.selected) {
+      if (this.core.isAttached(targetSession.id) && !this.isTakenOver(targetSession.id)) {
+        await this.switchToAlreadyAttached(targetSession, true);
+        return;
+      }
+      this.openSavedImmediate(targetSession, true);
+      return;
+    }
+    if (this.isTakenOver(sid) || (!this.core.boundTo(sid) && !this.conflict)) {
+      const target = targetSession || this.saved.find((item: Session) => item.id === sid);
+      if (target) this.openSavedImmediate(target, true);
+      return;
+    }
     this.manualRefreshing = true;
     this.issue = '';
     try {
@@ -2467,7 +2772,8 @@ struct Index {
         return;
       }
       if (this.core.boundTo(this.selected)) {
-        await this.refresh(undefined, true);
+        const snap = await this.core.detachPeersForce();
+        await this.refresh(snap, true);
       } else if (this.conflict && this.conflict.session.id === this.selected) {
         const page = await this.core.peekMessages(this.conflict.session.id, this.conflict.session.cwd || WORKSPACE);
         this.applyLivePage(page);
@@ -2476,38 +2782,114 @@ struct Index {
       }
       this.maybeWarmSyncSavedList();
     } catch (e) {
-      this.issue = (e as Error).message || '刷新失败';
+      const msg = (e as Error).message || '刷新失败';
+      if (isPeerDetachedError(msg)) {
+        this.markTakenOver(this.selected);
+      } else {
+        this.issue = msg;
+      }
     } finally {
       this.manualRefreshing = false;
     }
   }
-  private openSavedImmediate(s: Session): void {
-    this.sidebarTarget = undefined;
-    if (this.selected === s.id && (this.ready || this.records.length > 0 || this.conflict?.session.id === s.id)) {
-      const wasInSidebar = this.workspace;
-      this.workspace = false;
-      if (!this.live || (!this.ready && !this.conflict)) {
-        void this.run(() => this.resumeSaved(s, true));
-      } else if (wasInSidebar && this.live && !this.polling && !this.busy) {
-        this.pendingScrollToBottom = true;
-        if (this.core.boundTo(s.id)) {
-          void this.refresh(undefined, true);
-        } else if (this.conflict && this.conflict.session.id === s.id) {
-          void this.pollConflict();
-        }
-      }
+  private async switchToAlreadyAttached(s: Session, forceDetachPeers: boolean = false): Promise<void> {
+    const switched = this.core.switchToAttached(s.id);
+    if (!switched) {
+      this.openSavedImmediate(s, true);
       return;
     }
-    void (async (): Promise<void> => {
-      const hydrated = await this.hydrateFromCache(s, false);
-      if (hydrated) this.workspace = false;
-      await this.run(() => this.resumeSaved(s, false, hydrated));
-    })();
+    this.clearTakenOver(s.id);
+    this.wantAttachedSelected = true;
+    this.conflict = undefined;
+    this.confirmConflictAction = false;
+    this.fileRoot = this.core.projectRoot;
+    this.persistLastSelected(s.id);
+    const hydrated = await this.hydrateFromCache(s, this.selected === s.id);
+    if (!hydrated) {
+      this.selected = s.id;
+      this.titleText = s.summary || '会话';
+      this.records = [];
+      this.sentEchoes = [];
+      this.messages = [];
+      this.liveWorkRow = undefined;
+      this.earlierBoundary = 0;
+      this.earlierError = '';
+      this.firstChatItem = 0;
+      this.overrides = {};
+      this.question = undefined;
+      this.approvals = [];
+      this.screen = {};
+      this.refCache.clear();
+      this.resetFileExistsCache();
+      this.resetNotifyState();
+      this.parsedAttachments.clear();
+      this.lastPersistedOffset = -1;
+      this.reconciledAgentKeys.clear();
+      this.seenSpawnKeys.clear();
+      this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
+      this.draft = this.core.get(this.storage('draft-' + s.id));
+      this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
+      this.updateRows();
+    }
+    this.ready = true;
+    this.workspace = false;
+    this.dismiss();
+    this.syncConnectedSids();
+    this.pendingScrollToBottom = true;
+    if (!this.polling && !this.busy) {
+      if (forceDetachPeers) {
+        const snap = await this.core.detachPeersForce();
+        await this.refresh(snap, true);
+      } else {
+        await this.refresh(undefined, true);
+      }
+    }
+  }
+  private openSavedImmediate(s: Session, forceConnect: boolean = false): void {
+    this.sidebarTarget = undefined;
+    if (this.busy) {
+      if (this.connectingSid === s.id) {
+        if (this.selected === s.id) this.workspace = false;
+        return;
+      }
+      this.pendingOpenRequest = { session: s, forceConnect: forceConnect };
+      this.connectingSid = s.id;
+      return;
+    }
+    if (!forceConnect && this.live && this.core.isAttached(s.id) && !this.isTakenOver(s.id) && this.conflict?.session.id !== s.id) {
+      if (this.selected === s.id && this.core.boundTo(s.id)) {
+        const wasInSidebar = this.workspace;
+        this.workspace = false;
+        this.ready = true;
+        if (wasInSidebar && !this.polling) {
+          this.pendingScrollToBottom = true;
+          void this.refresh(undefined, true);
+        }
+        return;
+      }
+      void this.switchToAlreadyAttached(s, false);
+      return;
+    }
+    this.clearTakenOver(s.id);
+    this.wantAttachedSelected = true;
+    this.connectingSid = s.id;
+    this.persistLastSelected(s.id);
+    void this.run(async () => {
+      try {
+        const keepComposer = this.selected === s.id;
+        const hydrated = await this.hydrateFromCache(s, keepComposer);
+        if (hydrated) this.workspace = false;
+        await this.resumeSaved(s, keepComposer, hydrated);
+      } finally {
+        if (this.connectingSid === s.id) this.connectingSid = '';
+      }
+    });
   }
   private async resumeSaved(s:Session, keepComposer: boolean = false, alreadyHydrated: boolean = false):Promise<void> {
     const hydrated = alreadyHydrated ? (this.selected === s.id && this.records.length > 0) : await this.hydrateFromCache(s, keepComposer);
     if (!(await this.core.online())) {
       this.live=false;
+      this.connectedSids = [];
       if (!this.host.pin || !this.deviceKey.id) throw Error('此主机缺少已保存的配对信息，请在设置中检查设备密钥');
       const ok = await this.ensureHostConnected(hydrated, false);
       if (!ok) throw Error(this.issue || 'SSH 连接失败');
@@ -2516,8 +2898,16 @@ struct Index {
   }
   private async ensureSessionBound(): Promise<boolean> {
     if (this.live && this.core.boundTo(this.selected)) return true;
+    if (this.live && this.core.isAttached(this.selected) && !this.isTakenOver(this.selected)) {
+      this.core.switchToAttached(this.selected);
+      this.syncConnectedSids();
+      this.ready = true;
+      return true;
+    }
     const target = this.conflict?.session || this.saved.find((item: Session) => item.id === this.selected);
     if (!target) throw Error('请先选择或接回会话');
+    this.clearTakenOver(target.id);
+    this.wantAttachedSelected = true;
     await this.resumeSaved(target, true);
     return this.live && this.core.boundTo(this.selected);
   }
@@ -2548,11 +2938,15 @@ struct Index {
     return parts.join(' · ');
   }
   private async closeSaved(s:Session):Promise<void> {
-    if (this.core.sid===s.id) await this.core.detach();
+    await this.core.detachSession(s.id);
+    this.clearTakenOver(s.id);
+    this.syncConnectedSids();
     const next=this.saved.filter((item:Session) => item.id!==s.id);
     await this.core.save(this.storage('sessions'),JSON.stringify(next));
     this.saved=next;
     if (this.selected===s.id) {
+      this.wantAttachedSelected = false;
+      this.persistLastSelected('');
       this.meters=[]; this.ready=false; this.selected=''; this.titleText=''; this.exclusive=false;
       this.conflict=undefined; this.confirmConflictAction=false;
       this.records=[]; this.messages=[]; this.liveWorkRow=undefined; this.queue=[]; this.attachments=[]; this.earlierBoundary=0; this.earlierError=''; this.sentEchoes=[];
@@ -2737,7 +3131,26 @@ struct Index {
       this.loadingEarlier = false;
     }
   }
+  private async openExternalWebUrl(url: string): Promise<void> {
+    const target = url.trim();
+    const ctx = this.core.context as common.UIAbilityContext;
+    try {
+      await ctx.openLink(target, { appLinkingOnly: false });
+      return;
+    } catch {
+      try {
+        await ctx.startAbility({ action: 'ohos.want.action.viewData', uri: target });
+        return;
+      } catch {
+        throw Error('无法打开网址链接，请确认系统浏览器可用');
+      }
+    }
+  }
   private async openMessageLink(url:string,m:Message):Promise<void> {
+    if (/^https?:\/\/\S+$/i.test(url.trim())) {
+      await this.openExternalWebUrl(url);
+      return;
+    }
     const ref=messageFileLink(url,m.cwd || this.core.root,this.core.projectRoot,this.refs(m));
     if (ref) await this.locate(ref);
   }
@@ -2773,8 +3186,18 @@ struct Index {
     }
     const prompt = this.question;
     if (!prompt || !this.exclusive || this.approvals.length || prompt.id !== initial.id) throw Error('当前问题已变化');
-    try { await this.core.answer(prompt, action, this.screen.generation || ''); }
-    finally { await this.refresh(); }
+    let after: ControlData | undefined = undefined;
+    try { after = await this.core.answer(prompt, action, this.screen.generation || ''); }
+    finally { await this.refresh(after); }
+  }
+  private async sendFallbackPromptKey(key: string): Promise<void> {
+    if (!this.exclusive && this.screen.canControl === true) {
+      await this.takeoverQuietPeers();
+    }
+    if (!this.exclusive) throw Error('当前会话正在共享，请先获取控制权');
+    let after: ControlData | undefined = undefined;
+    try { after = await this.core.sendPromptKey(key, this.screen.generation || ''); }
+    finally { await this.refresh(after); }
   }
   private async saveQueue(): Promise<void> {
     await this.core.save(this.storage('queue-' + this.selected),JSON.stringify(this.queue));
@@ -2811,7 +3234,7 @@ struct Index {
       }
     }
     if (/^[!/]/.test(item.text.trimStart()) || item.text !== item.text.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(item.text)) throw Error('这条消息只支持普通排队');
-    if (state.view?.phase === 'approval' || state.view?.phase === 'menu' || (state.promptLines && parseTerminalPromptLines(state.promptLines))) {
+    if (state.view?.phase === 'approval' || state.view?.phase === 'menu' || (state.promptLines && parseTerminalPromptLines(state.promptLines, state.promptStyledLines))) {
       await this.refresh(state);
       throw Error('远端正在等待选择或确认，请先在对话底部处理后再发送');
     }
@@ -2967,6 +3390,35 @@ struct Index {
       this.sentThumbPending.delete(a.path);
     }
   }
+  private resolveMarkdownImage(href: string, cwd: string, root: string): string {
+    const clean = (href || '').trim();
+    if (!clean) return '';
+    const ref = deliveryReference(clean, cwd || this.core.root, root || this.core.projectRoot);
+    if (!ref || !ref.path) return '';
+    const key = 'mdimg:' + (ref.root || root || this.core.root) + ':' + ref.path;
+    const cached = this.sentThumbCache.get(key) || '';
+    if (cached) return cached;
+    if (this.live && !this.sentThumbPending.has(key) && !this.sentThumbFailed.has(key)) {
+      this.sentThumbPending.add(key);
+      void this.loadMarkdownImage(key, ref.path, ref.root || root || this.core.root);
+    }
+    return '';
+  }
+  private async loadMarkdownImage(key: string, relPath: string, rootDir: string): Promise<void> {
+    try {
+      const preview = await this.core.preview(relPath, rootDir);
+      if (preview.image) {
+        this.sentThumbCache.set(key, preview.image);
+        this.sentThumbVersion += 1;
+      } else {
+        this.sentThumbFailed.add(key);
+      }
+    } catch {
+      this.sentThumbFailed.add(key);
+    } finally {
+      this.sentThumbPending.delete(key);
+    }
+  }
   private async removeAttachment(path:string):Promise<void> {
     const removed = this.attachments.find((v:Attachment) => v.path === path);
     this.attachments=this.attachments.filter((v:Attachment) => v.path!==path);
@@ -2985,29 +3437,134 @@ struct Index {
     }
     return true;
   }
-  private async send(): Promise<void> {
+  private removeOptimisticEcho(echoId: string): void {
+    if (!echoId) return;
+    const idx = this.sentEchoes.findIndex((m: Message) => m.id === echoId);
+    if (idx >= 0) {
+      this.sentEchoes.splice(idx, 1);
+      this.updateRows();
+    }
+  }
+  private triggerSend(): void {
     if (!this.draft.trim() && !this.attachments.length) {
       if (this.screen.phase === 'busy') {
-        if (!this.exclusive && this.screen.canControl === true) await this.takeoverQuietPeers();
-        await this.core.control('interrupt');
+        void this.run(async () => {
+          if (!this.exclusive && this.screen.canControl === true) await this.takeoverQuietPeers();
+          await this.core.control('interrupt');
+        });
       }
       return;
     }
-    const payload=messageWithAttachments(this.draft,this.attachments);
-    validateMessage(payload);
-    if (!this.live || !this.core.boundTo(this.selected)) {
-      const ok = await this.ensureSessionBound();
-      if (!ok) throw Error(this.conflict ? '远端存在未处理的冲突进程，请先在上方卡片确认清理，草稿已保留' : '当前会话尚未接回，草稿已保留');
+    const targetSid = this.selected;
+    if (!targetSid) return;
+    const prevDraft = this.draft;
+    const prevAttachments = this.attachments.slice();
+    const payload = messageWithAttachments(prevDraft, prevAttachments);
+    try {
+      validateMessage(payload);
+    } catch (e) {
+      this.issue = (e as Error).message || String(e);
+      return;
     }
+    this.issue = '';
+    const isSlash = payload.trimStart().startsWith('/');
+    const echoId = isSlash ? '' : 'sent-' + util.generateRandomUUID();
+    const offset = this.core.cursor;
+    // 0ms 乐观发出：立刻清空输入框并上屏用户气泡，后台异步完成连接/接管/投递。
+    this.attachments = [];
+    this.draft = '';
+    void this.saveAttachments();
+    void this.core.save(this.storage('draft-' + targetSid), '');
+    if (echoId) {
+      this.sentEchoes.push({
+        id: echoId,
+        kind: 'user',
+        text: payload.replace(/\r\n?/g, '\n'),
+        logOffset: offset,
+      });
+      this.updateRows();
+      this.scrollToLatest(false);
+    }
+    this.sendChain = this.sendChain.then(async () => {
+      try {
+        await this.deliverOptimisticMessage(targetSid, payload, echoId);
+      } catch (e) {
+        const msg = (e as Error).message || String(e);
+        appLog.error('Send', 'Optimistic delivery failed: ' + msg);
+        if (this.selected === targetSid) {
+          this.removeOptimisticEcho(echoId);
+          if (!this.draft && !this.attachments.length) {
+            this.draft = prevDraft;
+            this.attachments = prevAttachments;
+            void this.saveAttachments();
+            void this.core.save(this.storage('draft-' + targetSid), prevDraft);
+          }
+          if (isPeerDetachedError(msg)) {
+            this.markTakenOver(targetSid);
+          } else {
+            this.issue = msg;
+          }
+        }
+      }
+    });
+  }
+  private async deliverOptimisticMessage(
+    targetSid: string,
+    payload: string,
+    echoId: string,
+  ): Promise<void> {
+    if (this.polling) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          if (this.idleCallback === finish) this.idleCallback = undefined;
+          resolve();
+        };
+        this.idleCallback = finish;
+        setTimeout(finish, 1800);
+      });
+    }
+    if (this.selected !== targetSid) return;
+    if (!this.live || !this.core.boundTo(targetSid)) {
+      const ok = await this.ensureSessionBound();
+      if (!ok) {
+        throw Error(this.conflict ? '远端存在未处理的冲突进程，请先在上方卡片确认清理，草稿已恢复' : '当前会话尚未接回，草稿已恢复');
+      }
+    }
+    if (this.selected !== targetSid) return;
     if (!this.exclusive && this.screen.canControl === true) {
       await this.takeoverQuietPeers();
     }
-    if (this.queue.length > 0 || !await this.sendVisible(payload)) {
+    if (this.selected !== targetSid) return;
+    if (this.queue.length > 0) {
+      this.removeOptimisticEcho(echoId);
       this.queue = this.queue.concat([newItem(payload)]);
       await this.saveQueue();
+      return;
     }
-    this.attachments=[]; await this.saveAttachments();
-    this.draft = ''; await this.core.save(this.storage('draft-' + this.selected), '');
+    const fastIdle = this.exclusive
+      && this.screen.phase === 'idle'
+      && !this.screen.openMenuField
+      && !this.approvals.length
+      && !this.question
+      && !this.screen.pendingApprovalCount
+      && (Date.now() - this.lastControlAt) < 2500;
+    const sent = await this.core.send(payload, undefined, fastIdle);
+    if (this.selected !== targetSid) return;
+    if (!sent) {
+      this.removeOptimisticEcho(echoId);
+      this.queue = this.queue.concat([newItem(payload)]);
+      await this.saveQueue();
+      return;
+    }
+    this.lastControlAt = 0;
+    setTimeout(() => {
+      if (this.selected === targetSid && this.live && !this.polling) {
+        void this.refresh();
+      }
+    }, 180);
   }
   @Builder
   attachmentLink(a:Attachment, displayName?:string) {
@@ -3179,15 +3736,15 @@ struct Index {
   @Builder
   savedSessionMenu(s:Session) {
     Column() {
-      ForEach([this.ready && this.selected===s.id ? '进入会话' : '恢复会话','关闭会话'],(label:string,index:number) => {
+      ForEach([this.isSessionConnected(s.id) ? '进入会话' : '恢复会话','关闭会话'],(label:string,index:number) => {
         if (index===1) { Divider().margin({left:12,right:12}).color($r('sys.color.comp_divider')) }
         Button({type:ButtonType.Normal}) {
           Text(label).fontSize(15).fontColor($r('sys.color.font_primary'))
         }.width('100%').height(44).padding(0).backgroundColor(Color.Transparent)
          .onClick(() => {
            this.sidebarTarget=undefined;
-           if (index===0 && this.ready && this.selected===s.id) this.workspace=false;
-           else this.run(() => index===0 ? this.resumeSaved(s) : this.closeSaved(s));
+           if (index===0) this.openSavedImmediate(s, !this.isSessionConnected(s.id));
+           else this.run(() => this.closeSaved(s));
          })
       })
     }.id('savedSessionMenu').width(148).padding({top:4,bottom:4})
@@ -3234,7 +3791,31 @@ struct Index {
               Row({space:4}) {
                 Text(s.summary || s.id).layoutWeight(1).maxLines(this.isCompactLandscape() ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
                   .fontSize(this.isCompactLandscape() ? 14 : 16).fontWeight(FontWeight.Medium)
-                ConnectionLabel({online:this.ready && this.selected === s.id,label:this.ready && this.selected === s.id ? '已连接' : '待恢复',labelSize:this.isCompactLandscape() ? 10 : 11,marker:'sessionOnlineDot'})
+                if (this.isSessionConnected(s.id)) {
+                  ConnectionLabel({online:true,label:'已连接',labelSize:this.isCompactLandscape() ? 10 : 11,marker:'sessionOnlineDot'})
+                } else if (this.connectingSid === s.id) {
+                  Text('连接中…').fontSize(this.isCompactLandscape() ? 10 : 11).fontColor($r('sys.color.font_secondary'))
+                } else if (this.isTakenOver(s.id)) {
+                  Text('其他设备接管').fontSize(this.isCompactLandscape() ? 10 : 11).fontColor(ACCENT_ORANGE)
+                }
+                Button({type:ButtonType.Circle}) {
+                  if (this.connectingSid === s.id) {
+                    LoadingProgress().width(14).height(14).color($r('app.color.conversation_link'))
+                  } else {
+                    SymbolGlyph(this.isSessionConnected(s.id) ? $r('sys.symbol.arrow_clockwise') : $r('sys.symbol.link'))
+                      .fontSize(this.isCompactLandscape() ? 13 : 14)
+                      .fontColor([this.isSessionConnected(s.id) ? $r('sys.color.font_secondary') : $r('app.color.conversation_link')])
+                  }
+                }.width(this.isCompactLandscape() ? 28 : 30).height(this.isCompactLandscape() ? 28 : 30).padding(0)
+                  .backgroundColor(Color.Transparent)
+                  .accessibilityText(this.isSessionConnected(s.id) ? '刷新会话' : '重新连接')
+                  .onClick(() => {
+                    if (this.isSessionConnected(s.id)) {
+                      void this.manualRefreshConversation(s);
+                    } else {
+                      this.openSavedImmediate(s, true);
+                    }
+                  })
                 Button({type:ButtonType.Circle}) {
                   Row({space:2.5}) {
                     Circle().width(3).height(3).fill($r('sys.color.font_secondary'))
@@ -3243,10 +3824,10 @@ struct Index {
                   }
                 }.width(this.isCompactLandscape() ? 28 : 34).height(this.isCompactLandscape() ? 28 : 34).padding(0)
                   .backgroundColor(Color.Transparent)
-                  .id(this.ready && this.selected===s.id ? 'activeSidebarActions' : ('sidebarActions-' + s.id))
+                  .id(this.isSessionConnected(s.id) && this.selected===s.id ? 'activeSidebarActions' : ('sidebarActions-' + s.id))
                   .accessibilityText('会话操作')
                   .bindMenu([
-                    { value: this.ready && this.selected === s.id ? '进入会话' : '恢复会话', action: () => { this.openSavedImmediate(s); } },
+                    { value: this.isSessionConnected(s.id) ? '进入会话' : '恢复会话', action: () => { this.openSavedImmediate(s, !this.isSessionConnected(s.id)); } },
                     { value: '关闭会话', action: () => { this.run(() => this.closeSaved(s)); } }
                   ])
               }.width('100%').alignItems(VerticalAlign.Center)
@@ -3259,7 +3840,7 @@ struct Index {
             .backgroundColor(this.selected === s.id ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
             .id('savedRow-'+s.id).onClick(() => { this.openSavedImmediate(s); })
           }
-        },(s: Session) => s.id)
+        },(s: Session) => s.id + ':' + (this.isSessionConnected(s.id) ? '1' : '0') + ':' + (this.connectingSid === s.id ? '1' : '0') + ':' + (this.isTakenOver(s.id) ? '1' : '0') + ':' + (this.selected === s.id ? '1' : '0') + ':' + (s.summary || ''))
         if (!this.saved.length) { ListItem() {
           Text('还没有会话').width('100%').textAlign(TextAlign.Center).fontSize(this.isCompactLandscape() ? 13 : 14).fontColor($r('sys.color.font_secondary')).padding(this.isCompactLandscape() ? 14 : 20)
         } }
@@ -3332,8 +3913,73 @@ struct Index {
     return this.choiceOptions(q).some((o: Option) => !!(o.description && o.description.trim().length > 0));
   }
   private activeTabIndex(q: Question): number {
+    if (q.activeTabIndex !== undefined && q.activeTabIndex >= 0) return q.activeTabIndex;
     if (!q.tabs || !q.tabs.length) return -1;
     return q.tabs.findIndex((t: Tab) => t.active);
+  }
+  private isLastPromptPage(q: Question): boolean {
+    if (!q.tabs || q.tabs.length <= 1) return true;
+    if (q.isSubmitTab) return true;
+    const idx = this.activeTabIndex(q);
+    return idx >= 0 && idx >= q.tabs.length - 1;
+  }
+  private submitQuestionPrimary(q: Question): void {
+    const freeOpts = this.freeTextOptions(q);
+    if (this.answerDraft.trim().length > 0 && freeOpts.length > 0) {
+      void this.run(() => this.respond({ type: 'text', index: freeOpts[0].index, text: this.answerDraft }));
+      return;
+    }
+    const subOpts = this.submitOptions(q);
+    if (subOpts.length > 0) {
+      void this.run(() => this.respond({ type: 'submit', index: subOpts[0].index }));
+      return;
+    }
+    if (q.multiSelect || q.isSubmitTab) {
+      void this.run(() => this.respond({ type: 'submit' }));
+      return;
+    }
+    if (!this.isLastPromptPage(q)) {
+      void this.run(() => this.respond({ type: 'nextTab' }));
+      return;
+    }
+    void this.run(() => this.respond({ type: 'select', index: Math.max(0, q.selectedIndex) }));
+  }
+  @Builder
+  fallbackPromptCard() {
+    Column({space:10}) {
+      Row({space:8}) {
+        Text('待处理')
+          .fontSize(11).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+          .padding({left:8,right:8,top:3,bottom:3}).borderRadius(999)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+        Text('远端终端正在等待选择或确认')
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('sys.color.font_primary')).layoutWeight(1)
+      }.width('100%').alignItems(VerticalAlign.Center)
+      if (this.unparsedPromptLines.length > 0) {
+        Text(this.unparsedPromptLines.join('\n'))
+          .fontSize(12).lineHeight(18).fontFamily('monospace')
+          .fontColor($r('sys.color.font_secondary'))
+          .width('100%').padding(8).borderRadius(8)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .maxLines(8).textOverflow({overflow: TextOverflow.Ellipsis})
+      }
+      Row({space:10}) {
+        Button('跳过', {type: ButtonType.Normal})
+          .layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_primary')).borderRadius(10)
+          .onClick(() => this.run(() => this.sendFallbackPromptKey('\x1b')))
+        Button('刷新', {type: ButtonType.Normal})
+          .layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_primary')).borderRadius(10)
+          .onClick(() => this.run(() => this.refresh()))
+        Button('确认', {type: ButtonType.Normal})
+          .layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
+          .onClick(() => this.run(() => this.sendFallbackPromptKey('\r')))
+      }.width('100%')
+    }.id('fallbackPromptCard').width('100%').alignItems(HorizontalAlign.Start).padding(12)
+      .borderRadius(14).backgroundColor($r('sys.color.comp_background_tertiary'))
+      .enabled((this.exclusive || this.screen.canControl === true) && !this.busy)
   }
   @Builder
   questionCard(q: Question) {
@@ -3348,8 +3994,28 @@ struct Index {
         }
         if (q.tabs && q.tabs.length > 1) {
           Blank()
-          Text('第 ' + String(Math.max(1, this.activeTabIndex(q) + 1)) + ' / ' + String(q.tabs.length) + ' 题')
-            .fontSize(11).fontColor($r('sys.color.font_secondary'))
+          Row({space:4}) {
+            Button({type: ButtonType.Circle}) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(13).fontWeight(FontWeight.Medium)
+                .fontColor([this.activeTabIndex(q) > 0 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
+            }.id('promptPrevTab').width(28).height(28).padding(0)
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .enabled(this.activeTabIndex(q) > 0)
+              .accessibilityText('上一题')
+              .onClick(() => this.run(() => this.respond({type:'prevTab'})))
+            Text(String(Math.max(1, this.activeTabIndex(q) + 1)) + ' / ' + String(q.tabs.length))
+              .fontSize(11.5).fontColor($r('sys.color.font_secondary')).padding({left:2,right:2})
+            Button({type: ButtonType.Circle}) {
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(13).fontWeight(FontWeight.Medium)
+                .fontColor([this.activeTabIndex(q) < q.tabs.length - 1 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
+            }.id('promptNextTab').width(28).height(28).padding(0)
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .enabled(this.activeTabIndex(q) < q.tabs.length - 1)
+              .accessibilityText('下一题')
+              .onClick(() => this.run(() => this.respond({type:'nextTab'})))
+          }.alignItems(VerticalAlign.Center)
         }
       }.width('100%').alignItems(VerticalAlign.Center)
       if (q.tabs && q.tabs.length > 1) {
@@ -3366,10 +4032,15 @@ struct Index {
                   .fontSize(this.isCompactLandscape() ? 11 : 12)
                   .fontWeight(tab.active ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(tab.active ? '#FFFFFF' : $r('sys.color.font_secondary'))
-              }.padding({left:9,right:9,top:4,bottom:4})
+              }.padding({left:10,right:10,top:5,bottom:5})
                 .borderRadius(999)
                 .backgroundColor(tab.active ? ACCENT_BRAND : $r('sys.color.comp_background_primary'))
                 .alignItems(VerticalAlign.Center)
+                .onClick(() => {
+                  if (!tab.active) {
+                    void this.run(() => this.respond({ type: 'gotoTab', index: idx }));
+                  }
+                })
             }, (tab: Tab, idx: number) => q.signature + ':tab:' + idx + ':' + tab.label + ':' + String(tab.done) + ':' + String(tab.active))
           }
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
@@ -3494,66 +4165,47 @@ struct Index {
           }.width('100%')
         }
       }
+      // Type something 单独一行（全宽输入框，支持软键盘回车直接提交，也可由底部下一步/提交按钮提交）
       ForEach(this.freeTextOptions(q), (o: Option) => {
-        Row({space:8}) {
-          TextInput({text: this.answerDraft, placeholder: o.label})
-            .layoutWeight(1).height(38).fontSize(14)
+        Row() {
+          TextInput({text: this.answerDraft, placeholder: o.label || 'Type something...'})
+            .id('promptFreeTextInput')
+            .width('100%')
+            .height(this.isCompactLandscape() ? 36 : 40)
+            .fontSize(14)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .borderRadius(10)
+            .enterKeyType(EnterKeyType.Send)
             .onChange((value: string) => { this.answerDraft = value; })
-          Button('提交')
-            .height(38).fontSize(14).fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
-            .onClick(() => this.run(() => this.respond({type:'text', index:o.index, text:this.answerDraft})))
-        }.width('100%').alignItems(VerticalAlign.Center)
+            .onSubmit(() => {
+              if (this.answerDraft.trim().length > 0) {
+                void this.run(() => this.respond({type:'text', index:o.index, text:this.answerDraft}));
+              }
+            })
+        }.width('100%')
       }, (o: Option) => q.signature + ':free:' + o.index)
-      if (!extractYesNoPair(q, this.choiceOptions(q)) && (this.submitOptions(q).length > 0 || (q.multiSelect && !this.submitOptions(q).length) || q.canCancel)) {
+      // 跳过 + 下一步（最后一页为“提交”）两个按钮单独一行，且等宽
+      if (!extractYesNoPair(q, this.choiceOptions(q))) {
         Row({space:10}) {
-          if (q.canCancel) {
-            Button('取消', {type: ButtonType.Normal})
-              .layoutWeight(this.submitOptions(q).length > 0 || q.multiSelect ? 1 : 0)
-              .height(38).fontSize(14).padding({left:18,right:18})
-              .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_primary')).borderRadius(10)
-              .onClick(() => this.run(() => this.respond({type:'cancel'})))
-          }
-          ForEach(this.submitOptions(q), (o: Option) => {
-            Button(o.label || '提交选择', {type: ButtonType.Normal}).layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
-              .onClick(() => this.run(() => this.respond({type:'submit', index:o.index})))
-          }, (o: Option) => q.signature + ':sub:' + o.index)
-          if (q.multiSelect && !this.submitOptions(q).length) {
-            Button('提交选择', {type: ButtonType.Normal}).layoutWeight(1).height(38).fontSize(14).fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF').backgroundColor(ACCENT_BRAND).borderRadius(10)
-              .onClick(() => this.run(() => this.respond({type:'submit'})))
-          }
-        }.width('100%').padding({left:6, right:6})
-      }
-      if (q.tabs && q.tabs.length > 1) {
-        Row({space:18}) {
-          Button({type: ButtonType.Circle}) {
-            SymbolGlyph($r('sys.symbol.chevron_left'))
-              .fontSize(16).fontWeight(FontWeight.Medium)
-              .fontColor([this.activeTabIndex(q) > 0 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
-          }.id('promptPrevTab').width(36).height(36).padding(0)
+          Button('跳过', {type: ButtonType.Normal})
+            .id('promptSkipButton')
+            .layoutWeight(1)
+            .height(this.isCompactLandscape() ? 36 : 40)
+            .fontSize(14).fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
             .backgroundColor($r('sys.color.comp_background_primary'))
-            .enabled(this.activeTabIndex(q) > 0)
-            .accessibilityText('上一题')
-            .onClick(() => this.run(() => this.respond({type:'prevTab'})))
-          Row({space:5}) {
-            ForEach(q.tabs, (tab: Tab, idx: number) => {
-              Circle()
-                .width(tab.active ? 7 : 5)
-                .height(tab.active ? 7 : 5)
-                .fill(tab.active ? ACCENT_BRAND : (tab.done ? '#34986B' : $r('sys.color.comp_divider')))
-            }, (tab: Tab, idx: number) => q.signature + ':pager:' + idx + ':' + String(tab.active) + ':' + String(tab.done))
-          }.alignItems(VerticalAlign.Center)
-          Button({type: ButtonType.Circle}) {
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(16).fontWeight(FontWeight.Medium)
-              .fontColor([this.activeTabIndex(q) < q.tabs.length - 1 ? $r('sys.color.font_primary') : $r('sys.color.font_tertiary')])
-          }.id('promptNextTab').width(36).height(36).padding(0)
-            .backgroundColor($r('sys.color.comp_background_primary'))
-            .enabled(this.activeTabIndex(q) < q.tabs.length - 1)
-            .accessibilityText('下一题')
-            .onClick(() => this.run(() => this.respond({type:'nextTab'})))
-        }.width('100%').justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center).padding({top:2})
+            .borderRadius(10)
+            .onClick(() => this.run(() => this.respond({type: this.isLastPromptPage(q) ? 'cancel' : 'skip'})))
+          Button(this.isLastPromptPage(q) ? '提交' : '下一步', {type: ButtonType.Normal})
+            .id('promptPrimaryButton')
+            .layoutWeight(1)
+            .height(this.isCompactLandscape() ? 36 : 40)
+            .fontSize(14).fontWeight(FontWeight.Medium)
+            .fontColor('#FFFFFF')
+            .backgroundColor(ACCENT_BRAND)
+            .borderRadius(10)
+            .onClick(() => { this.submitQuestionPrimary(q); })
+        }.width('100%')
       }
     }.id('questionPromptCard').width('100%').alignItems(HorizontalAlign.Start).padding(12)
       .borderRadius(14).backgroundColor($r('sys.color.comp_background_tertiary'))
@@ -3566,8 +4218,15 @@ struct Index {
         if (this.effWidthVp() < 600 || !this.rail) { this.sideButton() }
         Column({space:2}) {
           Text(this.titleText || 'Claude Remote').fontSize(this.isCompactLandscape() ? 15 : 17).fontWeight(FontWeight.Bold).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-          ConnectionLabel({online:this.live,label:this.headerStatusLabel(),prefix:this.host.name ? this.host.name + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'headerOnlineDot'})
+          ConnectionLabel({online:this.live && (!this.selected || this.isSessionConnected(this.selected)),label:this.headerStatusLabel(),prefix:this.host.name ? this.host.name + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'headerOnlineDot'})
             .onClick(() => {
+              if (this.selected && !this.isSessionConnected(this.selected) && this.connectingSid !== this.selected) {
+                const cur = this.saved.find((item: Session) => item.id === this.selected);
+                if (cur) {
+                  this.openSavedImmediate(cur, true);
+                  return;
+                }
+              }
               if (!this.live && !this.connecting && this.host.pin && this.deviceKey.id) {
                 this.manualDisconnect = false;
                 this.reconnectAttempt = 0;
@@ -3649,7 +4308,7 @@ struct Index {
                     .accessibilityText(m.text + (m.expanded ? '，点击收起工作明细' : '，点击展开工作明细'))
                     .onClick(() => { if (m.turnId) this.overrides[m.turnId] = !m.expanded; this.updateRows(); })
                 } else if (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result') {
-                  WorkStepCard({ item: m, compact: this.isCompactLandscape() })
+                  WorkStepCard({ item: m, compact: this.isCompactLandscape(), wide: this.effWidthVp() >= 600 })
                 } else if (m.kind === 'assistant' && m.inProcess) {
                   Column({ space: 4 }) {
                     if (m.text) {
@@ -3659,8 +4318,10 @@ struct Index {
                         root:this.core.projectRoot,
                         bodySize:Math.max(12, this.chatBodySize() - 2),
                         linkVersion:this.fileExistsVersion,
+                        imageVersion:this.sentThumbVersion,
                         canLink:(href:string):boolean => this.isMessageHrefExisting(href,m),
-                        openLink:(href:string) => this.run(() => this.openMessageLink(href,m))
+                        openLink:(href:string) => this.run(() => this.openMessageLink(href,m)),
+                        resolveImage:(href:string):string => this.resolveMarkdownImage(href, m.cwd || this.core.root, this.core.projectRoot)
                       })
                     }
                   }.width('100%').alignItems(HorizontalAlign.Start)
@@ -3677,8 +4338,10 @@ struct Index {
                     root:this.core.projectRoot,
                     bodySize:this.chatBodySize(),
                     linkVersion:this.fileExistsVersion,
+                    imageVersion:this.sentThumbVersion,
                     canLink:(href:string):boolean => this.isMessageHrefExisting(href,m),
-                    openLink:(href:string) => this.run(() => this.openMessageLink(href,m))
+                    openLink:(href:string) => this.run(() => this.openMessageLink(href,m)),
+                    resolveImage:(href:string):string => this.resolveMarkdownImage(href, m.cwd || this.core.root, this.core.projectRoot)
                   })
                 } else if (this.bodyOf(m).body) {
                   Text(this.bodyOf(m).body).copyOption(CopyOptions.InApp).fontSize(this.chatBodySize()).lineHeight(this.chatLineHeight()).padding(m.kind === 'user' ? (this.isCompactLandscape() ? 9 : 12) : 0)
@@ -3704,13 +4367,39 @@ struct Index {
                   },(ref:FileRef) => (ref.root || '') + '/' + ref.path + ':' + (ref.line || 0))
                 }
                 }
-                if (m.turnStats) {
-                  Text(formatTurnStatsText(m.turnStats))
-                    .id('turnStatsFooter')
-                    .fontSize(this.isCompactLandscape() ? 11 : 12)
-                    .fontColor($r('sys.color.font_secondary'))
-                    .padding({top:6})
-                    .width('100%')
+                if (m.turnStats || (m.kind === 'assistant' && !m.inProcess && m.text.trim().length > 0)) {
+                  Column({space:0}) {
+                    Divider().color($r('sys.color.comp_divider')).strokeWidth(0.5).margin({top:10,bottom:6})
+                    Row({space:8}) {
+                      if (m.kind === 'assistant' && m.text.trim().length > 0) {
+                        Button({type: ButtonType.Normal}) {
+                          SymbolGlyph(this.copiedReplyId === m.id ? $r('sys.symbol.checkmark') : $r('sys.symbol.doc_text_on_doc_text'))
+                            .fontSize(14)
+                            .fontColor([this.copiedReplyId === m.id ? '#2A8668' : $r('sys.color.font_secondary')])
+                        }.id('copyReplyBtn-' + m.id)
+                          .width(24).height(24).padding(0).borderRadius(6)
+                          .backgroundColor(Color.Transparent)
+                          .accessibilityText('复制回复')
+                          .onClick(() => {
+                            const replyId = m.id;
+                            const replyText = m.text;
+                            void pasteboard.getSystemPasteboard().setData(
+                              pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, replyText)
+                            ).then(() => {
+                              this.copiedReplyId = replyId;
+                              setTimeout(() => { if (this.copiedReplyId === replyId) this.copiedReplyId = ''; }, 1600);
+                            }).catch(() => {});
+                          })
+                      }
+                      if (m.turnStats) {
+                        Text(formatTurnStatsText(m.turnStats))
+                          .id('turnStatsFooter')
+                          .fontSize(this.isCompactLandscape() ? 11 : 12)
+                          .fontColor($r('sys.color.font_secondary'))
+                          .layoutWeight(1)
+                      }
+                    }.width('100%').alignItems(VerticalAlign.Center)
+                  }.width('100%')
                 }
               }.width('100%').alignItems(m.kind === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
                 .padding({
@@ -3719,7 +4408,7 @@ struct Index {
                   bottom: (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result' || m.inProcess) ? 2 : 6
                 })
             }
-          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + (m.kind === 'user' && this.bodyOf(m).files.length > 0 ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : ''))
+          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + ((m.kind === 'user' && this.bodyOf(m).files.length > 0) || (m.kind === 'assistant' && m.text.includes('![')) ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : '') + (this.effWidthVp() >= 600 ? ':W' : ':N'))
           if (this.liveWorkRow) {
             ListItem() {
               Column() {
@@ -3802,6 +4491,8 @@ struct Index {
           } }
           if (this.question && !this.approvals.length) { ListItem() {
             Column() { this.questionCard(this.question) }.width('100%').padding({right:16,top:6,bottom:6})
+          } } else if (!this.question && !this.approvals.length && !this.screen.openMenuField && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) { ListItem() {
+            Column() { this.fallbackPromptCard() }.width('100%').padding({right:16,top:6,bottom:6})
           } }
           ForEach(this.queue.filter((v:QueuedItem) => !v.guide),(item: QueuedItem) => { ListItem() {
             Row({space:8}) {
@@ -3883,16 +4574,29 @@ struct Index {
         }.layoutWeight(1).width('100%')
         if (this.conflict && this.selected === this.conflict.session.id) {
           this.conflictCard(this.conflict)
+        } else if (this.selected && this.isTakenOver(this.selected) && !this.isSessionConnected(this.selected)) {
+          Row({space:8}) {
+            Text('该会话已在其他设备接管，本端已自动离线')
+              .fontSize(12).fontColor(ACCENT_ORANGE).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            Button(this.connectingSid === this.selected ? '连接中…' : '重新连接').fontSize(12).height(30).padding({left:10,right:10})
+              .fontColor($r('sys.color.comp_background_primary')).backgroundColor($r('app.color.conversation_link'))
+              .enabled(this.connectingSid !== this.selected)
+              .onClick(() => {
+                const cur = this.saved.find((item: Session) => item.id === this.selected);
+                if (cur) this.openSavedImmediate(cur, true);
+              })
+          }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2}).alignItems(VerticalAlign.Center)
         } else if (this.ready && !this.exclusive && (this.screen.attachedClients || 0) > 1) {
           Row({space:8}) {
-            Text(this.screen.canControl === true ? '另一台设备已静默，可一键独占控制' : '另一台设备正在活跃输入，请稍候')
+            Text('另一台设备同时在线，点击可立即独占接管')
               .fontSize(12).fontColor($r('sys.color.font_secondary')).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-            if (this.screen.canControl === true) {
-              Button('独占接管').fontSize(12).height(30).padding({left:10,right:10})
-                .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
-                .enabled(!this.busy).onClick(() => this.run(() => this.takeoverQuietPeers()))
-            }
-          }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2})
+            Button('独占接管').fontSize(12).height(30).padding({left:10,right:10})
+              .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
+              .enabled(!this.busy).onClick(() => this.run(async () => {
+                const taken = await this.core.detachPeersForce();
+                await this.refresh(taken);
+              }))
+          }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2}).alignItems(VerticalAlign.Center)
         }
         if (this.uploading) {
           Row({space:8}) {
@@ -3936,9 +4640,9 @@ struct Index {
             }
           }.id('composerSend').width(this.isCompactLandscape() ? 36 : 40).height(this.isCompactLandscape() ? 36 : 40)
             .padding(0).backgroundColor(Color.Transparent)
-            .enabled(!!this.selected && !this.busy && (this.draft.trim().length>0 || this.attachments.length>0 || (this.ready && (this.exclusive || this.screen.canControl === true) && this.screen.phase==='busy')))
+            .enabled(!!this.selected && (this.draft.trim().length>0 || this.attachments.length>0 || (!this.busy && this.ready && (this.exclusive || this.screen.canControl === true) && this.screen.phase==='busy')))
             .accessibilityText(this.screen.phase === 'busy' && !this.draft && !this.attachments.length ? '停止生成' : '发送消息')
-            .onClick(() => this.run(() => this.send()))
+            .onClick(() => { this.triggerSend(); })
         }.id('conversationComposer').padding({top:2,bottom:2,left:4,right:4}).alignItems(VerticalAlign.Center)
         .margin({left:8+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:8+this.edgeRight,top:this.bottomBarGap(),bottom:this.bottomBarGap()})
         .borderRadius(this.isCompactLandscape() ? 21 : 25).backgroundColor($r('sys.color.comp_background_primary'))
@@ -3961,7 +4665,8 @@ struct Index {
     }.layoutWeight(1).height('100%').padding({bottom:this.edgeBottom}).backgroundColor($r('app.color.conversation_surface'))
   }
   private head(): string {
-    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','controls':'会话控制','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','choices':'选择选项','attachment':'附件','settings':'设置','logs':'运行日志','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
+    if (this.panel === 'files' && this.pickingWorkspaceDir) return '选择工作区目录';
+    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','controls':'会话控制','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','choices':'选择选项','attachment':'附件','settings':'设置','claudeWorkspace':'Claude 工作区路径','logs':'运行日志','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
     return labels[this.panel] || '';
   }
   @Builder
@@ -3986,6 +4691,7 @@ struct Index {
         if (value) {
           Text(value).fontSize(this.isCompactLandscape() ? 12 : 14).fontColor($r('sys.color.font_secondary'))
             .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            .constraintSize({maxWidth: this.isCompactLandscape() ? 140 : 170})
         }
         if (arrow === 'right') {
           SymbolGlyph($r('sys.symbol.chevron_right'))
@@ -4061,6 +4767,24 @@ struct Index {
             }.id('settingKeys').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16}).onClick(() => { this.panel='keys'; })
             Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
             Row({space:12}) {
+              SymbolGlyph($r('sys.symbol.folder')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
+              Column({space:2}) {
+                Text('Claude 工作区路径').fontSize(16)
+                Text(this.claudeWorkspacePath ? this.displayedPath(this.claudeWorkspacePath, '') : '未绑定 · 可在会话 + 中快速打开')
+                  .fontSize(12).fontColor($r('sys.color.font_secondary'))
+                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(15).fontColor([$r('sys.color.font_secondary')])
+            }.id('settingClaudeWorkspace').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16})
+              .onClick(() => {
+                this.workspaceBindReturn = 'settings';
+                this.workspacePathInput = this.claudeWorkspacePath ? this.displayedPath(this.claudeWorkspacePath, '') : '';
+                this.pickingWorkspaceDir = false;
+                this.panel = 'claudeWorkspace';
+                this.issue = '';
+              })
+            Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
+            Row({space:12}) {
               SymbolGlyph($r('sys.symbol.list_bullet')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
               Text('完成后折叠工作过程').layoutWeight(1).fontSize(16).padding({top:8,bottom:8})
               Toggle({type:ToggleType.Switch,isOn:this.foldWork}).onChange((v:boolean) => { this.foldWork=v; this.core.save('foldWork',v ? 'on' : 'off'); this.updateRows(); })
@@ -4082,6 +4806,35 @@ struct Index {
             }.id('settingCacheStats').width('100%').constraintSize({minHeight:50}).padding({left:16,right:16})
           }.width('100%').borderRadius(16).backgroundColor($r('sys.color.comp_background_tertiary')).clip(true)
         }
+      } else if (this.panel === 'claudeWorkspace') {
+        Text('绑定远端 Claude 工作区路径后，点击会话中的「+ → 选择工作区」可直接打开该目录。')
+          .fontSize(13).fontColor($r('sys.color.font_secondary')).width('100%')
+        TextInput({ text: this.workspacePathInput, placeholder: '/workspace/claude' })
+          .id('claudeWorkspaceInput')
+          .onChange((v: string) => { this.workspacePathInput = v; })
+        this.primary('浏览远端目录并选择', () => this.run(() => this.openWorkspaceDirPicker()))
+        Row({ space: 10 }) {
+          Button('保存路径', { type: ButtonType.Normal })
+            .layoutWeight(1).height(44).fontSize(15).borderRadius(12)
+            .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_tertiary'))
+            .onClick(() => this.run(async () => {
+              await this.saveClaudeWorkspacePath(this.workspacePathInput);
+              if (this.workspaceBindReturn === 'tools' && this.claudeWorkspacePath) {
+                this.workspaceBindReturn = 'settings';
+                await this.openBoundClaudeWorkspace();
+              } else {
+                this.switchPanel('settings');
+              }
+            }))
+          if (this.claudeWorkspacePath) {
+            Button('清除绑定', { type: ButtonType.Normal })
+              .height(44).padding({ left: 16, right: 16 }).fontSize(15).borderRadius(12)
+              .fontColor(ACCENT_ORANGE).backgroundColor($r('sys.color.comp_background_tertiary'))
+              .onClick(() => this.run(async () => {
+                await this.saveClaudeWorkspacePath('');
+              }))
+          }
+        }.width('100%')
       } else if (this.panel === 'forget') {
         Text('移除 ' + this.host.name + ' 的主机配置和信任指纹？服务器上的公钥与会话将保留。')
         this.primary('移除本机记录', () => this.run(async () => {
@@ -4204,6 +4957,17 @@ struct Index {
               .onClick(() => this.run(() => this.addAttachments(i===0)))
           })
         }.width('100%')
+        this.toolRow('选择工作区', this.claudeWorkspacePath ? this.displayedPath(this.claudeWorkspacePath, '') : '去绑定', 'right', () => {
+          if (!this.claudeWorkspacePath) {
+            this.workspaceBindReturn = 'tools';
+            this.workspacePathInput = '';
+            this.pickingWorkspaceDir = false;
+            this.panel = 'claudeWorkspace';
+            this.issue = '';
+            return;
+          }
+          void this.run(() => this.openBoundClaudeWorkspace());
+        })
         this.toolRow('远端文件','','right', () => this.run(() => this.openRemoteFiles()))
         this.toolRow('模型',this.screen.model || '默认','down', () => this.run(() => this.options('model')))
         this.toolRow('推理强度',this.screen.effort || '默认','down', () => this.run(() => this.options('effort')))
@@ -4275,16 +5039,32 @@ struct Index {
       } else if (this.reading) {
         Scroll(this.readerScroller) {
           Column({space:10}) {
-            ForEach(this.readBlocks,(block:ReadBlock) => {
-              Text(block.text).width('100%').fontSize(block.kind==='heading' ? (block.depth===1 ? 25 : 20) : 15)
-                .fontWeight(block.kind==='heading' ? FontWeight.Bold : FontWeight.Normal)
-                .fontFamily(block.kind==='code' ? 'monospace' : 'sans-serif').copyOption(CopyOptions.InApp)
-              ForEach(block.refs,(ref:FileRef) => {
-                this.small(fileLabel(ref.path) + (ref.line ? ':' + ref.line : ''), () => this.run(() => this.locate(ref,this.openedRoot)))
+            ChatMarkdown({
+              source: this.preview.text || '',
+              cwd: this.openedRoot + (this.openedFile.includes('/') ? '/' + this.openedFile.slice(0, this.openedFile.lastIndexOf('/')) : ''),
+              root: this.openedRoot,
+              bodySize: this.isCompactLandscape() ? 13 : (this.effWidthVp() >= 600 ? 16 : 15),
+              imageVersion: this.sentThumbVersion,
+              resolveImage: (href: string): string => {
+                const dir = this.openedRoot + (this.openedFile.includes('/') ? '/' + this.openedFile.slice(0, this.openedFile.lastIndexOf('/')) : '');
+                return this.resolveMarkdownImage(href, dir, this.openedRoot);
+              },
+              openLink: (href: string) => this.run(async () => {
+                if (/^https?:\/\/\S+$/i.test(href.trim())) {
+                  await this.openExternalWebUrl(href);
+                  return;
+                }
+                const dir = this.openedRoot + (this.openedFile.includes('/') ? '/' + this.openedFile.slice(0, this.openedFile.lastIndexOf('/')) : '');
+                const ref = deliveryReference(href, dir, this.openedRoot);
+                if (ref) await this.locate(ref, this.openedRoot);
               })
-            },(_b:ReadBlock,i:number) => this.openedFile + ':' + i)
-          }.width('100%').alignItems(HorizontalAlign.Start)
-        }.layoutWeight(1).width('100%')
+            })
+          }
+          .width('100%')
+          .constraintSize({ maxWidth: this.effWidthVp() >= 600 ? 780 : '100%' })
+          .alignItems(HorizontalAlign.Start)
+          .padding({ bottom: 18 })
+        }.layoutWeight(1).width('100%').align(Alignment.Top)
       } else if (this.preview.image) {
         Image(this.preview.image).width('100%').layoutWeight(1).objectFit(ImageFit.Contain)
       } else if (this.preview.text !== undefined) {
@@ -4332,7 +5112,11 @@ struct Index {
           .accessibilityText('返回上一页')
           .onClick(() => {
             const p = this.parentPanel();
-            if (p) { this.panel = p; this.issue = ''; }
+            if (p) {
+              if (this.panel === 'files' && this.pickingWorkspaceDir) this.pickingWorkspaceDir = false;
+              this.switchPanel(p);
+              this.issue = '';
+            }
           })
       }
       Text(this.head())
@@ -4389,16 +5173,26 @@ struct Index {
   @Builder
   fileList() {
     Row({space:6}) {
-      if (this.filePath) {
-        this.backButton('返回上一级目录', () => this.run(() => this.browse(this.filePath.split('/').slice(0,-1).join('/'),false,this.fileRoot)))
+      if (this.canGoUpInFileList()) {
+        this.backButton('返回上一级目录', () => this.run(() => this.goUpInFileList()))
       }
-      TextInput({text:this.fileQuery,placeholder:'搜索项目文件'}).layoutWeight(1).enterKeyType(EnterKeyType.Search)
-        .onChange((v:string) => { this.fileQuery=v; }).onSubmit(() => this.run(() => this.searchFiles()))
-    }.width('100%')
+      if (!this.pickingWorkspaceDir) {
+        TextInput({text:this.fileQuery,placeholder:'搜索项目文件'}).layoutWeight(1).enterKeyType(EnterKeyType.Search)
+          .onChange((v:string) => { this.fileQuery=v; }).onSubmit(() => this.run(() => this.searchFiles()))
+      } else {
+        Text(this.displayedPath(this.fileRoot, this.filePath)).layoutWeight(1).fontSize(13)
+          .fontColor($r('sys.color.font_secondary')).maxLines(2).wordBreak(WordBreak.BREAK_ALL)
+      }
+    }.width('100%').alignItems(VerticalAlign.Center)
+    if (this.pickingWorkspaceDir) {
+      this.primary('选定当前目录作为工作区', () => this.run(() => this.confirmPickedWorkspaceDir()))
+    }
     List({scroller:this.fileScroller,initialIndex:this.firstFileRow}) {
-      ListItem() {
-        Text(this.displayedPath(this.fileRoot,this.filePath)).width('100%').fontSize(13).fontColor($r('sys.color.font_secondary'))
-          .wordBreak(WordBreak.BREAK_ALL).padding({left:8,right:16,top:4,bottom:8})
+      if (!this.pickingWorkspaceDir) {
+        ListItem() {
+          Text(this.displayedPath(this.fileRoot,this.filePath)).width('100%').fontSize(13).fontColor($r('sys.color.font_secondary'))
+            .wordBreak(WordBreak.BREAK_ALL).padding({left:8,right:16,top:4,bottom:8})
+        }
       }
       ForEach(this.fileRows,(file:FileItem) => {
         ListItem() {
@@ -4406,13 +5200,14 @@ struct Index {
             Image(fileIcon(file.name,file.kind)).width(19).height(19).flexShrink(0)
             Text(file.name).fontSize(15).layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
           }.width('100%').constraintSize({minHeight:44}).padding({left:8,right:16,top:8,bottom:8})
+            .opacity(this.pickingWorkspaceDir && file.kind !== 'dir' ? 0.42 : 1)
             .onClick(() => this.run(async () => {
               const path=(this.filePath ? this.filePath+'/' : '')+file.name;
               if (file.kind==='dir') await this.browse(path,false,this.fileRoot);
-              else if (file.kind==='file') await this.readFile(path);
+              else if (!this.pickingWorkspaceDir && file.kind==='file') await this.readFile(path);
             }))
         }
-      },(file:FileItem) => this.filePath+'/'+file.kind+':'+file.name)
+      },(file:FileItem) => (this.pickingWorkspaceDir ? 'pick:' : '') + this.filePath+'/'+file.kind+':'+file.name)
       if (!this.fileRows.length) {
         ListItem() {
           Row({space:8}) {
@@ -4421,7 +5216,7 @@ struct Index {
               Text('正在加载远端目录…').fontSize(14).fontColor($r('sys.color.font_secondary'))
             } else {
               Text(this.issue ? '目录加载失败' : '当前目录为空').fontSize(14).fontColor($r('sys.color.font_secondary'))
-              this.small('重试', () => this.run(() => this.openWorkspaceFiles()))
+              this.small('重试', () => this.run(() => this.fileListSource === 'bound' ? this.openBoundClaudeWorkspace() : this.fileListSource === 'pick' ? this.openWorkspaceDirPicker() : this.openWorkspaceFiles()))
             }
           }.width('100%').justifyContent(FlexAlign.Center).padding({top:28,bottom:20})
         }
@@ -4531,6 +5326,20 @@ struct Index {
   }
   build() {
     Stack({alignContent: Alignment.BottomStart}) {
+      Web({ src: $rawfile('svg_rasterizer.html'), controller: this.mathWebCtrl })
+        .width(1)
+        .height(1)
+        .opacity(0)
+        .hitTestBehavior(HitTestMode.None)
+        .javaScriptAccess(true)
+        .backgroundColor(Color.Transparent)
+        .onPageEnd(() => { attachMathRasterizer(this.mathWebCtrl); })
+        .onConsole((event) => {
+          if (event && event.message) {
+            return handleMathRasterConsole(event.message.getMessage());
+          }
+          return false;
+        })
       Column() {
         Row() {
           if (this.effWidthVp() >= 600 ? this.rail : this.workspace) { this.sidebar() }

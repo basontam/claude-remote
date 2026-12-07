@@ -48,12 +48,12 @@ export interface Message {
   resultText?: string;
   patch?: string;
 }
-export interface Option { index:number; label:string; description?:string; freeText:boolean; isSubmit?:boolean; checked?:boolean; selected:boolean }
-export interface Tab { label:string; active:boolean; done:boolean }
-export interface Question { id:string; signature:string; kind:string; title:string; badge:string; contextLines:string[]; selectedIndex:number; options:Option[]; multiSelect:boolean; canCancel:boolean; tabs?:Tab[] }
+export interface Option { index:number; number?:number; label:string; description?:string; freeText:boolean; isSubmit?:boolean; checked?:boolean; selected:boolean }
+export interface Tab { label:string; active:boolean; done:boolean; isSubmit?:boolean }
+export interface Question { id:string; signature:string; kind:string; title:string; badge:string; contextLines:string[]; selectedIndex:number; options:Option[]; multiSelect:boolean; canCancel:boolean; tabs?:Tab[]; activeTabIndex?:number; isSubmitTab?:boolean; hint?:string }
 export interface QuestionAction { type:string; index?:number; text?:string }
 export interface KeyStep { data:string; delayMs:number }
-export function parseTerminalPromptLines(lines:string[]): Question | undefined;
+export function parseTerminalPromptLines(lines:string[], styledLines?:string[]): Question | undefined;
 export function buildPromptKeystrokes(question:Question,action:QuestionAction): KeyStep[];
 export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean): Message[];
 export function activeAgentRefs(records:Message[]): ActiveAgentRef[];
