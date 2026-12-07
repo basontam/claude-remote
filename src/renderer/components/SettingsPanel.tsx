@@ -48,6 +48,8 @@ interface Config {
   ballShape?: 'A' | 'B'
   ballSize?: 64 | 96 | 128
   autoCollapseWorkDetails?: boolean
+  claudeWorkspacePath?: string
+  claudeWorkspaceScope?: 'remote' | 'local' | ''
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -68,11 +70,14 @@ const DEFAULT_CONFIG: Config = {
   ballClickThrough: false,
   ballSize: 64,
   autoCollapseWorkDetails: true,
+  claudeWorkspacePath: '',
+  claudeWorkspaceScope: '',
 }
 
 export type SettingsDestination = 'hosts' | 'diagnostics' | 'directories' | 'background' | 'version' | 'upgrade'
 interface Props {
   usageHost:string
+  remoteHost?:string
   usageSession?:string
   remoteQuota?:React.ComponentProps<typeof StatusQuotas>
   section?: string
@@ -90,7 +95,7 @@ function pageFor(section?: string): SettingsPage {
   return pageNames.find(page => page === section) || '工作台'
 }
 
-export default function SettingsPanel({ onClose, section, onNavigate, syncSurface, detailTitle, usageHost, usageSession, remoteQuota }: Props) {
+export default function SettingsPanel({ onClose, section, onNavigate, syncSurface, detailTitle, usageHost, remoteHost, usageSession, remoteQuota }: Props) {
   const [page, setPage] = useState<SettingsPage>(() => pageFor(section))
   useEffect(() => setPage(pageFor(section)), [section])
   const [advanced, setAdvanced] = useState(false)
@@ -138,6 +143,55 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
   const [hotkeyMsg, setHotkeyMsg] = useState('')
   const [quotaStatus,setQuotaStatus]=useState('')
   const [configuringQuota,setConfiguringQuota]=useState(false)
+  const [remoteFolder, setRemoteFolder] = useState<{ path: string; parent: string; children: string[] } | null>(null)
+  const [browsingRemote, setBrowsingRemote] = useState(false)
+  const [workspaceBrowseErr, setWorkspaceBrowseErr] = useState('')
+  const browseHost = usageHost || remoteHost || ''
+  const isWinLocalPath = (p: string) => /^[A-Za-z]:[\\/]|^\\\\/.test(p.trim())
+  const formatRemoteDisplay = (p: string) =>
+    p.replace(/^\/opt\/claude-code\/workspace(?=\/|$)/, '/workspace')
+  const toRemoteHostPath = (p: string) =>
+    p.trim().replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace').replace(/\/+$/, '') || '/opt/claude-code/workspace/claude'
+  const openRemoteWorkspaceBrowser = async (targetPath?: string) => {
+    if (!browseHost) {
+      setWorkspaceBrowseErr('请先配置或选择一台 SSH 远端主机')
+      return
+    }
+    setBrowsingRemote(true)
+    setWorkspaceBrowseErr('')
+    const requested = targetPath
+      ? toRemoteHostPath(targetPath)
+      : (config.claudeWorkspacePath?.trim() && config.claudeWorkspaceScope !== 'local' && !isWinLocalPath(config.claudeWorkspacePath)
+        ? toRemoteHostPath(config.claudeWorkspacePath)
+        : '/opt/claude-code/workspace/claude')
+    try {
+      const res = await window.ttmux.workbench.request({ host: browseHost, op: 'folders', path: requested })
+      setRemoteFolder(res)
+    } catch (e) {
+      if (!targetPath && requested !== '/opt/claude-code/workspace') {
+        try {
+          const fallback = await window.ttmux.workbench.request({ host: browseHost, op: 'folders', path: '/opt/claude-code/workspace' })
+          setRemoteFolder(fallback)
+          return
+        } catch { /* fall through to error */ }
+      }
+      setWorkspaceBrowseErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBrowsingRemote(false)
+    }
+  }
+  const pickLocalWorkspace = async () => {
+    setWorkspaceBrowseErr('')
+    try {
+      const picked = await window.ttmux.fs.pickDir()
+      if (picked) {
+        setRemoteFolder(null)
+        setConfig(s => ({ ...s, claudeWorkspacePath: picked, claudeWorkspaceScope: 'local' }))
+      }
+    } catch (e) {
+      setWorkspaceBrowseErr(e instanceof Error ? e.message : String(e))
+    }
+  }
   useEffect(()=>window.ttmux.workbench.progress((key,p)=>{if(key==='quotaProvider')setQuotaStatus('正在下载 '+Math.round(p.completedBytes/1048576)+' MiB'+(p.totalBytes?' / '+Math.round(p.totalBytes/1048576)+' MiB':''))}),[])
 
   useEffect(() => {
@@ -355,6 +409,114 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
             <Field label="连接诊断" description="验证 SSH、远端目录与 Claude 登录">{link('检查连接','diagnostics')}</Field>
           </Section>
           <Section title="目录与后台同步">
+            <div className="settings-line settings-workspace-line">
+              <div className="settings-workspace-head">
+                <div>
+                  <span>Claude 工作区路径</span>
+                  <small>绑定后，在会话中点击「+ → 选择工作区」可直接打开该目录</small>
+                </div>
+                {config.claudeWorkspacePath?.trim() && (
+                  <span className="settings-workspace-badge">
+                    {config.claudeWorkspaceScope === 'local' || isWinLocalPath(config.claudeWorkspacePath) ? '本机目录' : '远端目录'}
+                  </span>
+                )}
+              </div>
+              <div className="settings-workspace-controls">
+                <input
+                  type="text"
+                  aria-label="Claude 工作区路径"
+                  placeholder="如 /workspace/claude 或本机目录路径"
+                  value={config.claudeWorkspacePath || ''}
+                  onChange={e => {
+                    const next = e.target.value
+                    const trimmed = next.trim()
+                    const inferredScope: 'remote' | 'local' | '' = !trimmed
+                      ? ''
+                      : isWinLocalPath(trimmed)
+                        ? 'local'
+                        : /^\/(?:workspace|opt\/claude-code\/workspace)(?:\/|$)/.test(trimmed)
+                          ? 'remote'
+                          : (config.claudeWorkspaceScope || '')
+                    setConfig(s => ({ ...s, claudeWorkspacePath: next, claudeWorkspaceScope: inferredScope }))
+                  }}
+                />
+                <div className="settings-workspace-btns">
+                  <button
+                    type="button"
+                    disabled={browsingRemote || !browseHost}
+                    title={browseHost ? `从 ${browseHost} 浏览远端目录` : '请先选择或配置 SSH 主机'}
+                    onClick={() => void openRemoteWorkspaceBrowser()}
+                  >
+                    {browsingRemote ? '读取中…' : '浏览远端…'}
+                  </button>
+                  <button type="button" onClick={() => void pickLocalWorkspace()}>选择本机…</button>
+                  {config.claudeWorkspacePath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemoteFolder(null)
+                        setWorkspaceBrowseErr('')
+                        setConfig(s => ({ ...s, claudeWorkspacePath: '', claudeWorkspaceScope: '' }))
+                      }}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
+              {workspaceBrowseErr && <div role="alert" className="settings-workspace-err">{workspaceBrowseErr}</div>}
+              {remoteFolder && (
+                <div className="settings-remote-browser">
+                  <div className="settings-remote-browser-head">
+                    <code title={remoteFolder.path}>{formatRemoteDisplay(remoteFolder.path)}</code>
+                    <div className="settings-workspace-btns">
+                      <button
+                        type="button"
+                        disabled={browsingRemote}
+                        className="settings-workspace-primary"
+                        onClick={() => {
+                          setConfig(s => ({
+                            ...s,
+                            claudeWorkspacePath: formatRemoteDisplay(remoteFolder.path),
+                            claudeWorkspaceScope: 'remote',
+                          }))
+                          setRemoteFolder(null)
+                          setWorkspaceBrowseErr('')
+                        }}
+                      >
+                        选定此目录
+                      </button>
+                      <button type="button" onClick={() => setRemoteFolder(null)}>取消</button>
+                    </div>
+                  </div>
+                  <div className="settings-remote-browser-list">
+                    {remoteFolder.parent && remoteFolder.parent !== remoteFolder.path && (
+                      <button
+                        type="button"
+                        disabled={browsingRemote}
+                        onClick={() => void openRemoteWorkspaceBrowser(remoteFolder.parent)}
+                      >
+                        ..（上一级）
+                      </button>
+                    )}
+                    {remoteFolder.children.map(name => {
+                      const nextPath = remoteFolder.path.replace(/\/$/, '') + '/' + name
+                      return (
+                        <button
+                          key={nextPath}
+                          type="button"
+                          disabled={browsingRemote}
+                          onClick={() => void openRemoteWorkspaceBrowser(nextPath)}
+                        >
+                          {name}
+                        </button>
+                      )
+                    })}
+                    {!remoteFolder.children.length && <span className="settings-remote-empty">此目录下无子文件夹</span>}
+                  </div>
+                </div>
+              )}
+            </div>
             <Field label="已绑定目录" description="按 Claude 会话记住本机与远端目录">{link('查看目录','directories')}</Field>
             <Field label="后台同步任务" description="查看各目录的方向、运行状态和最近错误">{link('查看后台同步','background')}</Field>
           </Section>

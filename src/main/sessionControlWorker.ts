@@ -20,11 +20,14 @@ const HOST_COMMANDS_TTL_MS = 60 * 1000
 const REQUEST_TIMEOUT_MS = 10_000
 const REUSED_READ_TIMEOUT_MS = 2_500
 const HOST_PROBE_TIMEOUT_MS = 8_000
-const MAX_LINE_BYTES = 256 * 1024
+const HOST_SESSIONS_TIMEOUT_MS = 15_000
+const HOST_ENSURE_TIMEOUT_MS = 20_000
+const MAX_LINE_BYTES = 2 * 1024 * 1024
 
 export interface HostCapabilities {
   version: string
   supportsLaunch: boolean
+  supportsNew?: boolean
   defaults?: InitialControls
   checkedAt: number
 }
@@ -33,6 +36,27 @@ export interface HostConfirmResult {
   confirmed: boolean
   identity?: string
   session?: string
+  detachedPeers?: number
+}
+
+export interface HostSessionCandidate {
+  id: string
+  displayName: string
+  titleText?: string
+  summary?: string
+  excerpt?: string
+  workingDirectory?: string
+  lastModifiedUtc?: string
+  activityText?: string
+  hasTranscript?: boolean
+  hasConversation?: boolean
+  usesFallbackName?: boolean
+}
+
+interface CachedHostSession {
+  rev: string
+  mtime: number
+  candidate: HostSessionCandidate
 }
 
 interface QueuedRequest {
@@ -58,6 +82,8 @@ const hostCapsCache = new Map<string, HostCapabilities>()
 const hostWarmups = new Map<string, Promise<HostCapabilities | undefined>>()
 const hostCommandsCache = new Map<string, { catalog: RemoteCommandCatalog; checkedAt: number }>()
 const hostCommandsInflight = new Map<string, Promise<RemoteCommandCatalog>>()
+const hostSessionsCache = new Map<string, Map<string, CachedHostSession>>()
+const hostSessionsInflight = new Map<string, Promise<HostSessionCandidate[]>>()
 
 export function canUsePersistentControlWorker(): boolean {
   try {
@@ -257,7 +283,12 @@ function getOrOpenHostProbeWorker(host: string): ControlWorker {
   return fresh
 }
 
-async function sendHostProbe(host: string, req: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+async function sendHostProbe(
+  host: string,
+  req: Record<string, unknown>,
+  signal?: AbortSignal,
+  timeoutMs = HOST_PROBE_TIMEOUT_MS,
+): Promise<any> {
   if (!canUsePersistentControlWorker()) throw Error('不可用')
   if (signal?.aborted) throw Error('已取消')
   const runOnce = async (freshOnly: boolean) => {
@@ -269,7 +300,7 @@ async function sendHostProbe(host: string, req: Record<string, unknown>, signal?
       }
     }
     const worker = getOrOpenHostProbeWorker(host)
-    const { stdout } = await worker.send(req, HOST_PROBE_TIMEOUT_MS)
+    const { stdout } = await worker.send(req, timeoutMs)
     return JSON.parse(stdout)
   }
   const hadExisting = Boolean(hostProbeWorkers.get(host) && !hostProbeWorkers.get(host)!.closed)
@@ -315,6 +346,7 @@ export async function probeHostVersion(
   const caps: HostCapabilities = {
     version,
     supportsLaunch: reply?.supportsLaunch === true,
+    supportsNew: reply?.supportsNew === true,
     ...(defaults && Object.keys(defaults).length ? { defaults } : {}),
     checkedAt: Date.now(),
   }
@@ -329,13 +361,161 @@ export async function probeHostConfirm(
   token: string,
   signal?: AbortSignal,
 ): Promise<HostConfirmResult> {
-  const reply = await sendHostProbe(host, { op: 'host-confirm', runtime, sid, token }, signal)
+  const reply = await sendHostProbe(host, { op: 'host-confirm', runtime, sid, token, detachPeers: true }, signal)
   if (typeof reply?.reason === 'string') throw Error(reply.reason)
   return {
     confirmed: reply?.confirmed === true,
     identity: typeof reply?.identity === 'string' ? reply.identity : undefined,
     session: typeof reply?.session === 'string' ? reply.session : undefined,
+    detachedPeers: typeof reply?.detachedPeers === 'number' ? reply.detachedPeers : undefined,
   }
+}
+
+export async function probeHostEnsure(
+  host: string,
+  runtime: 'managed' | 'native',
+  sid: string,
+  directory: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const reply = await sendHostProbe(
+    host,
+    { op: 'host-ensure', runtime, sid, directory },
+    signal,
+    HOST_ENSURE_TIMEOUT_MS,
+  )
+  if (typeof reply?.reason === 'string') throw Error(reply.reason)
+  const rc = typeof reply?.returncode === 'number' ? reply.returncode : 1
+  const stdout = typeof reply?.stdout === 'string' ? reply.stdout : ''
+  const stderr = typeof reply?.stderr === 'string' ? reply.stderr : ''
+  if (rc !== 0) {
+    const err = Error(stderr.trim() || stdout.trim() || `serversync-session ensure exited ${rc}`) as Error & {
+      code?: number
+      stdout?: string
+      stderr?: string
+      protocolError?: boolean
+    }
+    err.code = rc
+    err.stdout = stdout
+    err.stderr = stderr
+    err.protocolError = true
+    throw err
+  }
+  return stdout
+}
+
+export async function probeHostInspect(
+  host: string,
+  runtime: 'managed' | 'native',
+  sid: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const reply = await sendHostProbe(host, { op: 'host-inspect', runtime, sid }, signal)
+  if (typeof reply?.reason === 'string') throw Error(reply.reason)
+  const rc = typeof reply?.returncode === 'number' ? reply.returncode : 1
+  const stdout = typeof reply?.stdout === 'string' ? reply.stdout : ''
+  const stderr = typeof reply?.stderr === 'string' ? reply.stderr : ''
+  if (rc !== 0) {
+    const err = Error(stderr.trim() || stdout.trim() || `serversync-session inspect exited ${rc}`) as Error & {
+      code?: number
+      stdout?: string
+      stderr?: string
+      protocolError?: boolean
+    }
+    err.code = rc
+    err.stdout = stdout
+    err.stderr = stderr
+    err.protocolError = true
+    throw err
+  }
+  return stdout
+}
+
+function formatSessionActivity(mtimeSec: number): { lastModifiedUtc?: string; activityText?: string } {
+  if (!Number.isFinite(mtimeSec) || mtimeSec <= 0) return {}
+  const date = new Date(mtimeSec * 1000)
+  const lastModifiedUtc = date.toISOString()
+  const pad = (n: number) => (n < 10 ? '0' + n : String(n))
+  const activityText = `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return { lastModifiedUtc, activityText }
+}
+
+export async function probeHostSessions(host: string, configDir?: string): Promise<HostSessionCandidate[]> {
+  if (!canUsePersistentControlWorker() || !host || !/^[a-zA-Z0-9_][a-zA-Z0-9@_.-]{0,254}$/.test(host)) {
+    throw Error('宿主机常驻通道不可用')
+  }
+  const cacheKey = `${host}|${configDir || ''}`
+  const inflight = hostSessionsInflight.get(cacheKey)
+  if (inflight) return inflight
+  const run = async (): Promise<HostSessionCandidate[]> => {
+    const prevMap = hostSessionsCache.get(cacheKey) ?? new Map<string, CachedHostSession>()
+    const known: Record<string, string> = {}
+    let knownCount = 0
+    for (const [sid, entry] of prevMap) {
+      if (entry.rev && knownCount < 400) {
+        known[sid] = entry.rev
+        knownCount++
+      }
+    }
+    const reply = await sendHostProbe(
+      host,
+      {
+        op: 'list-sessions',
+        ...(configDir ? { config: configDir } : {}),
+        ...(knownCount > 0 ? { known } : {}),
+      },
+      undefined,
+      HOST_SESSIONS_TIMEOUT_MS,
+    )
+    if (typeof reply?.reason === 'string') throw Error(reply.reason)
+    if (!Array.isArray(reply?.sessions)) throw Error('远端会话列表响应无效')
+    const nextMap = new Map<string, CachedHostSession>()
+    const ordered: Array<{ mtime: number; candidate: HostSessionCandidate }> = []
+    for (const row of reply.sessions) {
+      if (!row || typeof row.id !== 'string') continue
+      const sid = row.id.toLowerCase()
+      if (row.u === 1) {
+        const cached = prevMap.get(sid)
+        if (cached) {
+          nextMap.set(sid, cached)
+          ordered.push({ mtime: cached.mtime, candidate: cached.candidate })
+        }
+        continue
+      }
+      if (!row.hasConversation) continue
+      const mtime = typeof row.mtime === 'number' && Number.isFinite(row.mtime) ? row.mtime : 0
+      const title = typeof row.summary === 'string' && row.summary.trim() ? row.summary.trim() : ''
+      const brief = typeof row.conversationSummary === 'string' && row.conversationSummary.trim() ? row.conversationSummary.trim() : ''
+      const excerpt = typeof row.conversationExcerpt === 'string' && row.conversationExcerpt.trim() ? row.conversationExcerpt.trim() : ''
+      const cwd = typeof row.cwd === 'string' ? row.cwd.trim() : ''
+      const displayName = title || brief || excerpt.split('\n')[0]?.slice(0, 48) || sid.slice(0, 8)
+      const { lastModifiedUtc, activityText } = formatSessionActivity(mtime)
+      const candidate: HostSessionCandidate = {
+        id: sid,
+        displayName,
+        titleText: title || displayName,
+        summary: brief || undefined,
+        excerpt: excerpt || undefined,
+        workingDirectory: cwd || undefined,
+        lastModifiedUtc,
+        activityText,
+        hasTranscript: row.hasHistory === true,
+        hasConversation: true,
+        usesFallbackName: row.usesFallbackName === true,
+      }
+      const rev = typeof row.rev === 'string' ? row.rev : ''
+      nextMap.set(sid, { rev, mtime, candidate })
+      ordered.push({ mtime, candidate })
+    }
+    hostSessionsCache.set(cacheKey, nextMap)
+    ordered.sort((a, b) => b.mtime - a.mtime)
+    return ordered.map(item => item.candidate)
+  }
+  const task = run().finally(() => {
+    if (hostSessionsInflight.get(cacheKey) === task) hostSessionsInflight.delete(cacheKey)
+  })
+  hostSessionsInflight.set(cacheKey, task)
+  return task
 }
 
 export function warmupHostSession(host: string, configDir?: string): Promise<HostCapabilities | undefined> {
@@ -402,6 +582,8 @@ export function closeAllHostWorkers(): void {
   hostWarmups.clear()
   hostCommandsCache.clear()
   hostCommandsInflight.clear()
+  hostSessionsCache.clear()
+  hostSessionsInflight.clear()
 }
 
 export async function runPersistentControl(client: RemoteAttach, req: Record<string, unknown>): Promise<{ stdout: string }> {

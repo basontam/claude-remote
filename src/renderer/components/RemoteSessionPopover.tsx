@@ -15,6 +15,8 @@ interface Props {
 
 type Feedback = { message: string; failed?: boolean }
 
+const recentSessionsByHost = new Map<string, RemoteSessionCandidate[]>()
+
 function outsideDialog(event: React.MouseEvent<HTMLDialogElement>) {
   if (event.target !== event.currentTarget) return false
   const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
@@ -35,12 +37,25 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [revision, retry] = useState(0)
-  const [listing, setListing] = useState<{ host: string; revision: number; sessions?: RemoteSessionCandidate[]; error?: string }>()
+  const [listing, setListing] = useState<{ host: string; revision: number; sessions?: RemoteSessionCandidate[]; error?: string } | undefined>(() => {
+    const cached = host ? recentSessionsByHost.get(host) : undefined
+    return cached ? { host, revision: 0, sessions: cached } : undefined
+  })
   const [busy, setBusy] = useState(false)
   const submitting = useRef(false)
+  const mounted = useRef(true)
   const [feedback, setFeedback] = useState<Feedback>()
   const outsidePress = useRef(false)
   const outsideRelease = useRef(false)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  useEffect(() => {
+    if (host) void window.ttmux?.remote?.warmup?.(host)
+  }, [host])
 
   useLayoutEffect(() => {
     const panel = dialog.current!
@@ -71,15 +86,20 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
   }, [anchor])
 
   useEffect(() => {
-    if (mode !== 'restore' || !host) return
+    if (!host) return
     let active = true
+    const cached = recentSessionsByHost.get(host)
+    if (cached && revision === 0) {
+      setListing(prev => (prev?.host === host && prev.sessions ? prev : { host, revision, sessions: cached }))
+    }
     void loadSessions(host).then(sessions => {
+      recentSessionsByHost.set(host, sessions)
       if (active) setListing({ host, revision, sessions })
     }, error => {
-      if (active) setListing({ host, revision, error: errorText(error) })
+      if (active) setListing(prev => (prev?.host === host && prev.sessions?.length && revision === 0 ? prev : { host, revision, error: errorText(error) }))
     })
     return () => { active = false }
-  }, [host, loadSessions, mode, revision])
+  }, [host, loadSessions, revision])
 
   const currentList = listing?.host === host && listing.revision === revision ? listing : undefined
   const needle = query.trim().toLowerCase()
@@ -97,12 +117,12 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
     try {
       if (mode === 'create') await onCreate(host, name.trim() || undefined)
       else if (selected) await onRestore(host, selected)
-      setFeedback({ message: mode === 'create' ? '工作区已打开，连接状态见终端' : `已恢复 ${selected?.titleText || selected?.displayName}` })
+      if (mounted.current) onCancel()
     } catch (error) {
-      setFeedback({ failed: true, message: errorText(error) })
+      if (mounted.current) setFeedback({ failed: true, message: errorText(error) })
     } finally {
       submitting.current = false
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
@@ -123,7 +143,9 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
       <h3>{host ? (mode === 'create' ? `在 ${host} 新建会话` : `从 ${host} 恢复 Claude 会话`) : '尚未选择 SSH 主机'}</h3>
       {!host ? <p className="remote-session-empty">请先在远端工作区选择本机 SSH 配置中的主机。</p>
       : mode === 'create' ? <label className="remote-session-field">会话名称 <span>（可选）</span>
-        <input value={name} placeholder="使用默认名称" disabled={busy} onChange={e => { setName(e.target.value); setFeedback(undefined) }}/></label>
+        <input value={name} placeholder="使用默认名称" disabled={busy}
+          onChange={e => { setName(e.target.value); setFeedback(undefined) }}
+          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void confirm() } }}/></label>
       : <>
         <input className="remote-session-search" type="search" aria-label="搜索远端 Claude 会话" placeholder="搜索会话名称、目录或 Session ID"
           value={query} disabled={busy} onChange={e => setQuery(e.target.value)}/>

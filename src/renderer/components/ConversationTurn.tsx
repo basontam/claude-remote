@@ -1,6 +1,7 @@
 import {memo,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {compareFiles,resolveReference,type ConversationEvent as Event,type Reference} from '../../shared/conversation'
 import {CopyText} from './ChatMarkdown'
+import {loadRemotePreviewImageUrl} from './InlineChatImage'
 import ConversationCommandDivider from './ConversationCommandDivider'
 import ConversationMarkdown from './ConversationMarkdown'
 import ConversationThinking from './ConversationThinking'
@@ -9,7 +10,7 @@ import ToolRow from './ConversationToolRow'
 import ConversationWorkSummary from './ConversationWorkSummary'
 import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
 import {deliveryReference,referenceKey,type deliveryMessage,type DeliveryReference} from './fileReference'
-import {blocksContainEvent,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock} from '../utils/conversationWork'
+import {blocksContainEvent,formatTurnStats,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock,type TurnStats} from '../utils/conversationWork'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
 import {parseUserAttachments,type UserAttachment} from '../utils/userAttachments'
 
@@ -25,14 +26,21 @@ function UserAttachmentThumb({item,ptyId,directoryKey,root,connected,onOpen}:{
     const relPath = item.ref.path
     const reqRoot = item.ref.root || root
     let alive = true
-    const reqId = `uthumb-${Date.now()}-${Math.random().toString(36).slice(2,8)}`
-    void window.ttmux.remote.files(ptyId,directoryKey,reqId,'preview',relPath,0,reqRoot).then(res=>{
-      if(!alive || !res?.image) return
-      userThumbCache.set(cacheKey,res.image)
-      if(userThumbCache.size > 160){const first=userThumbCache.keys().next().value;if(first)userThumbCache.delete(first)}
-      setSrc(res.image)
+    let revokeUrl: string | null = null
+    void loadRemotePreviewImageUrl({ptyId,directoryKey,relPath,projectRoot:reqRoot}).then(res=>{
+      if(!alive || !res?.url){
+        if(res?.revoke && res.url)URL.revokeObjectURL(res.url)
+        return
+      }
+      if(!res.revoke){
+        userThumbCache.set(cacheKey,res.url)
+        if(userThumbCache.size > 160){const first=userThumbCache.keys().next().value;if(first)userThumbCache.delete(first)}
+      }else{
+        revokeUrl=res.url
+      }
+      setSrc(res.url)
     }).catch(()=>{})
-    return ()=>{alive=false}
+    return ()=>{alive=false;if(revokeUrl)URL.revokeObjectURL(revokeUrl)}
   },[item.photo,item.path,item.ref,src,connected,ptyId,directoryKey,root,cacheKey])
   if(item.photo){
     return <button type="button" className="user-attach-card" title={item.name} onClick={onOpen}>
@@ -66,7 +74,7 @@ interface Props {
   root:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
   open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
   canLink?:(ref:Reference)=>boolean;linkVersion?:number
-  completed?:boolean;endTime?:string;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
+  completed?:boolean;endTime?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
   onBeforeAutoCollapse?:()=>void;onAfterAutoCollapse?:()=>void
 }
 
@@ -137,17 +145,25 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
 
 export default memo(function ConversationTurn({
   turn,next,a,b,live,results,root,connected,ptyId,directoryKey,activeMatch,messageFor,open,openTerminal,nodes,canLink,linkVersion,
-  completed=false,endTime,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
+  completed=false,endTime,turnStats,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
 }:Props){
-  const assets=new Map<string,{ref:DeliveryReference;source:string;read:boolean}>()
-  const changes=turn.filter(e=>e.kind==='start'&&e.path&&['Write','Edit','MultiEdit','NotebookEdit'].includes(e.name||'')&&results.has(e.tool||'')&&!results.get(e.tool!)?.failed)
+  const assets=new Map<string,{ref:DeliveryReference;source:string;badge?:string}>()
+  const editTools=new Set(['Write','Edit','MultiEdit','NotebookEdit'])
   for(const e of turn){
-    const read=e.kind==='start'&&e.name==='Read'&&results.get(e.tool||'')?.failed===false
-    const readRef=read&&e.path?deliveryReference(e.path,e.cwd,root):null
-    for(const ref of readRef?[readRef]:e.kind==='assistant'?messageFor(e).refs:[]){
-      if(!read && canLink && !canLink(ref))continue
+    const isRead=e.kind==='start'&&e.name==='Read'&&results.get(e.tool||'')?.failed===false
+    const isEdit=e.kind==='start'&&editTools.has(e.name||'')&&results.has(e.tool||'')&&!results.get(e.tool!)?.failed
+    const toolRef=(isRead||isEdit)&&e.path?deliveryReference(e.path,e.cwd,root):null
+    for(const ref of toolRef?[toolRef]:e.kind==='assistant'?messageFor(e).refs:[]){
+      if(!toolRef && canLink && !canLink(ref))continue
       const key=referenceKey(ref)
-      if(!read||!assets.has(key))assets.set(key,{ref,source:e.id,read})
+      const prev=assets.get(key)
+      if(!toolRef){
+        assets.set(key,{ref,source:e.id})
+      }else if(!prev){
+        assets.set(key,{ref,source:e.id,badge:isEdit?'工具修改':'工具读取'})
+      }else if(isEdit && prev.badge==='工具读取'){
+        assets.set(key,{...prev,badge:'工具修改'})
+      }
     }
   }
   const prompt=turn[0]
@@ -209,7 +225,6 @@ export default memo(function ConversationTurn({
 
   if(!blocks.length)return null
   const commandOnlyTurn=blocks.every(b=>b.type==='command-divider')
-  const missingSnapshotHint=!observed&&turn.some(e=>e.kind==='start')?'缺少完整的项目轮初或轮末快照，脚本产物和其他文件变化无法完整归因。':undefined
 
   const workOpen=matchInProcess
     ?true
@@ -240,7 +255,7 @@ export default memo(function ConversationTurn({
       {!suppressAuthor&&e===first&&<div className="chat-author"><ClaudeMark/>Claude{e.time&&<time>{new Date(e.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
       {e.kind==='thinking'?<ConversationThinking text={e.text} redacted={e.redacted}/>:
        e.kind==='start'?<ToolRow event={e} result={results.get(e.tool||'')} root={root} connected={connected} open={r=>void open(r,e.id)} terminal={openTerminal}/>:
-       e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open} canLink={canLink} linkVersion={linkVersion}/>:
+       e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open} canLink={canLink} linkVersion={linkVersion} ptyId={ptyId} directoryKey={directoryKey} connected={connected}/>:
        e.kind==='user'?<UserMessageContent event={e} root={root} ptyId={ptyId} directoryKey={directoryKey} connected={connected} open={open}/>:e.text}</article>
   }
 
@@ -258,21 +273,32 @@ export default memo(function ConversationTurn({
       </ConversationWorkSummary>
       {partition.final.map(block=>renderBlock(block,true))}
     </> : blocks.map(block=>renderBlock(block,false))}
-    {reply&&<CopyText value={reply} label="复制回复"/>}
-    {assets.size>0&&<details className="chat-deliveries"><summary>本轮引用的文件与目录 · {assets.size}</summary>{Array.from(assets.entries(),([key,{ref,source,read}])=>{const label=ref.spelling||(ref.root?[ref.root.split('/').pop(),ref.path].filter(Boolean).join('/'):ref.path)||'项目目录';return <button key={key} className="chat-path" onClick={()=>void open(ref,source)}><FileTypeIcon name={ref.path.split('/').pop()||ref.root?.split('/').pop()||''}/>{label}{read&&<span>工具读取</span>}</button>})}</details>}
+    {(()=>{
+      const statsText=turnStats?formatTurnStats(turnStats):''
+      if(!reply&&!statsText)return null
+      return <footer className="chat-turn-stats" aria-label="本轮任务统计">
+        {reply&&<CopyText value={reply} label="复制回复" iconOnly/>}
+        {statsText&&<span>{statsText}</span>}
+      </footer>
+    })()}
+    {assets.size>0&&<details className="chat-deliveries"><summary>本轮引用的文件与目录 · {assets.size}</summary>{Array.from(assets.entries(),([key,{ref,source,badge}])=>{
+      const fullPath=ref.spelling||(ref.root?[ref.root.split('/').pop(),ref.path].filter(Boolean).join('/'):ref.path)||'项目目录'
+      const baseName=ref.path.split('/').filter(Boolean).pop()||ref.root?.split('/').filter(Boolean).pop()||'项目目录'
+      const extensionlessFile=/^(?:makefile|dockerfile|cmakelists\.txt|jenkinsfile|license|readme|changelog|procfile|gemfile|rakefile|vagrantfile|\.[a-z0-9._-]+)$/i.test(baseName)
+      const isDir=Boolean(ref.spelling?.endsWith('/'))||!ref.path||(!baseName.includes('.')&&!extensionlessFile)
+      const label=isDir?fullPath.replace(/\/+$/,''):(baseName+(ref.line?`:${ref.line}`:''))
+      return <button key={key} className="chat-path" title={fullPath} onClick={()=>void open(ref,source)}><FileTypeIcon name={baseName} kind={isDir?'dir':'file'}/>{label}{badge&&<span>{badge}</span>}</button>
+    })}</details>}
     {verified&&<details className="chat-changes"><summary>{observed?'项目文件净变化':'相邻轮初备份的净变化'} · {verified.length}</summary>
       <p>{observed?'已按 SHA-256 核对项目内常规文件，跳过 .git、链接和跨设备目录。':'仅比较两次 Claude 轮初备份均有记录的项目路径。'} 同期可能有其他写入，无法逐项确定写入者。</p>
-      {verified.map(c=><div key={c.path} className="chat-change-file"><span>{c.state}　</span>{c.state==='删除'?<code>{c.path}</code>:<button className="chat-path" onClick={()=>void open({path:c.path},assets.get(c.path)?.source||prompt.id)}>{c.path}</button>}{finalReply&&assets.get(c.path)?.source===finalReply.id&&<span>　· 最后回复已引用</span>}</div>)}</details>}
-    {changes.length>0&&<details className="chat-changes"><summary title={missingSnapshotHint}>本轮工具记录的修改 · {changes.length}{missingSnapshotHint&&<span className="chat-info-dot" aria-label={missingSnapshotHint}>ⓘ</span>}</summary>{changes.map(e=>{
-      const r=results.get(e.tool!)!,diff=r.patch || (e.before||e.after?[...(e.before||'').split('\n').map(s=>'-'+s),...(e.after||'').split('\n').map(s=>'+'+s)].join('\n'):'')
-      const ref=deliveryReference(e.path!,e.cwd,root)
-      return <details key={e.id} className="chat-change-file"><summary>{e.path}</summary>{ref&&<button className="chat-path" onClick={()=>void open(ref,e.id)}>预览源码</button>}{diff?<pre>{diff.split('\n').map((s,i)=><div key={i} data-change={s[0]}>{s}</div>)}</pre>:<p>工具已完成，记录未提供修改前后的内容。</p>}</details>})}</details>}
+      {verified.map(c=>{const name=c.path.split('/').filter(Boolean).pop()||c.path;return <div key={c.path} className="chat-change-file"><span>{c.state}　</span>{c.state==='删除'?<code title={c.path}>{name}</code>:<button className="chat-path" title={c.path} onClick={()=>void open({path:c.path},assets.get(c.path)?.source||prompt.id)}>{name}</button>}{finalReply&&assets.get(c.path)?.source===finalReply.id&&<span>　· 最后回复已引用</span>}</div>})}</details>}
   </section>
 },(before,after)=>{
   // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
   return before.root===after.root&&before.connected===after.connected&&before.ptyId===after.ptyId&&before.directoryKey===after.directoryKey&&before.activeMatch===after.activeMatch&&
     before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
     before.completed===after.completed&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
+    before.turnStats?.finishedAt===after.turnStats?.finishedAt&&before.turnStats?.totalTokens===after.turnStats?.totalTokens&&
     before.globalExpandSignal===after.globalExpandSignal&&
     before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&
     before.messageFor===after.messageFor&&before.open===after.open&&before.openTerminal===after.openTerminal&&

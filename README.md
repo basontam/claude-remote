@@ -21,7 +21,7 @@
 
 | 场景 | 传统 SSH / tmux CLI | Claude Remote 焕新工作台 |
 |---|---|---|
-| **阅读与交互** | 纯文本滚动，长表格和思考过程混杂 | **会话模式 ↔ 终端模式**一键切换；支持 GFM 对齐表格、代码高亮、折叠思考块、工具分组与 Diff 统计 |
+| **阅读与交互** | 纯文本滚动，长表格和思考过程混杂 | **会话模式 ↔ 终端模式**一键切换；支持 GFM 对齐表格、LaTeX 数学公式、Mermaid 图表、Diff/JSON/CSV/Callout 富渲染、可折叠思考与工作摘要 |
 | **实时反馈** | 发完消息需盯着终端光标 | 从终端视口实时抽取原生 spinner、思考过程与流式正文，支持浅/深色双主题与忙碌态兜底 |
 | **输入与插队** | 终端草稿与多行编辑不便 | **直通 PTY 零延迟发送与插队**、幽灵联想建议（`Tab` / `→` 采纳）、`@` 远端路径补全、截图裁剪上传、双向草稿接管 |
 | **多端协作** | 另一台设备 `--resume` 易跑出双进程分裂 | **共享会话协议 v1**，Windows / macOS 多端共享同一远端 Claude 进程，断网重连绝不另起炉灶 |
@@ -73,9 +73,9 @@ Claude Remote 采用**自定义极简无边框窗体 + 三栏可伸缩工作台 
 ## 核心功能详解
 
 ### 1. 会话模式与实时流式体验
-- **结构化对话渲染**：完整支持 GFM Markdown、代码块语言识别与语法高亮、等宽数字（`tabular-nums`）对齐表格、思考过程折叠卡片（`ConversationThinking`）、探索类工具自动折叠分组（`Read`/`Grep`/`Glob`）、本轮引用的文件与目录清单、以及基于轮初/轮末快照的文件净变化对比。
-- **高保真实时预览**：在 Claude Code 将完整消息写入 JSONL 前，直接读取底层 `xterm.js` 视口渲染实时思考状态、原生 spinner、工具阶段与流式正文；自动剥离上边框常驻系统提示与 spinner 瞬态附注，完整兼容浅色主题黑字输出与深色主题，在无 spinner 的间隙提供本地忙碌态兜底提示。
-- **子智能体只读阅读器**：自动汇总并追踪当前会话派生的子智能体（Subagents），支持在侧栏独立阅读子智能体的完整对话过程、回传结果与交付物列表。
+- **结构化对话渲染**：完整支持 GFM Markdown、LaTeX 数学公式（KaTeX）、Mermaid 图表、语法 Diff（统一/分栏视图）、折叠 JSON 树、CSV/TSV 表格、GitHub Callouts、`<details>` 折叠块、ANSI 终端色彩输出、内联图片预览与灯箱缩放，以及任务完成后自动折叠思考过程与工具细节。
+- **高保真实时预览与极速交互**：通过常驻 SSH 通道增量枚举与直达恢复远端会话，支持零等待异步乐观发送、侧边栏四点旋转运行指示灯（实时联动主会话与子智能体状态）、可拖拽调节宽度的右侧预览抽屉，以及在设置中绑定默认「Claude 工作区路径」并通过发件框 `+ → 选择工作区` 一键打开。
+- **子智能体只读阅读器与状态自愈**：支持跨分页与断线重连的子智能体终态自动自愈，右侧子智能体栏默认收起并支持宽/窄屏随时展开与 `Esc` 快捷收起。
 - **历史分页与全文检索**：大历史会话按需向上分页加载，内置当前对话与历史记录的增量关键词定位跳转。
 
 ### 2. 直通 PTY 操控与增强发件框
@@ -144,7 +144,7 @@ Claude Remote 采用**自定义极简无边框窗体 + 三栏可伸缩工作台 
 安装前可用 PowerShell 核对 SHA-256 摘要：
 
 ```powershell
-Get-FileHash .\Claude-Remote-1.0.20-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Claude-Remote-1.0.22-x64-setup.exe -Algorithm SHA256
 ```
 
 ### 2. 前置准备
@@ -270,7 +270,7 @@ python -m unittest discover -s tests -p "*_test.py"
 | 终端引擎 | xterm.js 5（Fit / Search / Serialize / Unicode11 / WebLinks / Image）+ node-pty |
 | 双端同步引擎 | .NET 8（C# 12）+ Mutagen v0.18.1 |
 | 远端通信 | Windows OpenSSH + 内联 Python 3 辅助脚本 |
-| 交付物预览 | `pdfjs-dist` + `mammoth` + `xlsx` + `jszip` + `react-markdown` + `remark-gfm` |
+| 交付物预览 | `mermaid` + `katex` + `pdfjs-dist` + `mammoth` + `xlsx` + `jszip` + `react-markdown` + `remark-gfm` |
 | 分发与更新 | `electron-builder`（NSIS / Portable）+ GitHub Releases SHA-256 校验更新 |
 
 ---

@@ -82,3 +82,22 @@
 .client-update-actions button { white-space:nowrap; flex:none; min-height:28px; }
 .settings-control.client-update-actions .update-primary { background:var(--link); border-color:var(--link); color:var(--surface); }
 
+.settings-workspace-line { flex-direction:column; align-items:stretch; gap:8px; padding:12px 0; }
+.settings-workspace-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.settings-workspace-badge { flex:none; padding:2px 8px; border-radius:999px; font-size:11px; color:var(--link); background:color-mix(in srgb,var(--link) 12%,transparent); }
+.settings-workspace-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.settings-workspace-controls input { flex:1; min-width:200px; text-align:left; font-family:ui-monospace,Consolas,Menlo,monospace; }
+.settings-workspace-btns { display:flex; align-items:center; gap:6px; flex:none; }
+.settings-workspace-btns button { white-space:nowrap; background:var(--surface); color:var(--ink); border:1px solid var(--edge); border-radius:7px; padding:4px 10px; font-size:12px; }
+.settings-workspace-btns button:hover:enabled { background:var(--select); }
+.settings-workspace-btns button.settings-workspace-primary { background:var(--link); border-color:var(--link); color:var(--surface); }
+.settings-workspace-btns button.settings-workspace-primary:hover:enabled { filter:brightness(.94); }
+.settings-workspace-err { font-size:12px; color:#d9534f; }
+.settings-remote-browser { border:1px solid var(--edge); border-radius:9px; background:var(--rail); padding:8px 10px; display:grid; gap:8px; }
+.settings-remote-browser-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.settings-remote-browser-head code { font-size:12px; color:var(--ink); word-break:break-all; flex:1; min-width:0; }
+.settings-remote-browser-list { display:grid; gap:2px; max-height:168px; overflow-y:auto; }
+.settings-remote-browser-list button { text-align:left; padding:5px 8px; border-radius:6px; font-size:12px; color:var(--ink); border:0; background:transparent; }
+.settings-remote-browser-list button:hover:enabled { background:var(--select); }
+.settings-remote-empty { padding:6px 8px; font-size:12px; color:var(--muted); }
+

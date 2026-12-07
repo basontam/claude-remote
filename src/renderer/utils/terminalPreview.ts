@@ -313,7 +313,7 @@ export function reconcileTerminalPreview(preview:TerminalPreview,records:readonl
   const parts=[...preview.parts]
   let at=0,matchedReply=false
   for(const event of round){
-    if(event.kind==='end'&&(submitted>=0||matchedReply))return
+    if(event.kind==='end'&&(submitted>=0||matchedReply||!preview.active))return
     const i=parts.findIndex((part,index)=>index>=at&&(part.kind==='assistant'&&event.kind==='assistant'&&
       comparable(normalize(part.text),normalize(event.text))||
       part.kind==='tool'&&event.kind==='start'&&confirmed&&(!part.name||part.name.toLowerCase()===event.name?.toLowerCase())))
@@ -336,5 +336,6 @@ export function reconcileTerminalPreview(preview:TerminalPreview,records:readonl
     }
     parts.splice(i,1)
   }
+  if(!preview.active&&parts.length===0&&!preview.thinking&&!preview.status)return
   return parts
 }

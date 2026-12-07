@@ -255,12 +255,14 @@ export type AttachDeps = {
   probe: (args: string[], signal: AbortSignal) => Promise<string>
   protocol?: 'v1' | 'legacy'
   hostVersion?: (signal: AbortSignal) => Promise<{ version: string; supportsLaunch: boolean }>
+  hostEnsure?: (runtime: 'managed' | 'native', sid: string, directory: string, signal: AbortSignal) => Promise<string>
+  hostInspect?: (runtime: 'managed' | 'native', sid: string, signal: AbortSignal) => Promise<string>
   hostConfirm?: (
     runtime: 'managed' | 'native',
     sid: string,
     token: string,
     signal: AbortSignal,
-  ) => Promise<{ confirmed: boolean; identity?: string; session?: string }>
+  ) => Promise<{ confirmed: boolean; identity?: string; session?: string; detachedPeers?: number }>
 }
 export const probe: AttachDeps['probe'] = (args, signal) =>
   new Promise((resolve, reject) =>
@@ -312,10 +314,12 @@ export class RemoteAttach {
   private first?: LegacyLaunch & { resume?: ColdResume }
   private pendingEnsureDir?: string
   private pendingFreshLaunch?: FreshLaunchSpec
+  private isFreshSession = false
   private resolving = false
   private clientToken?: string
   private messageInFlight?:'enter'|'sendNow'
   connectedSession?: string
+  peersDetachedOnConfirm = false
   constructor(
     readonly target: RemoteBinding,
     private deps: AttachDeps,
@@ -343,6 +347,7 @@ export class RemoteAttach {
       }
     } else if (freshLaunch && this.usesProtocolV1()) {
       this.pendingFreshLaunch = freshLaunch
+      this.isFreshSession = true
     } else if (ensureDirectory && this.usesProtocolV1()) {
       this.pendingEnsureDir = ensureDirectory
     }
@@ -357,8 +362,10 @@ export class RemoteAttach {
     missingTmux = false,
     block?: { blockKind?: RemoteStatus['blockKind']; blockPids?: number[]; blockInstances?: RemoteStatus['blockInstances'] },
   ) {
+    if (phase === 'connected' || phase === 'paused') this.isFreshSession = false
     this.status = {
       phase,
+      ...(this.isFreshSession && phase === 'connecting' ? { creating: true as const } : {}),
       reason,
       identity: this.target.identity,
       clientToken: this.clientToken,
@@ -372,11 +379,25 @@ export class RemoteAttach {
   /** 仅限只读查询当前会话远端进程状态（用于冲突/外部忙碌旁观态自动检测空闲接管）。 */
   async inspectSession(): Promise<ReturnType<typeof parseEnsureReport> | undefined> {
     if (this.stopped || !this.usesProtocolV1() || !this.target.claudeSessionId) return undefined
+    const sid = this.target.claudeSessionId.toLowerCase()
     try {
-      const out = await this.deps.probe(
-        [...sshArgs(this.target.host, false), inspectCommand('managed', this.target.claudeSessionId.toLowerCase())],
-        this.lifetime.signal,
-      )
+      let out: string
+      if (this.deps.hostInspect) {
+        try {
+          out = await this.deps.hostInspect('managed', sid, this.lifetime.signal)
+        } catch (err) {
+          if ((err as { protocolError?: boolean })?.protocolError) throw err
+          out = await this.deps.probe(
+            [...sshArgs(this.target.host, false), inspectCommand('managed', sid)],
+            this.lifetime.signal,
+          )
+        }
+      } else {
+        out = await this.deps.probe(
+          [...sshArgs(this.target.host, false), inspectCommand('managed', sid)],
+          this.lifetime.signal,
+        )
+      }
       return parseEnsureReport(out)
     } catch {
       return undefined
@@ -723,10 +744,23 @@ export class RemoteAttach {
         let ensureOk = false
         for (let ensureAttempt = 0; ensureAttempt < 2; ensureAttempt++) {
           try {
-            const ensureOut = await this.deps.probe(
-              [...sshArgs(this.target.host, false), cmd],
-              this.lifetime.signal,
-            )
+            let ensureOut: string
+            if (this.deps.hostEnsure) {
+              try {
+                ensureOut = await this.deps.hostEnsure(runtime, id, ensureDir, this.lifetime.signal)
+              } catch (err) {
+                if ((err as { protocolError?: boolean })?.protocolError) throw err
+                ensureOut = await this.deps.probe(
+                  [...sshArgs(this.target.host, false), cmd],
+                  this.lifetime.signal,
+                )
+              }
+            } else {
+              ensureOut = await this.deps.probe(
+                [...sshArgs(this.target.host, false), cmd],
+                this.lifetime.signal,
+              )
+            }
             if (this.stopped) return
             const report = parseEnsureReport(ensureOut)
             const canonicalActive =
@@ -812,16 +846,30 @@ export class RemoteAttach {
     this.proc = proc
     const check = (this.check = new AbortController())
     let diagnostic = ''
+    let recentOutput = ''
+    let firstOutputSeen = false
+    let wakeOnFirstOutput: (() => void) | undefined
     proc.onData((data) => {
       if (this.proc !== proc) return
+      if (!firstOutputSeen) {
+        firstOutputSeen = true
+        wakeOnFirstOutput?.()
+        wakeOnFirstOutput = undefined
+      }
       if (this.status.phase === 'connecting') diagnostic = (diagnostic + data).slice(-2000)
+      recentOutput = (recentOutput + data).slice(-512)
       this.output(data)
     })
     proc.onExit(({ exitCode }) => {
       if (this.proc !== proc) return
+      const wasConnected = this.status.phase === 'connected'
       this.proc = undefined
       check.abort()
       this.connectedSession = undefined
+      if (exitCode === 0 && wasConnected && /\[detached\b/i.test(recentOutput)) {
+        this.state('paused', '已在其他客户端接管，本端已自动离线')
+        return
+      }
       const failure = classifyProtocolError(diagnostic, exitCode)
       if (failure.transient) {
         this.state('waiting', failure.reason)
@@ -836,13 +884,28 @@ export class RemoteAttach {
     let transient = false
     let confirmedIdentity: string | undefined
     let confirmedSession: string | undefined
+    let peersDetached = false
     let useFastConfirm = Boolean(this.deps.hostConfirm)
     const maxAttempts = useFastConfirm ? 24 : 16
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (this.proc !== proc || this.stopped || check.signal.aborted) return
       if (useFastConfirm) {
-        const delayMs = attempt === 0 ? 180 : attempt < 8 ? 200 : 350
-        const alive = await sleepAbortable(delayMs, check.signal)
+        const delayMs = attempt === 0 ? 50 : attempt < 8 ? 80 : 140
+        const alive = await new Promise<boolean>(resolve => {
+          if (check.signal.aborted) { resolve(false); return }
+          if (attempt === 0 && firstOutputSeen) { resolve(true); return }
+          const done = (ok: boolean) => {
+            clearTimeout(timer)
+            check.signal.removeEventListener('abort', onAbort)
+            if (wakeOnFirstOutput === onFirst) wakeOnFirstOutput = undefined
+            resolve(ok)
+          }
+          const onAbort = () => done(false)
+          const onFirst = () => done(true)
+          const timer = setTimeout(() => done(true), delayMs)
+          check.signal.addEventListener('abort', onAbort, { once: true })
+          if (attempt === 0) wakeOnFirstOutput = onFirst
+        })
         if (!alive || this.proc !== proc || this.stopped) return
         try {
           const res = await this.deps.hostConfirm!(runtime, id, token, check.signal)
@@ -850,6 +913,7 @@ export class RemoteAttach {
             confirmedOk = true
             confirmedIdentity = res.identity
             confirmedSession = res.session
+            peersDetached = res.detachedPeers !== undefined
             break
           }
           continue
@@ -918,6 +982,7 @@ export class RemoteAttach {
     if (!this.connectedSession) this.connectedSession = canonicalSession(id)
     diagnostic = ''
     this.retries = 0
+    this.peersDetachedOnConfirm = peersDetached
     this.state('connected')
   }
 
@@ -1039,7 +1104,7 @@ export class RemoteAttach {
     try {
       // 按终端的括号粘贴协议发送。把回车放到下一次写入，避免 CLI 将它并入粘贴文本。
       proc!.write('\x1b[200~'+text.replace(/\n/g,'\r')+'\x1b[201~')
-      await new Promise<void>(resolve=>setTimeout(resolve,100))
+      await new Promise<void>(resolve=>setTimeout(resolve,text.length<=400 && !text.includes('\n') ? 50 : 100))
       if(!current())return 'uncertain'
       proc!.write('\r')
       return 'written'

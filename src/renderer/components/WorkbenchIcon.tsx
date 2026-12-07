@@ -29,5 +29,6 @@ const paths={
   plus:'M12 5v14M5 12h14', close:'M6 6l12 12M18 6 6 18',
   plusCircle:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0z M12 8v8 M8 12h8',
   reload:'M20 9a8 8 0 1 0 0 7 M20 3v6h-6',
+  reconnect:'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
 }
 export default function WorkbenchIcon({name}:{name:keyof typeof paths}){return <svg className="wbicon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]}/></svg>}

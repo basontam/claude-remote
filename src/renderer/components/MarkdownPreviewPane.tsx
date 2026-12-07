@@ -1,21 +1,38 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import Markdown, { type Components } from 'react-markdown'
 import gfm from 'remark-gfm'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import 'katex/dist/katex.min.css'
 import { extractMarkdownHeadings, headingSlug, highlightCode } from '../utils/codeHighlight'
+import { preprocessMathMarkdown } from '../utils/mathMarkdown'
+import { CalloutCard, extractCalloutFromBlockquote } from '../utils/markdownCallouts'
+import { splitDisclosureBlocks } from '../utils/markdownDisclosure'
+import { parseDelimitedTable, tryParseStructuredJson } from '../utils/csvRender'
 import { CopyText } from './ChatMarkdown'
 import CodePreviewPane from './CodePreviewPane'
+import MermaidBlock from './MermaidBlock'
+import DiffBlock from './DiffBlock'
+import CsvTableBlock from './CsvTableBlock'
+import JsonTreeBlock from './JsonTreeBlock'
+import InlineChatImage, { isPreviewableImagePath, loadLocalCachedImageUrl } from './InlineChatImage'
 import Icon from './WorkbenchIcon'
 import './FilePreview.css'
+import './RichMarkdown.css'
 
 const MAX_PREVIEW_BYTES = 1024 * 1024 // 1 MiB
 
+export type ResolvePreviewImage = (src: string) => Promise<{ url: string; revoke: boolean } | null>
+
 interface Props {
   filePath: string
+  copyPath?: string
   line?: number
   embedded?: boolean
   fullscreen?: boolean
   onToggleFullscreen?: () => void
   onOpenRelativePath?: (relativePath: string) => void
+  resolveImage?: ResolvePreviewImage
   onClose?: () => void
 }
 
@@ -35,13 +52,89 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function isWindowsDrivePath(value: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(value)
+}
+
+function resolveLocalSiblingPath(baseFilePath: string, href: string): string | null {
+  const clean = href.split(/[?#]/)[0].trim()
+  if (!clean) return null
+  if (isWindowsDrivePath(clean)) return clean
+  if (/^[a-z][\w+.-]*:/i.test(clean) || clean.startsWith('//')) return null
+  if (clean.startsWith('/')) return clean
+  const sep = baseFilePath.includes('\\') && !baseFilePath.includes('/') ? '\\' : '/'
+  const parts = baseFilePath.replace(/\\/g, '/').split('/')
+  parts.pop()
+  for (const seg of clean.replace(/\\/g, '/').split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length > 1) parts.pop()
+    } else {
+      parts.push(seg)
+    }
+  }
+  const joined = parts.join(sep)
+  return joined || null
+}
+
+function DocMarkdownContent({
+  content,
+  components,
+}: {
+  content: string
+  components: Components
+}) {
+  const segments = useMemo(() => splitDisclosureBlocks(content), [content])
+  const urlTransform = (url: string) => {
+    const trimmed = url.trim()
+    if (/^(?:javascript|vbscript|data|file):/i.test(trimmed)) return ''
+    return trimmed
+  }
+  return (
+    <>
+      {segments.map((seg, idx) => {
+        if (seg.type === 'details') {
+          return (
+            <details key={`doc-det-${idx}`} className="chat-disclosure" open={seg.defaultOpen || undefined}>
+              <summary className="chat-disclosure-summary">
+                <span className="chat-disclosure-caret" aria-hidden="true">
+                  ▸
+                </span>
+                <span>{seg.summary}</span>
+              </summary>
+              <div className="chat-disclosure-body">
+                <DocMarkdownContent content={seg.body} components={components} />
+              </div>
+            </details>
+          )
+        }
+        const processed = preprocessMathMarkdown(seg.content)
+        return (
+          <Markdown
+            key={`doc-md-${idx}`}
+            skipHtml
+            remarkPlugins={[gfm, remarkMath]}
+            rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'ignore', trust: false }]]}
+            urlTransform={urlTransform}
+            components={components}
+          >
+            {processed}
+          </Markdown>
+        )
+      })}
+    </>
+  )
+}
+
 export default function MarkdownPreviewPane({
   filePath,
+  copyPath,
   line,
   embedded,
   fullscreen,
   onToggleFullscreen,
   onOpenRelativePath,
+  resolveImage,
   onClose,
 }: Props) {
   // 带行号跳转（如 README.md:42）时默认以只读源码模式定位到该行；否则默认以 Markdown 渲染模式查看。
@@ -54,6 +147,8 @@ export default function MarkdownPreviewPane({
   const scrollRef = useRef<HTMLDivElement>(null)
   const openRelativeRef = useRef(onOpenRelativePath)
   openRelativeRef.current = onOpenRelativePath
+  const resolveImageRef = useRef(resolveImage)
+  resolveImageRef.current = resolveImage
 
   useEffect(() => {
     setMode(line ? 'source' : 'preview')
@@ -118,11 +213,18 @@ export default function MarkdownPreviewPane({
     else if (!fullscreen) setShowToc(false)
   }, [fullscreen, headings.length])
 
-  const scrollToHeading = (id: string) => {
+  const scrollToAnchor = (rawId: string) => {
     const container = scrollRef.current
     if (!container) return
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(rawId) : rawId.replace(/["\\]/g, '\\$&')
+    const byId = container.querySelector<HTMLElement>(`#${escaped}`)
+    if (byId) {
+      byId.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      return
+    }
+    const targetSlug = headingSlug(rawId)
     const target = Array.from(container.querySelectorAll<HTMLElement>('[data-md-heading-id]')).find(
-      el => el.dataset.mdHeadingId === id,
+      el => el.dataset.mdHeadingId === targetSlug,
     )
     target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
@@ -144,6 +246,7 @@ export default function MarkdownPreviewPane({
       <CodePreviewPane
         key={filePath}
         filePath={filePath}
+        copyPath={copyPath}
         line={line}
         embedded={embedded}
         fullscreen={fullscreen}
@@ -190,26 +293,37 @@ export default function MarkdownPreviewPane({
       const id = nextHeadingId(children)
       return <h6 data-md-heading-id={id}>{children}</h6>
     },
+    blockquote: ({ children }) => {
+      const callout = extractCalloutFromBlockquote(children)
+      if (callout) return <CalloutCard callout={callout} />
+      return <blockquote>{children}</blockquote>
+    },
     input: ({ type, checked }) =>
-      type === 'checkbox' ? <input type="checkbox" checked={!!checked} disabled readOnly aria-label="只读任务项" /> : null,
+      type === 'checkbox' ? (
+        <input type="checkbox" className="chat-task-checkbox" checked={!!checked} disabled readOnly aria-label="只读任务项" />
+      ) : null,
     table: ({ children }) => (
       <div className="md-table-wrap">
         <table>{children}</table>
       </div>
     ),
-    a: ({ href, children }) => {
+    a: ({ href, children, ...rest }) => {
       const raw = (href || '').trim()
       if (!raw) return <span>{children}</span>
       if (raw.startsWith('#')) {
         let anchor = raw.slice(1)
-        try { anchor = decodeURIComponent(anchor) } catch { /* A literal percent is valid heading text. */ }
-        const targetId = headingSlug(anchor)
+        try {
+          anchor = decodeURIComponent(anchor)
+        } catch {
+          /* A literal percent is valid heading text. */
+        }
         return (
           <a
+            {...rest}
             href={raw}
             onClick={e => {
               e.preventDefault()
-              scrollToHeading(targetId)
+              scrollToAnchor(anchor)
             }}
           >
             {children}
@@ -250,18 +364,69 @@ export default function MarkdownPreviewPane({
       }
       return <span title={raw}>{children}</span>
     },
-    img: ({ alt, src }) => (
-      <span className="md-img-chip" title={typeof src === 'string' ? src : undefined}>
-        🖼 {alt || (typeof src === 'string' ? src.split('/').pop() : '图片')}
-      </span>
-    ),
+    img: ({ alt, src }) => {
+      const raw = typeof src === 'string' ? src.trim() : ''
+      if (!raw) {
+        return <span className="md-img-chip">🖼 {alt || '图片'}</span>
+      }
+      let decoded = raw
+      try {
+        decoded = decodeURIComponent(raw)
+      } catch {}
+      const label = alt || decoded.split(/[\\/]/).pop() || '图片'
+      if (isPreviewableImagePath(decoded) && (isWindowsDrivePath(decoded) || (!/^[a-z][\w+.-]*:/i.test(decoded) && !decoded.startsWith('//')))) {
+        if (resolveImageRef.current) {
+          return (
+            <InlineChatImage
+              alt={alt}
+              title={decoded}
+              cacheKey={`doc-remote:${filePath}:${decoded}`}
+              load={() => resolveImageRef.current!(decoded)}
+              onOpenInspector={openRelativeRef.current ? () => openRelativeRef.current?.(decoded) : undefined}
+              fallbackText={label}
+            />
+          )
+        }
+        const localPath = resolveLocalSiblingPath(filePath, decoded)
+        if (localPath) {
+          return (
+            <InlineChatImage
+              alt={alt}
+              title={decoded}
+              cacheKey={`local:${localPath}`}
+              load={() => loadLocalCachedImageUrl(localPath)}
+              onOpenInspector={openRelativeRef.current ? () => openRelativeRef.current?.(decoded) : undefined}
+              fallbackText={label}
+            />
+          )
+        }
+      }
+      return (
+        <span className="md-img-chip" title={raw}>
+          🖼 {label}
+        </span>
+      )
+    },
     pre: ({ children, node }) => {
       const child = node?.children?.[0]
       const cls = child?.type === 'element' ? child.properties.className : null
       const lang = Array.isArray(cls)
         ? String(cls.find(c => String(c).startsWith('language-')) || '').replace(/^language-/, '')
         : ''
+      const lower = lang.trim().toLowerCase()
       const code = literalText(children).replace(/\n$/, '')
+      if (lower === 'mermaid') {
+        return <MermaidBlock code={code} />
+      }
+      if (lower === 'diff' || lower === 'patch') {
+        return <DiffBlock code={code} />
+      }
+      if ((lower === 'csv' || lower === 'tsv') && parseDelimitedTable(code, lower === 'tsv' ? '\t' : ',')) {
+        return <CsvTableBlock code={code} lang={lang} variant="doc" />
+      }
+      if ((lower === 'json' || lower === 'jsonc') && tryParseStructuredJson(code)) {
+        return <JsonTreeBlock code={code} lang={lang} variant="doc" />
+      }
       const tokens = highlightCode(code, lang, { maxBytes: 128 * 1024, maxLines: 2000 })
       return (
         <div className="md-code-block">
@@ -272,7 +437,11 @@ export default function MarkdownPreviewPane({
           <pre>
             <code>
               {tokens.map((tok, i) =>
-                tok.kind === 'plain' ? tok.text : <span key={i} className={`tok-${tok.kind}`}>{tok.text}</span>,
+                tok.kind === 'plain' ? tok.text : (
+                  <span key={i} className={`tok-${tok.kind}`}>
+                    {tok.text}
+                  </span>
+                ),
               )}
             </code>
           </pre>
@@ -291,11 +460,6 @@ export default function MarkdownPreviewPane({
             </span>
           )}
           {modeToggle}
-          <span className="fp-badge fp-badge-lang">Markdown</span>
-          <span className="fp-badge fp-badge-ro" title="只读预览，不支持编辑">
-            <Icon name="lock" />
-            只读
-          </span>
         </div>
         <div className="fp-toolbar-group">
           {headings.length > 0 && (
@@ -309,6 +473,7 @@ export default function MarkdownPreviewPane({
               目录 ({headings.length})
             </button>
           )}
+          {copyPath && <CopyText value={copyPath} label="复制路径" />}
           {rawContent && <CopyText value={rawContent} label="复制原文" />}
           {onToggleFullscreen && (
             <button
@@ -344,7 +509,7 @@ export default function MarkdownPreviewPane({
                 className="md-toc-item"
                 data-level={item.level}
                 title={item.text}
-                onClick={() => scrollToHeading(item.id)}
+                onClick={() => scrollToAnchor(item.id)}
               >
                 {item.text}
               </button>
@@ -358,18 +523,7 @@ export default function MarkdownPreviewPane({
           {!loading && !error && !rawContent.trim() && <div className="md-empty">文档为空</div>}
           {!loading && !error && rawContent.trim() && (
             <article className="md-article">
-              <Markdown
-                skipHtml
-                remarkPlugins={[gfm]}
-                urlTransform={url => {
-                  const trimmed = url.trim()
-                  if (/^(?:javascript|vbscript|data|file):/i.test(trimmed)) return ''
-                  return trimmed
-                }}
-                components={components}
-              >
-                {rawContent}
-              </Markdown>
+              <DocMarkdownContent content={rawContent} components={components} />
             </article>
           )}
         </div>
@@ -377,8 +531,6 @@ export default function MarkdownPreviewPane({
 
       <div className="fp-status">
         <div className="fp-status-group">
-          <span>只读</span>
-          <span>Markdown</span>
           <span>{stats.lineCount} 行</span>
           <span>{stats.charCount} 字</span>
           <span>{formatBytes(stats.bytes)}</span>

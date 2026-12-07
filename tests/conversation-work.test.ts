@@ -250,8 +250,9 @@ describe('ConversationTurn 折叠渲染行为', () => {
       totalTokens: 74700,
     })
     const formatted = formatTurnStats(stats!, Date.parse('2026-12-03T14:01:00.000Z'))
-    expect(formatted).toContain('完成')
-    expect(formatted).toContain('用时 42 秒')
+    expect(formatted).toMatch(/\d{2}:\d{2}/)
+    expect(formatted).not.toContain('完成')
+    expect(formatted).not.toContain('用时')
     expect(formatted).toContain('消耗 74.7k tokens')
   })
 
@@ -279,5 +280,21 @@ describe('ConversationTurn 折叠渲染行为', () => {
       results: grouped.results,
       hasLiveActivity: true,
     })).toBe(false)
+  })
+
+  it('取消或未切换的 /effort 与 /model 不会生成空轮次，也不遮挡上一轮结束统计', () => {
+    const records: Event[] = [
+      ev('u1', 'user', { text: '检查配置', time: '2026-12-05T10:00:00.000Z' }),
+      ev('a1', 'assistant', { text: '已核对完成。', time: '2026-12-05T10:00:08.000Z' }),
+      ev('e1', 'end', { history: 'end_turn', time: '2026-12-05T10:00:09.000Z' }),
+      ev('c1', 'user', { text: '<command-name>/effort</command-name><command-args></command-args>', time: '2026-12-05T10:01:00.000Z' }),
+      ev('o1', 'user', { text: '<local-command-stdout>Cancelled</local-command-stdout>', time: '2026-12-05T10:01:00.000Z' }),
+      ev('c2', 'user', { text: '<command-name>/model</command-name><command-args></command-args>', time: '2026-12-05T10:02:00.000Z' }),
+      ev('o2', 'user', { text: '<local-command-stdout>Kept model as claude-opus-4-6</local-command-stdout>', time: '2026-12-05T10:02:00.000Z' }),
+    ]
+    const grouped = groupConversationRecords(records)
+    expect(grouped.turns).toHaveLength(1)
+    expect(grouped.turns[0][0].id).toBe('u1')
+    expect(grouped.endedTurns.has('u1')).toBe(true)
   })
 })

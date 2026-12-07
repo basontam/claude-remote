@@ -10,11 +10,12 @@ const MATH_SIGNAL_RE = /[\\^_{}=<>+\-*/|∫∑∏√∞≤≥≠≈±×÷∂∇�
 
 function isLikelyCurrencyOrProse(inner: string, nextCharAfterClose: string): boolean {
   if (!inner || /^\s|\s$/.test(inner)) return true
-  // `$100 and $200` / `$149.70 · $200` -> inner starts with digits and contains spaces or prose words without LaTeX commands
-  if (/^\d[\d,.]*(?:\s|$)/.test(inner) && !MATH_SIGNAL_RE.test(inner)) return true
+  // `$100 and $200` / `$149.70 · $200` -> inner starts with digits followed by whitespace (preserve bare inline math like `$0.27$` / `$0.45$`)
+  if (/^\d[\d,.]*\s/.test(inner) && !MATH_SIGNAL_RE.test(inner)) return true
   if (/^\d[\d,.]*\s+[\p{L}\u3400-\u9fff]/u.test(inner) && !inner.includes('\\')) return true
-  // Followed immediately by digit right after closing `$` like `$100 to $200` where closing `$` actually opens `$200`
-  if (/^\d/.test(nextCharAfterClose) && /^\d[\d,.]*\s/.test(inner) && !inner.includes('\\')) return true
+  // Currency list/range glued before another `$` (e.g. `$100-$200`, `$100/$200`, `$100,$200`, `$100$200`, `$100k-$200k`, `$100,$x$`)
+  if (/^\d[\d,.]*[,;:]$/.test(inner)) return true
+  if (/^\d/.test(nextCharAfterClose) && /^\d[\d,.]*(?:[kKmMbBtT])?(?:[\s\-\u2013\u2014~\/,:;]|$)/.test(inner) && !inner.includes('\\')) return true
   // Contains CJK outside \text{...} / \mathrm{...} / \operatorname{...} and has no strong math syntax
   if (CJK_RE.test(inner)) {
     const strippedText = inner.replace(/\\(?:text|mathrm|textbf|textit|operatorname|mbox)\s*\{[^{}]*\}/g, '')
@@ -62,7 +63,7 @@ function normalizeTextSegment(segment: string): string {
           const body = segment.slice(i + 2, close).trim()
           if (body.length > 0 && !body.includes('\n\n')) {
             // Collapse single line breaks inside inline math so remark-math parses reliably
-            const inlineBody = body.replace(/\s*\n\s*/g, ' ')
+            const inlineBody = body.replace(/\s*\n\s*/g, ' ').replace(/(^|[^\\])((?:\\\\)*)%/g, '$1$2\\%')
             out += '$' + inlineBody + '$'
             i = close + 2
             continue
@@ -117,7 +118,9 @@ function normalizeTextSegment(segment: string): string {
           i += 1
           continue
         }
-        out += '$' + inner + '$'
+        // 单行行内公式内不会存在行尾 LaTeX 注释，自动转义裸 `%` 防止 `$5%$` / `$\sigma = 25%$` 截断公式
+        const safeInner = inner.replace(/(^|[^\\])((?:\\\\)*)%/g, '$1$2\\%')
+        out += '$' + safeInner + '$'
         i = close + 1
         continue
       }

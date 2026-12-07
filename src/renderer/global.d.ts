@@ -24,7 +24,7 @@ declare global {
       remote: {
         prefer(id:number|null,selectedHost?:string):Promise<void>
         subagentTranscript(id:number,tool:string,childId:string,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
-        transcript(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
+        transcript(id:number,identity:string,offset:number,knownAgents?:import('../shared/conversation').KnownAgentHint[],forceReconcile?:boolean):Promise<import('../shared/conversation').TranscriptPage>
         peekTranscript?(id:number,identity:string,offset:number):Promise<import('../shared/conversation').TranscriptPage>
         earlierTranscript(id:number,identity:string,before:number):Promise<import('../shared/conversation').TranscriptPage>
         verifyFile(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string):Promise<{state:string;at?:number;relative?:string}>
@@ -36,6 +36,7 @@ declare global {
         onProgress(cb:(req:string,bytes:number,size:number)=>void):()=>void
         status(id:number): Promise<RemoteStatus | undefined>
         retry(id:number): Promise<void>
+        detachPeers?(id:number): Promise<{ detached: number; reason?: string }>
         continueSession(id:number, hostDirectory?:string): Promise<void>
         reclaim?(id:number, expectedPid:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
         resolveConflict?(id:number, keepPid:number, terminatePids:number[], hostDirectory?:string): Promise<{ ok: boolean; error?: string }>

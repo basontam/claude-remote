@@ -16,7 +16,7 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 6px 10px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--desk-line);
   background: var(--desk-side);
   flex-shrink: 0;
@@ -441,7 +441,7 @@
   min-width: 0;
   min-height: 0;
   overflow: auto;
-  padding: 18px clamp(16px, 2.6vw, 34px) 36px;
+  padding: 16px clamp(16px, 2.4cqi, 32px) 36px;
   scrollbar-width: thin;
   user-select: text;
 }
@@ -451,10 +451,12 @@
   font-size: 14px;
   line-height: 1.75;
   overflow-wrap: anywhere;
+  max-width: 920px;
+  margin: 0 auto;
 }
 
 .fp-shell[data-fullscreen="true"] .md-article {
-  max-width: 880px;
+  max-width: 960px;
   margin: 0 auto;
   font-size: 15px;
   line-height: 1.8;
@@ -561,6 +563,26 @@
   border-radius: 5px;
   background: var(--desk-field);
   border: 1px solid color-mix(in srgb, var(--desk-line) 75%, transparent);
+}
+
+.md-article .katex {
+  font-size: 1.04em;
+  color: inherit;
+}
+
+.md-article .katex-display {
+  margin: 0.9em 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--desk-field) 55%, transparent);
+}
+
+.md-article .katex-display > .katex {
+  display: inline-block;
+  text-align: center;
+  min-width: 100%;
 }
 
 .md-article a {

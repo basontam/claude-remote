@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld('ttmux', {
   remote: {
     prefer:(id:number|null,selectedHost?:string)=>ipcRenderer.invoke('remote:prefer',id,selectedHost),
     subagentTranscript:(id:number,tool:string,childId:string,identity:string,offset:number)=>ipcRenderer.invoke('remote:subagent-transcript',id,tool,childId,identity,offset),
-    transcript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:transcript',id,identity,offset),
+    transcript:(id:number,identity:string,offset:number,knownAgents?:import('../shared/conversation').KnownAgentHint[],forceReconcile?:boolean)=>ipcRenderer.invoke('remote:transcript',id,identity,offset,knownAgents,forceReconcile),
     peekTranscript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:peek-transcript',id,identity,offset),
     earlierTranscript:(id:number,identity:string,before:number)=>ipcRenderer.invoke('remote:earlierTranscript',id,identity,before),
     verifyFile:(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string)=>ipcRenderer.invoke('remote:verify-file',id,key,path,pair,projectRoot),
@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     },
     status: (id:number) => ipcRenderer.invoke('remote:status',id),
     retry: (id:number) => ipcRenderer.invoke('remote:retry',id),
+    detachPeers: (id:number) => ipcRenderer.invoke('remote:detach-peers',id),
     continueSession: (id:number, hostDirectory?:string) => ipcRenderer.invoke('remote:continue',id,hostDirectory),
     reclaim: (id:number, expectedPid:number, hostDirectory?:string) => ipcRenderer.invoke('remote:reclaim',id,expectedPid,hostDirectory),
     resolveConflict: (id:number, keepPid:number, terminatePids:number[], hostDirectory?:string) => ipcRenderer.invoke('remote:resolve-conflict',id,keepPid,terminatePids,hostDirectory),

@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { ConversationEvent as Event, Reference } from '../../shared/conversation'
-import ChatMarkdown, { CopyText, linkedText } from './ChatMarkdown'
+import ChatMarkdown, { CopyText, linkedText, type LinkContext } from './ChatMarkdown'
+import DiffBlock from './DiffBlock'
+import { ansiSegmentClassName, hasAnsiCodes, isPlainAnsiStyle, parseAnsiSegments } from '../utils/ansiRender'
 import { deliveryReference } from './fileReference'
 
 // 共享单秒表时钟：多工具并行运行时全局只挂一个 setInterval，避免 N 个计时器并发重绘。
@@ -79,6 +81,36 @@ function ToolIcon({ name, working }: { name?: string; working: boolean }) {
   )
 }
 
+function renderToolPreOutput(text: string, ctx: LinkContext) {
+  if (!hasAnsiCodes(text)) {
+    return <pre>{linkedText(text, ctx)}</pre>
+  }
+  const segments = parseAnsiSegments(text)
+  return (
+    <pre className="chat-ansi-pre">
+      {segments.map((seg, idx) => {
+        const content = linkedText(seg.text, ctx)
+        if (isPlainAnsiStyle(seg.style)) {
+          return <React.Fragment key={idx}>{content}</React.Fragment>
+        }
+        const className = ansiSegmentClassName(seg.style) || undefined
+        const inlineStyle: React.CSSProperties | undefined =
+          seg.style.fgHex || seg.style.bgHex
+            ? {
+                ...(seg.style.fgHex ? { color: seg.style.fgHex } : {}),
+                ...(seg.style.bgHex ? { backgroundColor: seg.style.bgHex } : {}),
+              }
+            : undefined
+        return (
+          <span key={idx} className={className} style={inlineStyle}>
+            {content}
+          </span>
+        )
+      })}
+    </pre>
+  )
+}
+
 export default function ToolRow({
   event,
   result,
@@ -123,7 +155,7 @@ export default function ToolRow({
       if (line.startsWith('+') && !line.startsWith('+++')) added++
       else if (line.startsWith('-') && !line.startsWith('---')) removed++
     }
-    return { lines, added, removed }
+    return { raw, lines, added, removed }
   }, [isEdit, result?.patch, event.before, event.after])
 
   const todoSummary = useMemo(() => {
@@ -208,17 +240,15 @@ export default function ToolRow({
           </ul>
         )}
         {diffInfo && (
-          <pre className="chat-inline-diff">
-            {diffInfo.lines.map((line, i) => (
-              <div key={i} data-change={line[0]}>
-                {line}
-              </div>
-            ))}
-          </pre>
+          <DiffBlock
+            code={diffInfo.raw}
+            title={event.path ? event.path.split('/').filter(Boolean).pop() : '变更对比'}
+            compact
+          />
         )}
         {result?.text &&
           (!diffInfo || result.failed) &&
-          (md ? <ChatMarkdown ctx={ctx} value={result.text} /> : <pre>{linkedText(result.text, ctx)}</pre>)}
+          (md ? <ChatMarkdown ctx={ctx} value={result.text} /> : renderToolPreOutput(result.text, ctx))}
       </div>
     </details>
   )

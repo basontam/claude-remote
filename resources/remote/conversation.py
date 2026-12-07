@@ -188,6 +188,199 @@ def link_agents(parent, sid, requested):
     return linked
 
 
+TERMINAL_AGENT_PHASES = ("completed", "failed", "stopped")
+
+
+def unresolved_agents_in(evts):
+    """返回页内尚未进入终态的子智能体映射：unresolved_keys, unresolved_tasks, task_to_key。"""
+    phases = {}
+    key_to_child = {}
+    child_to_keys = {}
+    task_stops = set()
+    for e in evts:
+        if e.get("kind") == "start" and e.get("name") == "TaskStop" and identifier(e.get("tool")):
+            task_stops.add(e["tool"])
+        ag = e.get("agent")
+        if e.get("kind") == "agent" and isinstance(ag, dict):
+            key = identifier(ag.get("key"))
+            child = identifier(ag.get("childId"))
+            if key and child and ag.get("record") != "notice" and not key_to_child.get(key):
+                key_to_child[key] = child
+                child_to_keys.setdefault(child, set()).add(key)
+    by_child = {c: next(iter(ks)) for c, ks in child_to_keys.items() if len(ks) == 1}
+    for e in evts:
+        ag = e.get("agent")
+        if e.get("kind") == "agent" and isinstance(ag, dict):
+            rec = ag.get("record")
+            if rec == "link":
+                continue
+            key = identifier(ag.get("key"))
+            task = identifier(ag.get("taskId"))
+            if rec == "notice":
+                linked = by_child.get(task) if task else None
+                key = key if (key and (not linked or linked == key)) else linked
+            if not key:
+                continue
+            if phases.get(key) not in TERMINAL_AGENT_PHASES:
+                phases[key] = ag.get("phase")
+        elif e.get("kind") == "result":
+            tool = identifier(e.get("tool"))
+            stopped = identifier(e.get("stoppedAgentTask"))
+            if stopped and not e.get("failed") and tool in task_stops:
+                linked = by_child.get(stopped)
+                if linked and phases.get(linked) not in TERMINAL_AGENT_PHASES:
+                    phases[linked] = "stopped"
+            elif tool in phases and phases.get(tool) not in TERMINAL_AGENT_PHASES:
+                ap = e.get("agentPhase") or ("failed" if e.get("failed") else None)
+                if ap in TERMINAL_AGENT_PHASES:
+                    phases[tool] = ap
+    unresolved_keys = {k for k, p in phases.items() if p in ("queued", "running")}
+    unresolved_tasks = set()
+    task_to_key = {}
+    for k in unresolved_keys:
+        c = key_to_child.get(k)
+        if c:
+            unresolved_tasks.add(c)
+            if by_child.get(c) == k:
+                task_to_key[c] = k
+    return unresolved_keys, unresolved_tasks, task_to_key
+
+
+def terminal_resolved_in(evts, wanted_keys, wanted_tasks):
+    """返回本页输出中已确认进入终态的 key 与 taskId 集合。"""
+    resolved_keys, resolved_tasks = set(), set()
+    task_stops = set()
+    for e in evts:
+        if e.get("kind") == "start" and e.get("name") == "TaskStop" and identifier(e.get("tool")):
+            task_stops.add(e["tool"])
+    for e in evts:
+        ag = e.get("agent")
+        if e.get("kind") == "agent" and isinstance(ag, dict):
+            if ag.get("record") == "link" or ag.get("phase") not in TERMINAL_AGENT_PHASES:
+                continue
+            key = identifier(ag.get("key"))
+            task = identifier(ag.get("taskId")) or identifier(ag.get("childId"))
+            if key and key in wanted_keys:
+                resolved_keys.add(key)
+            if task and task in wanted_tasks:
+                resolved_tasks.add(task)
+        elif e.get("kind") == "result":
+            tool = identifier(e.get("tool"))
+            stopped = identifier(e.get("stoppedAgentTask"))
+            if stopped and stopped in wanted_tasks and not e.get("failed") and tool in task_stops:
+                resolved_tasks.add(stopped)
+            elif tool and tool in wanted_keys:
+                ap = e.get("agentPhase") or ("failed" if e.get("failed") else None)
+                if ap in TERMINAL_AGENT_PHASES:
+                    resolved_keys.add(tool)
+    return resolved_keys, resolved_tasks
+
+
+def reconcile_agent_notices(f, scan_start, scan_end, sid, wanted_keys, wanted_tasks, task_to_key, deadline):
+    """在指定字节区间按字节预过滤扫描，补齐跨分页或重连遗漏的子智能体终态事件。"""
+    if scan_start >= scan_end or not (wanted_keys or wanted_tasks):
+        return []
+    wanted_keys = set(wanted_keys)
+    wanted_tasks = set(wanted_tasks)
+    task_to_key = dict(task_to_key)
+    key_bytes = [k.encode("ascii") for k in wanted_keys]
+    task_bytes = [t.encode("ascii") for t in wanted_tasks]
+    f.seek(scan_start)
+    found = {}
+    task_stop_tools = set()
+    while f.tell() < scan_end and time.monotonic() < deadline:
+        pos = f.tell()
+        line = f.readline(16 * 1024 * 1024)
+        if not line or not line.endswith(b"\n"):
+            break
+        has_notice = b"<task-notification>" in line
+        has_stop_call = b'"TaskStop"' in line
+        has_local_agent = b'"local_agent"' in line
+        has_tool_result = b'"tool_result"' in line and any(kb in line for kb in key_bytes)
+        if not (has_notice or has_stop_call or has_local_agent or has_tool_result):
+            continue
+        if has_notice and not (any(kb in line for kb in key_bytes) or any(tb in line for tb in task_bytes)):
+            if not (has_stop_call or has_local_agent or has_tool_result):
+                continue
+        if has_local_agent and not any(tb in line for tb in task_bytes):
+            if not (has_notice or has_stop_call or has_tool_result):
+                continue
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(row, dict) or row.get("sessionId", sid) != sid or row.get("isSidechain") or row.get("isMeta"):
+            continue
+        if has_notice:
+            notice = agent_notice(row)
+            if notice:
+                ag = notice["agent"]
+                phase = ag.get("phase")
+                tool = identifier(ag.get("key"))
+                task = identifier(ag.get("taskId"))
+                if phase in TERMINAL_AGENT_PHASES and ((tool and tool in wanted_keys) or (task and task in wanted_tasks)):
+                    if not tool and task and task in task_to_key:
+                        ag["key"] = task_to_key[task]
+                    prev = found.get(notice["id"])
+                    if not prev or (notice.get("time") or "") >= (prev.get("time") or ""):
+                        found[notice["id"]] = notice
+                continue
+        role = row.get("type")
+        msg_obj = row.get("message") if isinstance(row.get("message"), dict) else {}
+        blocks = msg_obj.get("content", [])
+        if not isinstance(blocks, list):
+            continue
+        if role == "assistant" and has_stop_call:
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TaskStop":
+                    tid = identifier(b.get("id"))
+                    if tid:
+                        task_stop_tools.add(tid)
+        elif role == "user" and (has_local_agent or has_tool_result):
+            payload = row.get("toolUseResult")
+            meta = payload if isinstance(payload, dict) else {}
+            for index, b in enumerate(blocks):
+                if not isinstance(b, dict) or b.get("type") != "tool_result":
+                    continue
+                tool = identifier(b.get("tool_use_id"))
+                common = dict(id=str(row.get("uuid") or pos) + ":" + str(index), parent=row.get("parentUuid"),
+                              time=row.get("timestamp") or "", cwd=bounded(row.get("cwd"), 3000))
+                if has_local_agent and meta.get("task_type") == "local_agent" and not b.get("is_error"):
+                    stopped_task = identifier(meta.get("task_id"))
+                    if stopped_task in wanted_tasks and (scan_start > 0 or (tool and tool in task_stop_tools)):
+                        ev_id = common["id"] + ":agent-stop"
+                        key = task_to_key.get(stopped_task, "")
+                        found[ev_id] = dict(common, id=ev_id, kind="agent", text="",
+                                            agent=dict(key=key, taskId=stopped_task, record="notice", phase="stopped"))
+                        continue
+                if has_tool_result and tool in wanted_keys:
+                    child = identifier(meta.get("agentId"))
+                    if child and child not in wanted_tasks:
+                        wanted_tasks.add(child)
+                        task_bytes.append(child.encode("ascii"))
+                        task_to_key.setdefault(child, tool)
+                    phase = agent_phase(meta.get("status"))
+                    if meta.get("interrupted") or phase == "stopped":
+                        phase = "stopped"
+                    elif b.get("is_error"):
+                        phase = "failed"
+                    if phase in TERMINAL_AGENT_PHASES:
+                        content = b.get("content", "")
+                        if isinstance(content, list):
+                            content = "\n".join(bounded(i.get("text")) for i in content if isinstance(i, dict) and i.get("type") == "text")
+                        content = bounded(content or "\n".join(filter(None, [bounded(meta.get("stdout")), bounded(meta.get("stderr"))])))
+                        if child:
+                            ev = dict(common, kind="agent", text="",
+                                      agent=dict(key=tool, childId=child, record="update", phase=phase, result=content))
+                            found[ev["id"]] = ev
+                        else:
+                            ev_id = "agent-result:" + common["id"]
+                            ev = dict(common, id=ev_id, kind="agent", text="",
+                                      agent=dict(key=tool, record="update", phase=phase, result=content))
+                            found[ev_id] = ev
+    return list(found.values())
+
+
 def prompt_text(content):
     if isinstance(content, str):
         return content
@@ -740,8 +933,74 @@ def page(req):
         pending_agents = req.get("pendingAgents") or []
         if isinstance(pending_agents, list):
             wanted.extend(pending_agents[:32])
-        if wanted:
-            output.extend(link_agents(folder, sid, wanted))
+        reconcile_pairs = []
+        raw_reconcile = req.get("reconcileAgents")
+        if before is None and not reset and start > 0 and isinstance(raw_reconcile, list):
+            for item in raw_reconcile[:64]:
+                if isinstance(item, str):
+                    k, c = identifier(item), None
+                elif isinstance(item, dict):
+                    k, c = identifier(item.get("key")), identifier(item.get("childId"))
+                else:
+                    continue
+                if k:
+                    reconcile_pairs.append((k, c))
+                    if not c:
+                        wanted.append(k)
+        linked_events = link_agents(folder, sid, wanted) if wanted else []
+        if linked_events:
+            output.extend(linked_events)
+        seen_ids = None
+        if before is not None and end_offset < info.st_size:
+            unresolved_keys, unresolved_tasks, task_to_key = unresolved_agents_in(output)
+            if unresolved_keys or unresolved_tasks:
+                reconciled = reconcile_agent_notices(
+                    f, end_offset, info.st_size, sid,
+                    unresolved_keys, unresolved_tasks, task_to_key,
+                    time.monotonic() + 2.0,
+                )
+                f.seek(cursor)
+                if reconciled:
+                    seen_ids = {e["id"] for e in output}
+                    for ev in reconciled:
+                        if ev["id"] not in seen_ids:
+                            seen_ids.add(ev["id"])
+                            output.append(ev)
+        elif reconcile_pairs:
+            linked_map = {e["agent"]["key"]: e["agent"]["childId"] for e in linked_events if e.get("agent", {}).get("childId")}
+            req_keys, req_tasks = set(), set()
+            child_to_keys = {}
+            resolved_pairs = []
+            for k, c in reconcile_pairs:
+                c = c or linked_map.get(k)
+                resolved_pairs.append((k, c))
+                req_keys.add(k)
+                if c:
+                    req_tasks.add(c)
+                    child_to_keys.setdefault(c, set()).add(k)
+            done_keys, done_tasks = terminal_resolved_in(output, req_keys, req_tasks)
+            rem_keys, rem_tasks, rem_task_to_key = set(), set(), {}
+            for k, c in resolved_pairs:
+                if k in done_keys or (c and c in done_tasks):
+                    continue
+                rem_keys.add(k)
+                if c:
+                    rem_tasks.add(c)
+                    if len(child_to_keys.get(c, ())) == 1:
+                        rem_task_to_key[c] = k
+            if rem_keys or rem_tasks:
+                reconciled = reconcile_agent_notices(
+                    f, 0, start, sid,
+                    rem_keys, rem_tasks, rem_task_to_key,
+                    time.monotonic() + 2.5,
+                )
+                f.seek(cursor)
+                if reconciled:
+                    seen_ids = {e["id"] for e in output}
+                    for ev in reconciled:
+                        if ev["id"] not in seen_ids:
+                            seen_ids.add(ev["id"])
+                            output.append(ev)
         # 只在看到轮初输入、尚无工具，或看到有基线的结束事件时采样。旧日志不能重建现场。
         tail = [e for e in output if e["kind"] not in ("snapshot","agent","native-queue","thinking") and e.get("history") != "queued_command"]
         if before is not None or reset or not tail or f.tell() != info.st_size or root != os.path.normpath(root) or not root.startswith("/opt/claude-code/workspace/"):

@@ -14,6 +14,7 @@ import { parseRelayPayload } from './usageRelay'
 import { controlUsage, knownPermissionMode, latestSessionContext, quotaSample, type ApprovalAction, type ControlField, type ControlQuota, type ControlReply, type ControlRequest, type ControlTarget, type ControlView, type RemoteApprovalItem, type VerifiedSessionContext } from '../shared/sessionControls'
 
 const contextListeners=new Set<(reading:VerifiedSessionContext)=>void>()
+const idleListeners=new Set<(client:RemoteAttach,observedAt:number)=>void>()
 const nativeSendNow=new WeakMap<RemoteAttach,{token:string;identity:string;sid:string;generation:string;expires:number}>()
 const activeControls=new WeakSet<RemoteAttach>()
 const priorTokensCache = new Map<string, string[]>()
@@ -80,6 +81,10 @@ export function rememberAndGetPriorTokens(host: string, sid: string, currentToke
 export function onVerifiedSessionContext(listener:(reading:VerifiedSessionContext)=>void) {
   contextListeners.add(listener)
   return ()=>{contextListeners.delete(listener)}
+}
+export function onControlIdleObserved(listener:(client:RemoteAttach,observedAt:number)=>void) {
+  idleListeners.add(listener)
+  return ()=>{idleListeners.delete(listener)}
 }
 
 const compressedHelper=deflateSync(helper).toString('base64')
@@ -152,6 +157,35 @@ export function getSessionCatalog():Promise<SessionCatalog> {
   return catalog
 }
 
+export async function forceDetachPeers(client: RemoteAttach): Promise<{ detached: number; reason?: string }> {
+  const token = client.status.clientToken
+  const identity = client.status.identity
+  const sid = client.target.claudeSessionId
+  const session = client.connectedSession
+  if (client.status.phase !== 'connected' || !token || !identity || !sid || !session || !isValidConnectionToken(token)) {
+    return { detached: 0, reason: '远端会话尚未就绪' }
+  }
+  try {
+    const priors = rememberAndGetPriorTokens(client.target.host, sid, token)
+    const args: Record<string, unknown> = {
+      op: 'detach-peers',
+      force: true,
+      sid,
+      identity,
+      token,
+      session,
+      ...(priors.length ? { priorTokens: priors } : {}),
+      config: loadConfig().claudeConfigDirs?.[client.target.host] || '/opt/claude-code/home/.claude',
+    }
+    const { stdout } = await runControl(client, args)
+    const data = JSON.parse(stdout)
+    if (typeof data?.reason === 'string') return { detached: 0, reason: data.reason }
+    return { detached: typeof data?.detached === 'number' ? data.detached : 0 }
+  } catch {
+    return { detached: 0, reason: '断开其他客户端请求未完成' }
+  }
+}
+
 export function setupSessionControlsIPC(
   clientFor:(id:number)=>RemoteAttach|undefined,
   check:(e:IpcMainInvokeEvent)=>void,
@@ -205,7 +239,7 @@ export function setupSessionControlsIPC(
       const fallbackKey=lkgKeyFor(field,model)
       if(fallbackKey) void store.save(fallbackKey,choices,modelTypes)
     }
-    const buildReadReply=async(raw:any):Promise<ControlReply>=>{
+    const buildReadReply=async(raw:any, observedAt:number):Promise<ControlReply>=>{
       const sample = parseRelayPayload(JSON.stringify({...raw.sample,v:1,kind:'status',sid:target.sid}))
       if (sample && raw.sample?.sid!==target.sid) delete sample.effort
       const hook = raw.hook
@@ -231,11 +265,14 @@ export function setupSessionControlsIPC(
       const prevGeneration = generations.get(client)
       if(view.generation)generations.set(client,{token:target.token,generation:view.generation,since:view.modelSince??0})
       if (['prompt','pre_tool','post_tool','approval'].includes(hook?.kind)) {
-        if (hook.kind === 'approval' || !(view.phase === 'idle' && view.nativeInput === 'idle')) {
+        if (hook.kind === 'approval' || !(view.phase === 'menu' || (view.phase === 'idle' && view.nativeInput === 'idle'))) {
           view.phase=hook.kind==='approval'?'approval':'busy'
         }
       }
       if (view.nativeInput!==view.phase) delete view.nativeInput
+      if (view.phase==='idle' && view.nativeInput==='idle' && current()) {
+        for (const listener of idleListeners) listener(client, observedAt)
+      }
       if (view.nativeInput!=='busy') delete view.sendNow
       else {
         view.sendNow=view.sendNow===true && view.exclusive && !!view.generation && !running.has(client) && !client.nativeMessagePending
@@ -375,11 +412,13 @@ export function setupSessionControlsIPC(
           ...(request.op==='apply' && request.field==='model' && typeof request.index==='number' && menu?.modelTypes && request.index<menu.modelTypes.length?{expectedModelType:menu.modelTypes[request.index]}:{}),
           ...(request.op==='apply' && request.field==='model' && typeof menu?.checkedModelType==='string'?{checkedModelType:menu.checkedModelType}:{}),
         }:{}),
+        ...(request.op==='detach-peers' && request.force===true ? {force:true} : {}),
         ...(wantsSnapshot?{includeSnapshot:true}:{}),
         ...(wantsExtendedKeys?{enableExtendedKeys:true}:{}),
         ...(priors.length ? { priorTokens: priors } : {}),
         sid:target.sid, identity:target.identity, token:target.token, session:client.connectedSession, confirmation,
         config:loadConfig().claudeConfigDirs?.[client.target.host] || '/opt/claude-code/home/.claude'}
+      const requestStartedAt = Date.now()
       const {stdout}=await runControl(client,args)
       if (!current()) return {reason:'终端已断开或切换'}
       const data = JSON.parse(stdout)
@@ -464,13 +503,13 @@ export function setupSessionControlsIPC(
         return {menu:data.menu,scope:data.scope,model:menuModel}
       }
       if (request.op!=='read') {
-        const inline = data.snapshot && typeof data.snapshot==='object' && data.snapshot.view ? await buildReadReply(data.snapshot) : undefined
+        const inline = data.snapshot && typeof data.snapshot==='object' && data.snapshot.view ? await buildReadReply(data.snapshot, requestStartedAt) : undefined
         const snapshotFields = inline && !inline.reason ? inline : {}
         return {...snapshotFields, receipt:data.receipt, mode:knownPermissionMode(data.mode)?data.mode:snapshotFields.view?.mode,
           scope:data.scope ?? snapshotFields.view?.catalogScope, model:data.model ?? snapshotFields.view?.model,
           ...(availableModes?.length?{availableModes}:{})}
       }
-      return await buildReadReply(data)
+      return await buildReadReply(data, requestStartedAt)
     } catch {
       return {reason:'未收到当前连接的远端响应，请在终端模式中核对'}
     } finally {

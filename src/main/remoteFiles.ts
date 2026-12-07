@@ -107,11 +107,28 @@ function validatePathArgs(client: FileClient, path: string) {
   )
     throw Error('路径无效或超出远端目录范围')
 }
-export function resolveClientForRoot(client: FileClient, projectRoot?: string): FileClient {
+function normalizeConfiguredWorkspaceRoot(configured?: string): string {
+  const trimmed = (configured || '').trim()
+  if (!trimmed) return ''
+  const normalized = trimmed.replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace').replace(/\/+$/, '')
+  if (
+    !normalized.startsWith('/') ||
+    normalized === '/' ||
+    normalized.split('/').some((p) => p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p))
+  ) {
+    return ''
+  }
+  return normalized
+}
+export function resolveClientForRoot(client: FileClient, projectRoot?: string, configuredWorkspaceRoot?: string): FileClient {
   if (!projectRoot || projectRoot === client.target.root) return client
   const normalizedBase = client.target.root.replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace').replace(/\/+$/, '')
   const normalizedTarget = projectRoot.replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace').replace(/\/+$/, '')
   if (normalizedTarget === normalizedBase) return client
+  const normalizedConfigured = normalizeConfiguredWorkspaceRoot(configuredWorkspaceRoot)
+  if (normalizedConfigured && normalizedTarget === normalizedConfigured) {
+    return { ...client, target: { ...client.target, root: normalizedTarget } }
+  }
   const targetIsManagedProject =
     /^\/opt\/claude-code\/workspace\/claude\/[^/\x00-\x1f\\]+$/.test(normalizedTarget) &&
     !normalizedTarget.endsWith('/.') &&
@@ -125,10 +142,11 @@ export { warmFileWorker }
 export function setupRemoteFiles(
   clientFor: (id: number, key: string) => Promise<FileClient>,
   check: (e: Electron.IpcMainInvokeEvent) => void,
+  getConfiguredWorkspaceRoot?: () => string | undefined,
 ) {
   ipcMain.handle('remote:verify-file',async(e,id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string)=>{
     check(e)
-    const c=resolveClientForRoot(await clientFor(id,key),projectRoot)
+    const c=resolveClientForRoot(await clientFor(id,key),projectRoot,getConfiguredWorkspaceRoot?.())
     if(!pair?.local || !pair.remote)return {state:'未建立同步'}
     const remoteRoot=posix.normalize(pair.remote).replace(/\/+$/,'')
     const full=posix.join(c.target.root,path)
@@ -222,7 +240,7 @@ export function setupRemoteFiles(
     let stage: string | undefined
     let c: FileClient | undefined
     try {
-      c = resolveClientForRoot(await clientFor(id, key), projectRoot)
+      c = resolveClientForRoot(await clientFor(id, key), projectRoot, getConfiguredWorkspaceRoot?.())
       c.lifetime.signal.throwIfAborted()
       signal.throwIfAborted()
       c.lifetime.signal.addEventListener('abort', abort, { once: true })

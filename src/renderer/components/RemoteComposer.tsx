@@ -224,6 +224,9 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     void outbox.prepareLongMessage(next.id,next.text).then(prepared=>{
       if(prepared)void window.ttmux.pty.submitMessageDetailed(target,next.text,action,steerSequence).then(result=>{
         outbox.written(next.id,result.status)
+        if(result.status==='written'){
+          setTimeout(()=>{window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId}}))},120)
+        }
         if(result.reason)setNotice(result.reason)
         else if((action==='sendNow'||action==='directSteer')&&result.status==='unavailable')setNotice('远端未接受单条立即送出。消息仍在队列，可按普通消息发送或撤回编辑。')
       },()=>outbox.written(next.id,'uncertain'))
@@ -647,6 +650,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(!ready.current || !target){
         if(!text)return
         outbox.enqueueOffline(text,remote?.identity || status?.identity || '')
+        window.dispatchEvent(new CustomEvent('ttmux:auto-reconnect-pane',{detail:{paneId}}))
       }else{
         if(force&&forceBlocked){
           setNotice('请先在终端模式中处理审批、菜单或已有草稿。');return
@@ -715,7 +719,13 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   const hasDockedPrompt=hasHookApprovals || showTerminalPrompt
   const nativePage=raw&&visible?wrap.current?.closest('.terminal-page'):null
   const quotaSlot=visible && managed?document.getElementById('status-quota-slot'):null
-  const visibleOutboxItems=outgoing.items.filter(item=>item.state!=='received')
+  // 正常异步投递中的消息已直接显示在对话流内，输入框上方仅保留失败/编辑/超时核对等需用户介入的条目。
+  const visibleOutboxItems=outgoing.items.filter(item=>{
+    if(item.state==='editing' || item.state==='refused' || item.state==='uncertain')return true
+    if(item===head && item.state==='awaiting' && slowHead===item.id)return true
+    if(item.state==='waiting' && item.queued && (control.shared || slowHead===item.id))return true
+    return false
+  })
   return <div ref={wrap} className="compose-wrap" hidden={raw} data-status-anchor={visible&&!raw} data-session={remote?.claudeSessionId} data-pty={pty}>
     {nativePage && (transferBox||notice||choice||showDraftToTerminal) && createPortal(<div className="native-transfers">{transferBox}{notice&&<div className="native-transfer-notice" role="status">{notice}<button aria-label="关闭附件提示" onClick={()=>setNotice('')}>×</button></div>}
       {showDraftToTerminal && <div className="native-transfer-notice native-draft-handoff" role="status">
@@ -822,7 +832,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         ? approvals!.map(item=><ConversationApprovalCard key={item.id} item={item} onRespond={onRespondApproval!} onOpenTerminal={openTerminal}/>)
         : <TerminalPromptCard prompt={terminalPrompt!} pty={pty!} shared={control.shared} onOpenTerminal={openTerminal}/>}
     </div>}
-    <section className="cli-composer" data-locked={!connected} aria-label="会话输入" onDragOver={e=>e.preventDefault()} onDrop={e=>{
+    <section className="cli-composer" data-locked={!managed && !connected} aria-label="会话输入" onDragOver={e=>e.preventDefault()} onDrop={e=>{
       e.preventDefault();if(!ready.current)return;const raw=e.dataTransfer.getData('application/x-ttmux-reference')
       if(raw){try{reference(JSON.parse(raw))}catch{setNotice('无法识别文件引用')};return}
       if(e.dataTransfer.files.length)void addFiles(Array.from(e.dataTransfer.files,f=>window.ttmux.paste.pathForFile(f)))
@@ -846,7 +856,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         {selectedSkills.map(s=><span className="attach-chip skill-chip" key={s.command} title={s.description || s.command}><span className="skill-star" aria-hidden="true">✦</span><code>{s.name}</code><small>{s.plugin || SKILL_SOURCE_LABELS[s.source]}</small><button type="button" disabled={!managed && !connected} aria-label={'移除技能 '+s.name} onClick={()=>setSelectedSkills(list=>list.filter(v=>v.command!==s.command))}>×</button></span>)}
         {(()=>{let imgSeq=0;return attachments.map(a=>{const name=a.path.split(/[\\/]/).pop()||a.path;const isPhoto=/\.(png|jpe?g|gif|webp|heic|heif|bmp|svg)$/i.test(name);const label=isPhoto?`图片${++imgSeq}`:name;return <span className="attach-chip" key={a.path}><Icon name="clip"/><small>{a.label}</small><code title={a.path}>{label}</code><button disabled={!connected} aria-label={'移除 '+a.path} onClick={()=>{setAttachments(list=>list.filter(v=>v!==a));if(pty!==null&&a.path.includes('/.tmp/'))void window.ttmux.attachments.remove?.(pty,a.path)}}>×</button></span>})})()}
       </div>
-      <div className="compose-input"><b aria-hidden="true">❯</b><textarea ref={input} disabled={!managed && !connected} tabIndex={visible && !raw ? 0 : -1} rows={Math.min(4,draft.split('\n').length)} spellCheck={false} aria-label="CLI 对话输入框" placeholder={ghostSuggestion || (connected?"继续对话，/ 命令 · @ 调用技能或引用文件，或拖入文件…":managed?"连接恢复中，可继续输入草稿，发送将先入队…":"等待远端会话连接后输入…")} value={draft} onChange={e=>setDraft(e.target.value)}
+      <div className="compose-input"><b aria-hidden="true">❯</b><textarea ref={input} disabled={!managed && !connected} tabIndex={visible && !raw ? 0 : -1} rows={Math.min(4,draft.split('\n').length)} spellCheck={false} aria-label="CLI 对话输入框" placeholder={ghostSuggestion || (connected?"继续对话，/ 命令 · @ 调用技能或引用文件，或拖入文件…":managed?"输入消息，发送后将自动在后台连接并送达…":"等待远端会话连接后输入…")} value={draft} onChange={e=>setDraft(e.target.value)}
         onContextMenu={e=>{e.preventDefault();void paste()}} onPaste={e=>{
           const files=Array.from(e.clipboardData.files),ref=copiedRemoteReference(e.clipboardData.getData('text/plain'))
           if(files.length){e.preventDefault();void addFiles(files.map(f=>window.ttmux.paste.pathForFile(f)))}
@@ -882,6 +892,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           {popup && <section role="dialog" aria-label="会话控制" className="session-pop" data-side={popup==='plus'||popup==='mode'?'left':'right'}>
             <h2>{{plus:'附件',mode:'远端容器内的运行模式',context:'本轮上下文',model:'此会话的模型',effort:'此会话的推理强度'}[popup]}</h2>
             {popup==='plus' && <>
+              <button onClick={()=>{closePopup();window.dispatchEvent(new CustomEvent('ttmux:open-claude-workspace',{detail:{paneId}}))}}>选择工作区</button>
               <button disabled={busy} onClick={()=>{closePopup();void chooseFiles()}}>选择文件</button>
               <button disabled={busy} onClick={()=>{closePopup();void paste()}}>粘贴附件</button>
               <button disabled={busy} onClick={()=>{closePopup();void screenshot()}}>截图</button>
@@ -986,11 +997,10 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       <button type="button" onClick={()=>control.fallback('请在终端模式核对当前会话配置',control.reportedMode)}>在终端核对</button>
     </div>}
     {managed && (()=>{
-      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(control.phase==='busy'?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'Tab / → 采纳 Claude 建议':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:hasComposerContent?`Enter 加入远端队列 · ${sendNowShortcut} 立即插队`:'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase])))
-      const showGhostBtn=connected && !control.hint && !control.hasPendingIntents && !!ghostSuggestion && ['idle','busy'].includes(control.phase)
-      const showDismissBtn=connected && !control.hint && !control.hasPendingIntents && !showGhostBtn && !hasDockedPrompt && control.phase==='menu' && control.canDismissMenu
-      const showDetachBtn=connected && !control.hint && !control.hasPendingIntents && !showGhostBtn && !showDismissBtn && control.shared && control.canControl && control.phase==='idle'
-      return <p className="session-hint" role="status">{hintText && <span className="session-hint-text" title={hintText}>{hintText}</span>}{showGhostBtn && <button type="button" className="ghost-accept-btn" onClick={acceptGhostSuggestion}>采纳</button>}{showDismissBtn && <button type="button" className="ghost-accept-btn" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}{showDetachBtn && <button type="button" className="ghost-accept-btn" disabled={control.pending} onClick={()=>void control.detachOtherClients()}>断开其他静默连接</button>}</p>
+      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(control.phase==='busy'?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:hasComposerContent?`Enter 加入远端队列 · ${sendNowShortcut} 立即插队`:'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase])))
+      const showDismissBtn=connected && !control.hint && !control.hasPendingIntents && !hasDockedPrompt && control.phase==='menu' && control.canDismissMenu
+      const showDetachBtn=connected && !control.hint && !control.hasPendingIntents && !showDismissBtn && control.shared && control.canControl && control.phase==='idle'
+      return <p className="session-hint" role="status">{hintText && <span className="session-hint-text" title={hintText}>{hintText}</span>}{showDismissBtn && <button type="button" className="ghost-accept-btn" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}{showDetachBtn && <button type="button" className="ghost-accept-btn" disabled={control.pending} onClick={()=>void control.detachOtherClients()}>断开其他静默连接</button>}</p>
     })()}
     <p className="compose-hint">Enter 提交　 ↑ ↓ 历史　 {mac ? '⌥ Return' : 'Alt + Enter'} 专注</p>
     {capture && <CaptureRegion image={capture} finish={rect=>void finishCapture(rect)}/>}

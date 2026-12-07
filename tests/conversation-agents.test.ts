@@ -1,7 +1,7 @@
 import {createElement} from 'react'
 import {renderToStaticMarkup} from 'react-dom/server'
 import {describe,expect,it} from 'vitest'
-import type {ConversationEvent} from '../src/shared/conversation'
+import {collectKnownAgentHints,type ConversationEvent} from '../src/shared/conversation'
 import ConversationAgents,{collectAgents} from '../src/renderer/components/ConversationAgents'
 
 function sidebar(connected:boolean,...updates:NonNullable<ConversationEvent['agent']>[]) {
@@ -22,6 +22,7 @@ describe('子智能体历史分组',()=>{
     const completed={key:'b',name:'已归档的检查',phase:'completed'} as const
     const html=sidebar(true,completed,completed,{key:'b',phase:'unknown',record:'link',childId:'child'})
     expect(html).toContain('已完成 1，已收起')
+    expect(html).toContain('aria-label="收起子智能体"')
     expect(html).not.toContain('已归档的检查')
   })
   it('父会话回合结束不影响未完成子任务，延迟的旧回执也不会覆盖终态',()=>{
@@ -40,5 +41,22 @@ describe('子智能体历史分组',()=>{
     expect(offline).toContain('失败')
     expect(offline).toContain('待确认')
     expect(offline).not.toContain('运行中')
+  })
+
+  it('按唯一 childId 解析空 tool key 的完成通知，并生成已知与活跃子智能体提示',()=>{
+    const events:ConversationEvent[] = [
+      {id:'s1',kind:'agent',cwd:'',time:'2026-01-01T00:00:00Z',text:'',agent:{key:'toolu_a',record:'spawn',name:'任务甲',phase:'queued'}},
+      {id:'u1',kind:'agent',cwd:'',time:'2026-01-01T00:00:01Z',text:'',agent:{key:'toolu_a',record:'update',childId:'child_a',phase:'running'}},
+      {id:'s2',kind:'agent',cwd:'',time:'2026-01-01T00:00:02Z',text:'',agent:{key:'toolu_b',record:'spawn',name:'任务乙',phase:'queued'}},
+      {id:'u2',kind:'agent',cwd:'',time:'2026-01-01T00:00:03Z',text:'',agent:{key:'toolu_b',record:'update',childId:'child_b',phase:'running'}},
+      {id:'n1',kind:'agent',cwd:'',time:'2026-01-01T00:01:00Z',text:'',agent:{key:'',record:'notice',taskId:'child_a',phase:'completed'}},
+    ]
+    const agents=collectAgents(events)
+    expect(agents.get('toolu_a')?.phase).toBe('completed')
+    expect(agents.get('toolu_b')?.phase).toBe('running')
+    expect(collectKnownAgentHints(events)).toEqual([
+      {key:'toolu_a',childId:'child_a'},
+      {key:'toolu_b',childId:'child_b',active:true},
+    ])
   })
 })

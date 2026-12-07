@@ -1,6 +1,53 @@
 export type AgentPhase='running'|'queued'|'completed'|'failed'|'stopped'|'unknown'
 export function terminalAgentPhase(phase:AgentPhase){return phase==='completed'||phase==='failed'||phase==='stopped'}
 
+export interface KnownAgentHint {
+  key:string
+  childId?:string
+  active?:boolean
+}
+
+export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHint[] {
+  const map=new Map<string,{key:string;childId?:string;phase:AgentPhase;phaseTime?:number}>()
+  const byChild=new Map<string,string|null>()
+  for(const event of records){
+    const update=event.agent
+    if(event.kind!=='agent'||!update)continue
+    if(update.key&&update.childId&&update.record!=='notice'){
+      const prev=byChild.get(update.childId)
+      if(prev===undefined)byChild.set(update.childId,update.key)
+      else if(prev!==update.key)byChild.set(update.childId,null)
+    }
+  }
+  for(const event of records){
+    const update=event.agent
+    if(event.kind!=='agent'||!update)continue
+    const linked=update.taskId?byChild.get(update.taskId):undefined
+    const key=update.key||(update.record==='notice'&&linked?linked:'')
+    if(!key)continue
+    let entry=map.get(key)
+    if(!entry){
+      entry={key,phase:'unknown'}
+      map.set(key,entry)
+    }
+    if(update.childId&&!entry.childId)entry.childId=update.childId
+    if(update.record!=='link'){
+      const stamp=Date.parse(event.time)
+      const terminal=terminalAgentPhase(entry.phase)
+      if(!terminal||(terminalAgentPhase(update.phase)&&(entry.phaseTime==null||(Number.isFinite(stamp)&&stamp>=entry.phaseTime)))){
+        entry.phase=update.phase
+        entry.phaseTime=Number.isFinite(stamp)?stamp:undefined
+      }
+    }
+  }
+  const hints:KnownAgentHint[]=[]
+  for(const entry of map.values()){
+    const active=entry.phase==='running'||entry.phase==='queued'
+    hints.push({key:entry.key,...(entry.childId?{childId:entry.childId}:{}),...(active?{active:true}:{})})
+  }
+  return hints
+}
+
 export interface ConversationTodo { content:string; status:string }
 
 export interface ConversationEvent {

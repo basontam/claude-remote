@@ -15,11 +15,19 @@ import PromptLibrary from './PromptLibrary'
 
 export type RightPaneType = 'files' | 'git' | 'preview' | 'vault' | 'kanban' | 'usage' | 'memory' | 'prompts' | null
 
+export interface WorkspaceOpenRequest {
+  seq: number
+  path: string
+  scope: 'remote' | 'local'
+}
+
 interface Props {
   pane?:PaneInfo
   directory?: FileDirectory
   filesFocus: number
   localRoot?: string
+  workspaceOpen?: WorkspaceOpenRequest | null
+  onClearWorkspaceOpen?: () => void
   visible: boolean
   type: RightPaneType
   cwd: string
@@ -38,10 +46,21 @@ const MIN_WIDTH = 200
 const MAX_WIDTH = 800
 const STORAGE_KEY = 'ttmux.rightPanel.width'
 
-export default function RightPanel({ pane,directory,filesFocus,localRoot,visible, type, cwd, fileCwd, selectedFile, activePaneId, onSelectFile, onChangeType, onClearSelectedFile, onFileInsert, onResumeSession, onPromptInject }: Props) {
-  const [local,setLocal]=useState(false)
+export default function RightPanel({ pane,directory,filesFocus,localRoot,workspaceOpen,onClearWorkspaceOpen,visible, type, cwd, fileCwd, selectedFile, activePaneId, onSelectFile, onChangeType, onClearSelectedFile, onFileInsert, onResumeSession, onPromptInject }: Props) {
   const hasRemote = !!(directory || pane?.remote)
-  useEffect(() => setLocal(false), [filesFocus])
+  const [local,setLocal]=useState(() => workspaceOpen ? (workspaceOpen.scope === 'local' || !hasRemote) : false)
+  const lastFilesFocusRef = useRef(filesFocus)
+  useEffect(() => {
+    if (workspaceOpen) {
+      setLocal(workspaceOpen.scope === 'local' || !hasRemote)
+    }
+  }, [workspaceOpen?.seq, workspaceOpen?.scope, hasRemote])
+  useEffect(() => {
+    if (filesFocus !== lastFilesFocusRef.current) {
+      lastFilesFocusRef.current = filesFocus
+      if (!workspaceOpen) setLocal(false)
+    }
+  }, [filesFocus, workspaceOpen])
   const filesTab=type==='files'||type==='preview'
   const [width, setWidth] = useState<number>(() => {
     const saved = localStorage.getItem(STORAGE_KEY)
@@ -93,14 +112,21 @@ export default function RightPanel({ pane,directory,filesFocus,localRoot,visible
           <button aria-label="关闭项目面板" onClick={()=>onChangeType(null)}>×</button></header>
         {/* 内容 */}
         {hasRemote && filesTab && <div className="flex gap-1 px-3 py-1 text-sm border-b border-border-subtle">
-          <button aria-pressed={!local} className={`px-2 py-1 rounded hover:bg-surface-hover ${!local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{setLocal(false);onChangeType('files')}}>服务器</button>
-          <button aria-pressed={local} className={`px-2 py-1 rounded hover:bg-surface-hover ${local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{setLocal(true);onChangeType('files')}}>本地</button>
+          <button aria-pressed={!local} className={`px-2 py-1 rounded hover:bg-surface-hover ${!local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{onClearWorkspaceOpen?.();setLocal(false);onChangeType('files')}}>服务器</button>
+          <button aria-pressed={local} className={`px-2 py-1 rounded hover:bg-surface-hover ${local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{onClearWorkspaceOpen?.();setLocal(true);onChangeType('files')}}>本地</button>
         </div>}
         <div className="flex-1 overflow-hidden">
           {hasRemote && filesTab && !local && pane && (directory
-            ? <RemoteFilesPane pane={pane} target={directory} previewMode={type==='preview'} onPreview={v=>onChangeType(v?'preview':'files')}/>
+            ? <RemoteFilesPane
+                pane={pane}
+                target={directory}
+                projectRoot={workspaceOpen?.scope === 'remote' ? workspaceOpen.path : undefined}
+                onResetProjectRoot={workspaceOpen?.scope === 'remote' ? onClearWorkspaceOpen : undefined}
+                previewMode={type==='preview'}
+                onPreview={v=>onChangeType(v?'preview':'files')}
+              />
             : <div role="status" className="p-3 text-xs text-text-muted">{pane.remoteStatus?.phase==='connected'?'正在定位远端工作目录…':'等待接回远端会话'}</div>)}
-          {filesTab && (!hasRemote||local) && <div className="h-full" hidden={type!=='files'}><FileTreePane rootPath={hasRemote?localRoot||'':fileCwd} onFileSelect={onSelectFile} onFileInsert={onFileInsert} /></div>}
+          {filesTab && (!hasRemote||local) && <div className="h-full" hidden={type!=='files'}><FileTreePane rootPath={workspaceOpen?.scope === 'local' ? workspaceOpen.path : (hasRemote?localRoot||'':fileCwd)} onFileSelect={onSelectFile} onFileInsert={onFileInsert} /></div>}
           {type === 'git' && <GitPanel cwd={cwd} />}
           {type === 'kanban' && <KanbanPanel paneId={activePaneId} />}
           {type === 'usage' && <ContextLedger paneId={activePaneId} />}

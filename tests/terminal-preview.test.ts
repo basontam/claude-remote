@@ -86,6 +86,8 @@ describe('终端对话预览',()=>{
       expect(reconcileTerminalPreview(preview!,[user,assistant,event('tool','start','','Read')]))
         .toEqual([{kind:'assistant',text:'下个片段'}])
       expect(reconcileTerminalPreview(preview!,[user,assistant,event('end','end')])).toBeUndefined()
+      expect(reconcileTerminalPreview({round:Symbol(),active:false,parts:[],thinking:undefined,status:undefined},[])).toBeUndefined()
+      expect(reconcileTerminalPreview({round:Symbol(),active:false,parts:[{kind:'assistant',text:'未匹配残留'}]},[event('end','end')])).toBeUndefined()
       expect((await draw(content(['● 历史','❯ 本轮','Do you want to proceed?',status('Thinking… (13s…)')],
         'Esc to deny')))).toMatchObject({parts:[],status:undefined})
     }finally{term.dispose()}

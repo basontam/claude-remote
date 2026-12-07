@@ -11,7 +11,7 @@ import { ProductTabs, ThemeButtons, WorkbenchSidebarRail } from './components/Wo
 import Sidebar from './components/Sidebar'
 import SplitContainer from './components/SplitContainer'
 import NotificationPanel from './components/NotificationPanel'
-import RightPanel, { RightPaneType } from './components/RightPanel'
+import RightPanel, { RightPaneType, type WorkspaceOpenRequest } from './components/RightPanel'
 import { ProjectFilesVisible } from './utils/projectFilesVisible'
 import CommandPalette from './components/CommandPalette'
 import SettingsPanel,{type SettingsDestination} from './components/SettingsPanel'
@@ -149,6 +149,7 @@ export default function App() {
   },[module])
   const [notificationHistory, setNotificationHistory] = useState<BallEvent[]>([])
   const [paneWorkState, setPaneWorkState] = useState<Record<number, { working: boolean; activeSubagents: number }>>({})
+  const [paneConvActivity, setPaneConvActivity] = useState<Record<number, { working: boolean; activeSubagents: number }>>({})
   const [paneSubagents, setPaneSubagents] = useState<Record<number, number>>({})
   useEffect(() => {
     const applyStates = (states: Record<number, { isWorking?: boolean; currentTool?: string | null; activeSubagents?: number }> | undefined) => {
@@ -171,10 +172,22 @@ export default function App() {
         setPaneSubagents(prev => prev[detail.paneId] === detail.count ? prev : { ...prev, [detail.paneId]: detail.count })
       }
     }
+    const onPaneActivity = (event: Event) => {
+      const detail = (event as CustomEvent<{ paneId: number; working: boolean; activeSubagents: number }>).detail
+      if (detail && typeof detail.paneId === 'number') {
+        setPaneConvActivity(prev => {
+          const cur = prev[detail.paneId]
+          if (cur && cur.working === detail.working && cur.activeSubagents === detail.activeSubagents) return prev
+          return { ...prev, [detail.paneId]: { working: detail.working, activeSubagents: detail.activeSubagents } }
+        })
+      }
+    }
     window.addEventListener('ttmux:pane-subagents', onSubagents)
+    window.addEventListener('ttmux:pane-activity', onPaneActivity)
     return () => {
       unsub?.()
       window.removeEventListener('ttmux:pane-subagents', onSubagents)
+      window.removeEventListener('ttmux:pane-activity', onPaneActivity)
     }
   }, [])
   const [notifPanelOpen, setNotifPanelOpen] = useState(false)
@@ -205,13 +218,14 @@ export default function App() {
       let activeSubagents = 0
       for (const paneId of collectLeafPaneIds(ws.splits)) {
         const st = paneWorkState[paneId]
-        if (st?.working) working = true
-        activeSubagents += Math.max(st?.activeSubagents ?? 0, paneSubagents[paneId] ?? 0)
+        const conv = paneConvActivity[paneId]
+        if (st?.working || conv?.working) working = true
+        activeSubagents += Math.max(st?.activeSubagents ?? 0, conv?.activeSubagents ?? 0, paneSubagents[paneId] ?? 0)
       }
       if (working || activeSubagents > 0) map[ws.id] = { working, activeSubagents }
     }
     return map
-  }, [workspaces, paneWorkState, paneSubagents])
+  }, [workspaces, paneWorkState, paneConvActivity, paneSubagents])
   const notificationsRef = useRef(notifications)
   notificationsRef.current = notifications
   const markWorkspaceNotificationsRead = useCallback((workspaceId: number) => {
@@ -222,6 +236,9 @@ export default function App() {
     }
   }, [])
   const [rightPaneType, setRightPaneType] = useState<RightPaneType>(null)
+  const [claudeWorkspacePath, setClaudeWorkspacePath] = useState('')
+  const [claudeWorkspaceScope, setClaudeWorkspaceScope] = useState<'remote' | 'local' | ''>('')
+  const [workspaceOpen, setWorkspaceOpen] = useState<WorkspaceOpenRequest | null>(null)
   const [filesFocus, focusRemoteFiles] = useState(0)
   const [selectedFile, setSelectedFile] = useState<string>('')
   const [paletteOpen, setPaletteOpen] = useState<false | 'panel' | 'dialog'>(false)
@@ -249,6 +266,10 @@ export default function App() {
         const t = cfg?.theme === 'dark' ? 'dark' : 'light'
         applyTheme(t)
         if (cfg?.defaultAgent) setDefaultAgent(cfg.defaultAgent)
+        if (typeof cfg?.claudeWorkspacePath === 'string') setClaudeWorkspacePath(cfg.claudeWorkspacePath)
+        if (cfg?.claudeWorkspaceScope === 'remote' || cfg?.claudeWorkspaceScope === 'local' || cfg?.claudeWorkspaceScope === '') {
+          setClaudeWorkspaceScope(cfg.claudeWorkspaceScope)
+        }
         setBallVisible(cfg?.ballVisible !== false)
       })
     } else {
@@ -258,6 +279,10 @@ export default function App() {
     const onConfigUpdated = (e: any) => {
       const cfg = e.detail
       if (cfg?.defaultAgent) setDefaultAgent(cfg.defaultAgent)
+      if (typeof cfg?.claudeWorkspacePath === 'string') setClaudeWorkspacePath(cfg.claudeWorkspacePath)
+      if (cfg?.claudeWorkspaceScope === 'remote' || cfg?.claudeWorkspaceScope === 'local' || cfg?.claudeWorkspaceScope === '') {
+        setClaudeWorkspaceScope(cfg.claudeWorkspaceScope)
+      }
     }
     window.addEventListener('ttmux:config-updated', onConfigUpdated)
     const offBallVisibility = window.ttmux?.floatingBall?.onVisibilityChange?.((visible) => {
@@ -627,22 +652,7 @@ export default function App() {
     }
   }, [])
 
-  // ─── 渐进初始化：活跃 workspace 就绪后，逐个激活其余 workspace（每个间隔 800ms）───
-  useEffect(() => {
-    const inactive = workspaces.filter(ws => !initializedWsIds.has(ws.id))
-    if (inactive.length === 0) return
-    let idx = 0
-    const timer = setInterval(() => {
-      if (idx >= inactive.length) { clearInterval(timer); return }
-      // 先固定当前 ID，再交给 React 异步执行，避免 idx++ 后闭包读到越界项。
-      const workspaceId = inactive[idx].id
-      setInitializedWsIds(prev => new Set(prev).add(workspaceId))
-      idx++
-    }, 800)
-    return () => clearInterval(timer)
-  }, [workspaces.length]) // 只在 workspace 数量变化时重新调度
-
-  // 确保切换到的 workspace 立即加入已初始化集合
+  // ─── 按需挂载：仅在用户切换到某个 workspace 时才挂载其终端/会话，避免启动时后台批量初始化导致卡顿 ───
   useEffect(() => {
     if (activeWorkspaceId == null) return
     setInitializedWsIds(prev => {
@@ -741,13 +751,14 @@ export default function App() {
     setShowNewWsDialog(true)
   }, [])
 
-  const confirmNewWorkspace = useCallback((customName?: string, remote?: RemoteBinding, cwd = '', startupCommand?: string, freshLaunch?: { title?: string; directory?: string }) => {
+  const confirmNewWorkspace = useCallback((customName?: string, remote?: RemoteBinding, cwd = '', startupCommand?: string, freshLaunch?: { title?: string; directory?: string }, ensureDirectory?: string) => {
     const name = customName?.trim() || `Workspace ${workspaces.length + 1}`
     const ws = createWorkspace(name)
     ws.cwd = cwd
     const pane: PaneInfo = {
       id: ws.activePaneId, ptyId: null, title: 'PowerShell', cwd, type: 'terminal',
-      bufferKey: makeBufferKey(ws.uuid, 0), remote, freshLaunch,
+      bufferKey: makeBufferKey(ws.uuid, 0), remote, freshLaunch, ensureDirectory,
+      ...(remote && freshLaunch ? { remoteStatus: { phase: 'connecting' as const, creating: true as const } } : remote && ensureDirectory ? { remoteStatus: { phase: 'connecting' as const } } : {}),
     }
     if (startupCommand) pendingRestoresRef.current.set(pane.id, startupCommand)
     setPanes(prev => new Map(prev).set(pane.id, pane))
@@ -798,15 +809,54 @@ export default function App() {
   }, [])
   const pendingRemoteResumes = useRef(new Map<string, Promise<void>>())
   const restoreRemoteSession = useCallback((host: string, session: RemoteSessionCandidate) => {
-    const key = pairKey(host, session.id)
+    const sid = session.id.toLowerCase()
+    const key = pairKey(host, sid)
     const pending = pendingRemoteResumes.current.get(key)
     if (pending) return pending
-    const pair = loadSyncSettings().pairs[key]
-    const operation = window.ttmux.workbench.request({op:'resume', host, session:session.id,
-      local:pair?.local || '', remote:pair?.remote || ''}).then(() => {}).finally(() => pendingRemoteResumes.current.delete(key))
-    pendingRemoteResumes.current.set(key, operation)
-    return operation
-  }, [])
+    // 直达恢复快路径：已有工作区直接切换并接回，否则直接创建远端工作区并走协议 v1 常驻通道 ensure + attach，
+    // 彻底消除旧路径中冷启 .NET Workbench.Engine + 重复全量扫描会话列表导致的 3-5 秒等待。
+    const run = (async () => {
+      const existingWs = workspacesRef.current.find(ws =>
+        collectLeafPaneIds(ws.splits).some(id => {
+          const p = panesRef.current.get(id)
+          return p?.remote?.host === host && p.remote.claudeSessionId?.toLowerCase() === sid
+        }),
+      )
+      if (existingWs) {
+        const targetPaneId = collectLeafPaneIds(existingWs.splits).find(id => {
+          const p = panesRef.current.get(id)
+          return p?.remote?.host === host && p.remote.claudeSessionId?.toLowerCase() === sid
+        }) ?? existingWs.activePaneId
+        const existingPane = panesRef.current.get(targetPaneId)
+        selectWorkspace(existingWs.id)
+        if (existingPane) {
+          if (existingPane.deferredRestore) {
+            activateDeferredPane(existingPane.id)
+          } else if (existingPane.remoteStatus?.phase !== 'connected' && existingPane.remoteStatus?.phase !== 'connecting') {
+            await recoverFromSidebar(existingPane, existingWs)
+          }
+        }
+        return
+      }
+      const pair = loadSyncSettings().pairs[pairKey(host, session.id)] ?? loadSyncSettings().pairs[key]
+      const rawDir = (pair?.remote || session.workingDirectory || '').trim()
+      const hostDir = rawDir
+        ? rawDir.replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace').replace(/\/+$/, '')
+        : '/opt/claude-code/workspace'
+      const safeDir = hostDir.startsWith('/opt/claude-code/workspace') ? hostDir : '/opt/claude-code/workspace'
+      const title = (session.titleText || session.displayName || '').trim() || `会话 ${sid.slice(0, 8)}`
+      const remote: RemoteBinding = {
+        host,
+        session: 'ttmux-claude--' + sid,
+        claudeSessionId: sid,
+        root: safeDir,
+        attachmentRoot: pair?.remote || safeDir,
+      }
+      confirmNewWorkspace(title, remote, pair?.local || '', undefined, undefined, safeDir)
+    })().finally(() => pendingRemoteResumes.current.delete(key))
+    pendingRemoteResumes.current.set(key, run)
+    return run
+  }, [confirmNewWorkspace, recoverFromSidebar])
 
   const closeWorkspace = useCallback((id: number) => {
     const workspace = workspacesRef.current.find(ws => ws.id === id)
@@ -978,8 +1028,58 @@ export default function App() {
   // ─── 切换右侧面板 ───
   const toggleRightPane = useCallback((type: RightPaneType) => {
     setPaletteOpen(false)
+    setWorkspaceOpen(null)
     setRightPaneType(prev => prev === type ? null : type)
   }, [])
+  useEffect(() => {
+    setWorkspaceOpen(null)
+  }, [activeWorkspaceId])
+  useEffect(() => {
+    const onOpenClaudeWorkspace = () => {
+      const trimmed = claudeWorkspacePath.trim()
+      if (!trimmed) {
+        setSettingsSection('连接与同步')
+        setSettingsOpen(true)
+        return
+      }
+      const hasRemotePane = !!activeRemote?.remote
+      const isWinLocal = /^[A-Za-z]:[\\/]|^\\\\/.test(trimmed)
+      let scope: 'remote' | 'local'
+      if (isWinLocal || claudeWorkspaceScope === 'local') {
+        scope = 'local'
+      } else if (claudeWorkspaceScope === 'remote' || /^\/(?:workspace|opt\/claude-code\/workspace)(?:\/|$)/.test(trimmed)) {
+        scope = hasRemotePane ? 'remote' : 'local'
+      } else if (hasRemotePane && trimmed.startsWith('/') && !trimmed.startsWith('/Users/')) {
+        scope = 'remote'
+      } else {
+        scope = 'local'
+      }
+      setPaletteOpen(false)
+      setFocusMode(false)
+      setWorkspaceOpen({ seq: Date.now(), path: trimmed, scope })
+      setRightPaneType('files')
+    }
+    window.addEventListener('ttmux:open-claude-workspace', onOpenClaudeWorkspace)
+    return () => window.removeEventListener('ttmux:open-claude-workspace', onOpenClaudeWorkspace)
+  }, [claudeWorkspacePath, claudeWorkspaceScope, activeRemote?.remote])
+  useEffect(() => {
+    const onAutoReconnect = (event: Event) => {
+      const paneId = (event as CustomEvent<{ paneId?: number }>).detail?.paneId
+      if (typeof paneId !== 'number') return
+      const pane = panesRef.current.get(paneId)
+      if (!pane?.remote) return
+      if (pane.deferredRestore) {
+        activateDeferredPane(paneId)
+        return
+      }
+      if (pane.remoteStatus?.phase === 'paused') {
+        const ws = workspacesRef.current.find(w => collectLeafPaneIds(w.splits).includes(paneId))
+        void recoverFromSidebar(pane, ws)
+      }
+    }
+    window.addEventListener('ttmux:auto-reconnect-pane', onAutoReconnect)
+    return () => window.removeEventListener('ttmux:auto-reconnect-pane', onAutoReconnect)
+  }, [recoverFromSidebar])
 
   // ─── 快捷键 ───
   useHotkeys({
@@ -1583,6 +1683,11 @@ export default function App() {
               if (!pane?.remote) return
               setActiveWorkspaceId(wsId)
               setWorkspaces(prev => prev.map(ws => ws.id === wsId ? { ...ws, activePaneId: paneId, unread: false } : ws))
+              if (!pane.deferredRestore && pane.remoteStatus?.phase === 'connected') {
+                if (pane.ptyId != null) void window.ttmux?.remote?.detachPeers?.(pane.ptyId)
+                window.dispatchEvent(new CustomEvent('ttmux:refresh-pane', { detail: { paneId } }))
+                return
+              }
               const id = readyPtysRef.current.get(paneId)
               void recoverFromSidebar(pane, workspaces.find(ws => ws.id === wsId)).catch(() => {
                 setPanes(prev => {
@@ -1649,6 +1754,8 @@ export default function App() {
           directory={directory}
           filesFocus={filesFocus}
           localRoot={savedLocal}
+          workspaceOpen={workspaceOpen}
+          onClearWorkspaceOpen={() => setWorkspaceOpen(null)}
           visible={rightPaneType !== null && !focusMode}
           type={rightPaneType}
           cwd={activeWorkspace.cwd || ''}
@@ -1700,7 +1807,7 @@ export default function App() {
               className="absolute inset-0 overflow-hidden"
               style={{ display: isReady ? 'flex' : 'none', zIndex: isActive ? 10 : 0, pointerEvents: isActive ? 'auto' : 'none' }}
             >
-              <SplitContainer
+              {isReady && <SplitContainer
                 visible={isActive && module==='ttmux'}
                 sessionHeading={workspaceLabel(ws,panes.get(ws.activePaneId)?.remote?.root)}
                 node={ws.splits}
@@ -1732,7 +1839,7 @@ export default function App() {
                   if (ws.id === activeWorkspaceId) convertToTerminal(paneId)
                 }}
                 isSinglePane={countLeaves(ws.splits) <= 1}
-              />
+              />}
             </div>
             )
           })}
@@ -1764,7 +1871,7 @@ export default function App() {
       {paletteOpen === 'dialog' && workspaceTools}
 
       {/* 设置面板 */}
-      {settingsOpen && <SettingsPanel usageHost={usageHost} usageSession={usageSession} section={settingsSection}
+      {settingsOpen && <SettingsPanel usageHost={usageHost} remoteHost={remoteHost} usageSession={usageSession} section={settingsSection}
         remoteQuota={currentPane?.remote?.claudeSessionId && currentPane.remote.host===quotaHost && terminalReady(currentPane)
           ?{host:quotaHost,pty:currentPane.ptyId,connection:currentPane.remoteStatus?.clientToken,connected:true}
           :{host:quotaHost,pty:null,connected:!!quotaHost}}

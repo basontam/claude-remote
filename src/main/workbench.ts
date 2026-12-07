@@ -2,6 +2,7 @@ import { initialControls, isConfiguredCatalogModel, validInitialCatalogModel, va
   type InitialControlCatalog, type RemoteBinding } from '../shared/remoteWorkspace'
 import { catalogKey } from './sessionCatalog'
 import { getSessionCatalog } from './sessionControls'
+import { canUsePersistentControlWorker, probeHostSessions } from './sessionControlWorker'
 import { app, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -240,6 +241,13 @@ export function registerWorkbench(guard:(e:IpcMainInvokeEvent)=>void) {
       const reply = await run(sshExecutable,[...sshArgs(host,false),'python3 - '+args.map(quote).join(' ')],
         runtimeScript)
       return JSON.parse(reply)
+    }
+    if (op === 'sessions' && canUsePersistentControlWorker()) {
+      try {
+        return await probeHostSessions(host, loadConfig().claudeConfigDirs?.[host])
+      } catch {
+        /* 宿主机常驻通道不可用时安全回退至同步引擎 */
+      }
     }
     if (!['sessions','resume','execute','preview','background','background-history','set-mode'].includes(op)) throw Error('未知操作')
     const release=op==='execute'?activeTargets.take(host,request.local,request.remote):undefined

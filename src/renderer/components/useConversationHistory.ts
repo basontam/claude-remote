@@ -1,4 +1,4 @@
-import type {ConversationEvent,ConversationHistoryUpdate,TranscriptPage} from '../../shared/conversation'
+import {collectKnownAgentHints,type ConversationEvent,type ConversationHistoryUpdate,type TranscriptPage} from '../../shared/conversation'
 import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react'
 import {advanceHistory,emptyTimeline,prependHistory,type ConversationTimeline} from './ConversationTimeline'
 import {pollConversation,type ConversationActivity,type ConversationBinding} from './ConversationPolling'
@@ -224,6 +224,7 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
   const cursor=useRef(emptyTimeline()),binding=useRef('')
   const pendingUser=useRef<ConversationEvent>(),pendingCommands=useRef<ConversationEvent[]>([]),listener=useRef(onHistoryEvents)
   const updates=useRef<ConversationHistoryUpdate[]>([])
+  const forceReconcileRef=useRef(false)
   const persistTimer=useRef<ReturnType<typeof setTimeout>>()
   const [revision,bumpRevision]=useState(0)
   useLayoutEffect(()=>{
@@ -285,7 +286,13 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
     if(!active)return
     let firstRead=true
     const {pty:id}=source
-    const poll=pollConversation(source,()=>window.ttmux.remote.transcript(id,cursor.current.identity,cursor.current.offset),page=>{
+    const poll=pollConversation(source,()=>{
+      const cur=cursor.current
+      const force=forceReconcileRef.current
+      forceReconcileRef.current=false
+      const known=cur.identity&&cur.offset>0?collectKnownAgentHints(cur.records):undefined
+      return window.ttmux.remote.transcript(id,cur.identity,cur.offset,known?.length?known:undefined,force||undefined)
+    },page=>{
       const {next,reset,user,commands,update,ended}=advanceHistory(cursor.current,page,pendingUser.current,firstRead,pendingCommands.current)
       firstRead=false
       if(reset)setOlderError('')
@@ -337,6 +344,9 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
     publish(next, binding.current)
   },[publish])
 
-  const refreshHistory=useCallback(()=>scope.current?.refresh(),[])
+  const refreshHistory=useCallback(()=>{
+    forceReconcileRef.current=true
+    scope.current?.refresh()
+  },[])
   return {timeline,status,activity,olderError,loadingOlder,earlier,refreshHistory,applyPeekPage}
 }

@@ -4,16 +4,50 @@ import source from '../../resources/remote/conversation.py?raw'
 import { quote, sshArgs, sshExecutable, type RemoteAttach } from './remoteAttach'
 import { loadConfig } from './config'
 import { projectPath } from '../shared/remoteWorkspace'
-import {compareFiles,terminalAgentPhase,type AgentPhase,type ConversationEvent,type TranscriptPage} from '../shared/conversation'
+import {compareFiles,terminalAgentPhase,type AgentPhase,type ConversationEvent,type KnownAgentHint,type TranscriptPage} from '../shared/conversation'
 import {readHistoryPage,readLivePage} from './transcriptReader'
 import {linkAgentPage,type AgentHistory} from './agentHistory'
 
+const VALID_AGENT_ID = /^[A-Za-z0-9_-]{1,96}$/
+
+function sanitizeKnownAgents(input: unknown): KnownAgentHint[] {
+  if (!Array.isArray(input)) return []
+  const out: KnownAgentHint[] = []
+  const seen = new Set<string>()
+  for (const item of input) {
+    if (!item || typeof item !== 'object') continue
+    const key = (item as KnownAgentHint).key
+    if (typeof key !== 'string' || !VALID_AGENT_ID.test(key) || seen.has(key)) continue
+    seen.add(key)
+    const rawChild = (item as KnownAgentHint).childId
+    const childId = typeof rawChild === 'string' && VALID_AGENT_ID.test(rawChild) ? rawChild : undefined
+    const active = (item as KnownAgentHint).active === true
+    out.push({ key, ...(childId ? { childId } : {}), ...(active ? { active: true } : {}) })
+    if (out.length >= 64) break
+  }
+  return out
+}
+
 type Sample={edge:'start'|'end';event:string;root:string;directory:string;files:Record<string,string>}
-type Capture=AgentHistory & {key:string;offset:number;pending?:Sample;completed:Map<string,ConversationEvent>;agentPhases:Map<string,{phase:AgentPhase;time?:number}>;lastCwd?:string}
+type Capture=AgentHistory & {key:string;offset:number;pending?:Sample;completed:Map<string,ConversationEvent>;agentPhases:Map<string,{phase:AgentPhase;time?:number}>;reconciledAgents:Set<string>;knownSpawns:Set<string>;lastCwd?:string}
 let activeSubagentsListener:((client:RemoteAttach,count:number)=>void)|undefined
 export function onActiveSubagentsChanged(fn:(client:RemoteAttach,count:number)=>void){activeSubagentsListener=fn}
 let sessionCwdListener:((client:RemoteAttach,cwd:string)=>void)|undefined
 export function onSessionCwdObserved(fn:(client:RemoteAttach,cwd:string)=>void){sessionCwdListener=fn}
+let turnEndedListener:((client:RemoteAttach,observedAt:number)=>void)|undefined
+export function onRemoteTurnEnded(fn:(client:RemoteAttach,observedAt:number)=>void){turnEndedListener=fn}
+
+function trailingTurnEnded(events: readonly ConversationEvent[]): boolean {
+  let ended = false
+  for (const ev of events) {
+    if (ev.kind === 'end' && (ev.history === 'end_turn' || ev.history === 'turn_duration')) {
+      ended = true
+    } else if (ev.kind === 'user' || ev.kind === 'start' || ev.kind === 'thinking' || (ev.kind === 'assistant' && ev.text.trim().length > 0)) {
+      ended = false
+    }
+  }
+  return ended
+}
 
 function latestObservedCwd(events:ConversationEvent[]):string|undefined {
   for(let i=events.length-1;i>=0;i--){
@@ -110,11 +144,12 @@ export async function peekTranscript(client:RemoteAttach|undefined,identity:stri
   return page
 }
 
-export async function readTranscript(client:RemoteAttach|undefined,identity:string,offset:number):Promise<TranscriptPage>{
+export async function readTranscript(client:RemoteAttach|undefined,identity:string,offset:number,knownAgents?:KnownAgentHint[],forceReconcile=false):Promise<TranscriptPage>{
   const {client:remote,host,sid,config,root,key,current}=transcriptBinding(client)
   if(typeof identity!=='string'||identity.length>80||!Number.isSafeInteger(offset)||offset<0)throw Error('无效的会话游标')
+  const validKnown=sanitizeKnownAgents(knownAgents)
   const connection=remote.status.clientToken
-  const requestKey=JSON.stringify([key,connection,identity,offset])
+  const requestKey=JSON.stringify([key,connection,identity,offset,forceReconcile?1:0,validKnown.filter(a=>a.active).map(a=>a.key)])
   const active=activeReads.get(remote)
   if(active?.key===requestKey)return active.promise
   const promise=readTail()
@@ -125,18 +160,43 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
 
   async function readTail():Promise<TranscriptPage>{
     const prior=captures.get(remote)
-    const pending=prior?.key===key+identity&&prior.offset===offset?prior.pending:undefined
-    const pendingAgents=prior?.key===key+identity?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[]
+    const samePrior=prior?.key===key+identity
+    const pending=samePrior&&prior.offset===offset?prior.pending:undefined
+    const pendingAgentSet=new Set<string>(samePrior?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[])
+    if(identity&&offset>0){
+      for(const known of validKnown){
+        if(!known.childId&&pendingAgentSet.size<32)pendingAgentSet.add(known.key)
+      }
+    }
+    const pendingAgents=[...pendingAgentSet]
+    const reconcileTargets=identity&&offset>0
+      ?validKnown.filter(a=>a.active&&(forceReconcile||!samePrior||(!prior.reconciledAgents.has(a.key)&&!prior.knownSpawns.has(a.key))))
+      :[]
+    const reconcileAgents=reconcileTargets.map(a=>a.childId?{key:a.key,childId:a.childId}:{key:a.key})
     try{
-      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents})
+      const requestStartedAt = Date.now()
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
       const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
       if(!current())throw Error('会话目录或连接已切换')
       const captureKey=key+page.identity
       const latest=captures.get(remote)
       const same=latest?.key===captureKey&&!page.reset
-      const state:Capture=same?latest:{key:captureKey,offset:0,completed:new Map(),agents:new Map(),pendingAgentNotices:new Map(),pendingAgentUpdates:new Map(),agentStops:new Set(),agentPhases:new Map()}
+      const state:Capture=same?latest:{key:captureKey,offset:0,completed:new Map(),agents:new Map(),pendingAgentNotices:new Map(),pendingAgentUpdates:new Map(),agentStops:new Set(),agentPhases:new Map(),reconciledAgents:new Set(),knownSpawns:new Set()}
+      if(!page.reset&&offset>0&&validKnown.length>0){
+        // 重连或冷启动命中本地缓存时，先按已知子任务补种主进程映射，避免后到的完成通知被丢弃。
+        for(const known of validKnown){
+          if(!state.agents.has(known.key))state.agents.set(known.key,known.childId??'')
+          else if(known.childId&&state.agents.get(known.key)==='')state.agents.set(known.key,known.childId)
+          if(known.active&&!state.agentPhases.has(known.key))state.agentPhases.set(known.key,{phase:'running'})
+        }
+      }
+      for(const ev of page.events){
+        if(ev.agent?.record==='spawn'&&ev.agent.key)state.knownSpawns.add(ev.agent.key)
+      }
+      for(const target of reconcileTargets)state.reconciledAgents.add(target.key)
       page.events=linkAgentPage(state,page.events)
       trackActiveSubagents(remote,state,page.events)
+      if(!page.more && trailingTurnEnded(page.events))turnEndedListener?.(remote,requestStartedAt)
       const observedCwd=latestObservedCwd(page.events)
       if(observedCwd)state.lastCwd=observedCwd
       if(state.lastCwd)sessionCwdListener?.(remote,state.lastCwd)

@@ -1,5 +1,32 @@
 import type { ConversationEvent as Event } from '../../shared/conversation'
-import { parseLocalCommandEvent, type LocalCommandDivider } from './localCommand'
+import { formatLocalCommandDivider, parseLocalCommandEvent, type LocalCommandDivider } from './localCommand'
+
+function isLocalCommandOnlyTurn(turn: Event[]): boolean {
+  if (!turn.length) return false
+  return turn.every(ev => {
+    const parsed = parseLocalCommandEvent(ev)
+    return parsed !== null && parsed.kind !== 'compact'
+  })
+}
+
+function isSuppressedCommandTurn(turn: Event[]): boolean {
+  if (!isLocalCommandOnlyTurn(turn)) return false
+  for (let i = 0; i < turn.length; i++) {
+    const parsed = parseLocalCommandEvent(turn[i])
+    if (!parsed || parsed.kind === 'caveat') continue
+    if (parsed.kind === 'command') {
+      const next = turn[i + 1] ? parseLocalCommandEvent(turn[i + 1]) : null
+      const output = next && (next.kind === 'stdout' || next.kind === 'stderr') ? next : undefined
+      if (output) i++
+      if (formatLocalCommandDivider(parsed, output)) return false
+    } else if (parsed.kind === 'stdout' || parsed.kind === 'stderr') {
+      if (formatLocalCommandDivider(undefined, parsed)) return false
+    } else {
+      return false
+    }
+  }
+  return true
+}
 
 export type TurnBlock =
   | { type: 'event'; event: Event }
@@ -27,7 +54,14 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
 
   for (const e of records) {
     if (e.kind === 'end') {
-      const currentHead = turns.at(-1)?.[0]
+      let currentHead: Event | undefined
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (!isLocalCommandOnlyTurn(turns[i])) {
+          currentHead = turns[i][0]
+          break
+        }
+      }
+      if (!currentHead) currentHead = turns.at(-1)?.[0]
       if (currentHead) {
         endedTurns.add(currentHead.id)
         if (e.time) endTimes.set(currentHead.id, e.time)
@@ -85,7 +119,8 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
     turns[turns.length - 1].push(e)
   }
 
-  return { turns, results, snapshots, net, endedTurns, endTimes, endDurations }
+  const visibleTurns = turns.filter(t => !isSuppressedCommandTurn(t))
+  return { turns: visibleTurns, results, snapshots, net, endedTurns, endTimes, endDurations }
 }
 
 export interface TurnCompletionInput {
@@ -408,26 +443,9 @@ export function formatTurnStats(stats: TurnStats, now = Date.now()): string {
     const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
     parts.push(
       sameDay
-        ? `${hm} 完成`
-        : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm} 完成`,
+        ? hm
+        : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`,
     )
-  }
-  if (stats.durationMs > 0) {
-    if (stats.durationMs < 1000) {
-      parts.push('用时 < 1 秒')
-    } else {
-      const totalSec = Math.round(stats.durationMs / 1000)
-      if (totalSec < 60) parts.push(`用时 ${totalSec} 秒`)
-      else if (totalSec < 3600) {
-        const m = Math.floor(totalSec / 60)
-        const s = totalSec % 60
-        parts.push(s > 0 ? `用时 ${m} 分 ${s} 秒` : `用时 ${m} 分钟`)
-      } else {
-        const h = Math.floor(totalSec / 3600)
-        const m = Math.floor((totalSec % 3600) / 60)
-        parts.push(m > 0 ? `用时 ${h} 小时 ${m} 分` : `用时 ${h} 小时`)
-      }
-    }
   }
   if (stats.totalTokens > 0) {
     const tok =

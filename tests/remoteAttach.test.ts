@@ -596,4 +596,47 @@ describe('attach-only transport', () => {
       vi.useRealTimers()
     }
   })
+
+  it('pauses cleanly without auto-reconnecting when detached by another client in protocol v1', async () => {
+    vi.useFakeTimers()
+    let onData!: (d: string) => void
+    let onExit!: (e: { exitCode: number }) => void
+    const spawn = vi.fn(() => ({
+      onData: (cb: (d: string) => void) => { onData = cb },
+      onExit: (cb: (e: { exitCode: number }) => void) => { onExit = cb },
+      kill: vi.fn(),
+      write: vi.fn(),
+      resize: vi.fn(),
+    } as any))
+    const sid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const client = new RemoteAttach(
+      { ...remote, claudeSessionId: sid },
+      {
+        spawn,
+        probe: vi.fn(async () => '1'),
+        protocol: 'v1',
+        hostVersion: async () => ({ version: '1', supportsLaunch: true }),
+        hostConfirm: async () => ({ confirmed: true, identity, session: 'ttmux-claude--' + sid, detachedPeers: 1 }),
+      },
+      () => {},
+      () => {},
+      80,
+      24,
+    )
+    try {
+      client.request(true)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(client.status.phase).toBe('connected')
+      expect(client.peersDetachedOnConfirm).toBe(true)
+      onData('\r\n[detached (from session ttmux-claude--' + sid + ')]\r\n')
+      onExit({ exitCode: 0 })
+      await vi.advanceTimersByTimeAsync(65000)
+      expect(client.status.phase).toBe('paused')
+      expect(client.status.reason).toContain('其他客户端接管')
+      expect(spawn).toHaveBeenCalledTimes(1)
+    } finally {
+      client.close()
+      vi.useRealTimers()
+    }
+  })
 })

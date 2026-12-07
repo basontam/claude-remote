@@ -37,6 +37,9 @@ export interface Config {
   quakeHotkey?: string
   // 会话模式：任务完成后自动折叠思考、工具调用与中间过渡说明（默认 true）
   autoCollapseWorkDetails?: boolean
+  // Claude 默认工作区路径绑定（可在会话输入框 + 菜单直接打开）
+  claudeWorkspacePath?: string
+  claudeWorkspaceScope?: 'remote' | 'local' | ''
 }
 
 export interface CustomCommand {
@@ -72,6 +75,8 @@ const DEFAULT_CONFIG: Config = {
   ballClickThrough: false,
   ballSize: 64,
   autoCollapseWorkDetails: true,
+  claudeWorkspacePath: '',
+  claudeWorkspaceScope: '',
 }
 
 function ensureConfigDir() {
@@ -104,7 +109,7 @@ export function saveConfig(config: Partial<Config>): void {
   }
 }
 
-export function setupConfigIPC(applyBallSettings: () => void) {
+export function setupConfigIPC(applyBallSettings: () => void, onConfigSaved?: (config: Partial<Config>) => void) {
   ipcMain.handle('config:load', () => loadConfig())
   ipcMain.handle('config:save', (_event, config: Partial<Config>) => {
     saveConfig(config)
@@ -121,6 +126,7 @@ export function setupConfigIPC(applyBallSettings: () => void) {
         'ballDoNotDisturb' in config || 'ballDndStart' in config || 'ballDndEnd' in config) {
       applyBallSettings()
     }
+    onConfigSaved?.(config)
     return loadConfig()
   })
   ipcMain.handle('config:path', () => CONFIG_FILE)

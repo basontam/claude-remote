@@ -18,7 +18,7 @@ vi.mock('../src/main/floatingBall', () => ({
   getFloatingBallWindow: () => null,
 }))
 
-import { bindManagedContext, receiveVerifiedContext, setupClaudeMonitorIPC, REMOTE_STALE_MS, REMOTE_BIND_GRACE_MS } from '../src/main/claudeMonitor'
+import { bindManagedContext, receiveVerifiedContext, reconcileRemoteIdle, setupClaudeMonitorIPC, REMOTE_STALE_MS, REMOTE_BIND_GRACE_MS } from '../src/main/claudeMonitor'
 import type { RemoteAttach } from '../src/main/remoteAttach'
 
 const statusJson = JSON.stringify({
@@ -155,6 +155,41 @@ describe('claudeMonitor remote ingest', () => {
       expect(state()).toBeNull()
       receiveVerifiedContext(sample)
       expect(state()).toBeNull()
+    } finally { lifetime.abort() }
+  })
+
+  it('OSC Stop 丢失时，权威空闲观测可立即清除残留 working 状态，且不误清晚于观测的新回合', () => {
+    const lifetime = new AbortController()
+    const token = 'c'.repeat(32)
+    const client = {
+      target: { host: 'srv01', claudeSessionId: 'sess-idle' },
+      lifetime,
+      status: { phase: 'connected', identity: '10:$1:1', clientToken: token },
+    }
+    bindManagedContext(9, 909, client as RemoteAttach)
+    const state = () => handlers.get('claude:state')!({}, 9)
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:01.000Z'))
+      handlers.get('claude:ingest')!({}, 9, JSON.stringify({
+        v: 1, kind: 'pre_tool', tool: 'Bash', sid: 'sess-idle', host: 'srv01', cwd: '/w', ts: 10, connection: token,
+      }))
+      expect(state()).toMatchObject({ isWorking: true, currentTool: 'Bash' })
+      // 观测发起时间早于工作事件 -> 不清除
+      reconcileRemoteIdle(client as RemoteAttach, Date.now() - 500)
+      expect(state().isWorking).toBe(true)
+
+      // 期间收到纯 status 心跳不应阻断空闲收敛
+      vi.setSystemTime(new Date('2026-01-01T00:00:03.000Z'))
+      const idleObservedAt = Date.now()
+      vi.setSystemTime(new Date('2026-01-01T00:00:04.000Z'))
+      handlers.get('claude:ingest')!({}, 9, JSON.stringify({
+        v: 1, kind: 'status', sid: 'sess-idle', host: 'srv01', cwd: '/w', ts: 12, sample_ts: 12, connection: token,
+        ctx: { used_pct: 20, size: 200000, input: 100, cache_create: 0, cache_read: 0, out_total: 10 },
+      }))
+      reconcileRemoteIdle(client as RemoteAttach, idleObservedAt)
+      expect(state()).toMatchObject({ isWorking: false, currentTool: null })
+      expect(state().remoteControl?.phase).toBe('idle')
+      expect(state().remoteControl?.activityKind).toBe('stop')
     } finally { lifetime.abort() }
   })
 })

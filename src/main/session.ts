@@ -16,6 +16,7 @@ export interface SessionData {
       cwd: string
       title: string
       type: 'terminal' | 'browser'
+      state?: 'active' | 'idle'
       deferredRestore?: true
       url?: string
       bufferKey?: string

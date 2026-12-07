@@ -23,17 +23,35 @@ function stripAnsi(text: string): string {
 }
 
 function formatModelLabel(raw: string): string {
-  const cleaned = raw.trim().replace(/\.$/, '').trim()
+  const cleaned = raw
+    .trim()
+    .replace(/\.$/, '')
+    .trim()
+    .replace(/^`+|`+$/g, '')
+    .trim()
   if (!cleaned) return ''
   if (/^default(?:\s*\(.*\))?$/i.test(cleaned)) return '默认模型'
+  // 去掉模型名末尾的 "(default)" / "(recommended)" 标注，保留 "(1M context)" 等有意义的规格标识
+  const normalized = cleaned.replace(/\s*\((?:default|recommended)\)\s*$/i, '').trim()
   // 如 "claude-opus-4-6 (Opus 4.6)" 或 "Opus 4.6"
-  const paren = /^([a-z0-9._:/+-]+)\s*\(([^()]+)\)$/i.exec(cleaned)
+  const paren = /^([a-z0-9._:/+-]+)\s*\(([^()]+)\)$/i.exec(normalized)
   if (paren) {
     const inner = paren[2].trim()
-    if (inner && !/^recommended$/i.test(inner)) return inner
+    if (inner && !/^(?:recommended|default)$/i.test(inner)) return inner
     return composerModelTitle(paren[1])
   }
-  return composerModelTitle(cleaned)
+  return composerModelTitle(normalized)
+}
+
+function isNoOpControlOutput(out: string): boolean {
+  const trimmed = out.trim()
+  if (!trimmed) return true
+  return (
+    /^(?:cancelled|canceled|dismissed|unchanged|no changes? made)\.?$/i.test(trimmed) ||
+    /^kept\s+(?:effort(?:\s+level)?|model)\s+as\b/i.test(trimmed) ||
+    /^(?:current\s+)?(?:effort(?:\s+level)?|model)\s+(?:is\b|remains\b|unchanged\b|:)/i.test(trimmed) ||
+    /^(?:effort(?:\s+level)?|model)\s+(?:selection\s+)?(?:cancelled|canceled|dismissed|unchanged)\b/i.test(trimmed)
+  )
 }
 
 function formatEffortLabel(raw: string): string {
@@ -125,7 +143,7 @@ export function formatLocalCommandDivider(
 
   if (out && !isError) {
     // 1. 推理强度切换，例如：Set effort level to high (this session only): ...
-    const effortSet = /^(?:Set effort level to|Effort level set to|Effort set to)\s+([a-zA-Z0-9_-]+)/i.exec(out)
+    const effortSet = /^(?:Set effort level to|Effort level set to|Effort set to|Switched effort(?: level)? to)\s+`?([a-zA-Z0-9_-]+)`?/i.exec(out)
     if (effortSet) {
       const sessionOnly = /\bthis session only\b/i.test(out)
       return {
@@ -133,13 +151,10 @@ export function formatLocalCommandDivider(
         rawTitle,
       }
     }
-    const effortKept = /^Kept effort level as\s+([a-zA-Z0-9_-]+)/i.exec(out)
-    if (effortKept) {
-      return { label: `推理强度保持为 ${formatEffortLabel(effortKept[1])}`, rawTitle }
-    }
 
     // 2. 模型切换，例如：Set model to claude-opus-4-6 (Opus 4.6) for this session only
-    const modelSet = /^(?:Set model to|Model set to|Switched model to)\s+(.+?)(?:\s+(?:for this session only|\(this session only\)))?(?:\s*:.*)?\.?$/im.exec(out)
+    // 或：Set model to `Opus 5.5 (default)` and saved as your default for new sessions
+    const modelSet = /^(?:Set model to|Model set to|Switched model to)\s+(.+?)(?:\s+(?:for this session only|\(this session only\)|and saved as your default(?: for new sessions)?|\(saved as your default(?: for new sessions)?\)))*(?::\s+.*)?\.?$/im.exec(out)
     if (modelSet) {
       const sessionOnly = /\bthis session only\b/i.test(out)
       const modelLabel = formatModelLabel(modelSet[1])
@@ -150,10 +165,13 @@ export function formatLocalCommandDivider(
         }
       }
     }
-    const modelKept = /^Kept model as\s+(.+?)(?:\s*:.*)?\.?$/im.exec(out)
-    if (modelKept) {
-      const modelLabel = formatModelLabel(modelKept[1])
-      if (modelLabel) return { label: `模型保持为 ${modelLabel}`, rawTitle }
+
+    // /effort 与 /model 仅在真正发生切换时展示；取消、未更改或仅查看当前值时静默隐藏
+    if (cmdLower === '/effort' || cmdLower === '/model') {
+      return null
+    }
+    if (!cmd && isNoOpControlOutput(out)) {
+      return null
     }
 
     // 3. 运行模式切换
@@ -200,6 +218,7 @@ export function formatLocalCommandDivider(
   }
 
   if (cmd) {
+    if (cmdLower === '/effort' || cmdLower === '/model') return null
     if (cmdLower === '/clear') return { label: '已清空对话历史', rawTitle }
     if (cmdLower === '/compact') return { label: '已压缩上下文', rawTitle }
     return { label: args ? `已执行 ${cmd} ${args}` : `已执行 ${cmd}`, rawTitle }
