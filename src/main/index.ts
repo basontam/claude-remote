@@ -716,7 +716,7 @@ ipcMain.handle('remote:subagent-transcript',(e,id:number,tool:string,childId:str
   requireWorkspaceWindow(e)
   return readSubagentTranscript(remotes.get(id),tool,childId,identity,offset)
 })
-ipcMain.handle('remote:transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return readTranscript(remotes.get(id),identity,offset)})
+ipcMain.handle('remote:transcript',(e,id:number,identity:string,offset:number,knownAgents?:import('../shared/conversation').KnownAgentHint[],forceReconcile?:boolean)=>{requireWorkspaceWindow(e);return readTranscript(remotes.get(id),identity,offset,knownAgents,Boolean(forceReconcile))})
 ipcMain.handle('remote:peek-transcript',(e,id:number,identity:string,offset:number)=>{requireWorkspaceWindow(e);return peekTranscript(remotes.get(id),identity,offset)})
 ipcMain.handle('remote:earlierTranscript',(e,id:number,identity:string,before:number)=>{requireWorkspaceWindow(e);return readEarlierTranscript(remotes.get(id),identity,before)})
 ipcMain.handle('remote:directory', (e,id:number) => { requireWorkspaceWindow(e); return locateDirectory(id) })

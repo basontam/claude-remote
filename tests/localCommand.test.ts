@@ -39,6 +39,60 @@ describe('本地斜杠命令 Codex 风格分割线解析', () => {
     expect(
       formatLocalCommandDivider(undefined, defOut?.kind === 'stdout' ? defOut : undefined)?.label,
     ).toBe('模型已切换为 默认模型')
+
+    const savedDefaultOut = parseLocalCommandText(
+      '<local-command-stdout>Set model to `Opus 5.5 (default)` and saved as your default for new sessions</local-command-stdout>',
+    )
+    expect(
+      formatLocalCommandDivider(
+        cmd?.kind === 'command' ? cmd : undefined,
+        savedDefaultOut?.kind === 'stdout' ? savedDefaultOut : undefined,
+      )?.label,
+    ).toBe('模型已切换为 Opus 5.5')
+
+    const ctx1mOut = parseLocalCommandText(
+      '<local-command-stdout>Set model to `Opus 5 (1M context)` and saved as your default for new sessions</local-command-stdout>',
+    )
+    expect(
+      formatLocalCommandDivider(
+        cmd?.kind === 'command' ? cmd : undefined,
+        ctx1mOut?.kind === 'stdout' ? ctx1mOut : undefined,
+      )?.label,
+    ).toBe('模型已切换为 Opus 5 (1M context)')
+  })
+
+  it('未发生实际切换时隐藏 /effort 与 /model（取消、保持不变或空输出），仅真正切换或报错时显示', () => {
+    const effortCmd = parseLocalCommandText('<command-name>/effort</command-name><command-args></command-args>')
+    const modelCmd = parseLocalCommandText('<command-name>/model</command-name><command-args></command-args>')
+    const cancelled = parseLocalCommandText('<local-command-stdout>Cancelled</local-command-stdout>')
+    const keptEffort = parseLocalCommandText('<local-command-stdout>Kept effort level as high</local-command-stdout>')
+    const keptModel = parseLocalCommandText('<local-command-stdout>Kept model as claude-opus-4-6</local-command-stdout>')
+    const emptyOut = parseLocalCommandText('<local-command-stdout></local-command-stdout>')
+    const modelErr = parseLocalCommandText('<local-command-stderr>Unknown model: nope</local-command-stderr>')
+
+    expect(formatLocalCommandDivider(effortCmd?.kind === 'command' ? effortCmd : undefined, cancelled?.kind === 'stdout' ? cancelled : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(modelCmd?.kind === 'command' ? modelCmd : undefined, cancelled?.kind === 'stdout' ? cancelled : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(effortCmd?.kind === 'command' ? effortCmd : undefined, keptEffort?.kind === 'stdout' ? keptEffort : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(modelCmd?.kind === 'command' ? modelCmd : undefined, keptModel?.kind === 'stdout' ? keptModel : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(effortCmd?.kind === 'command' ? effortCmd : undefined, emptyOut?.kind === 'stdout' ? emptyOut : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(effortCmd?.kind === 'command' ? effortCmd : undefined, undefined)).toBeNull()
+    expect(formatLocalCommandDivider(modelCmd?.kind === 'command' ? modelCmd : undefined, undefined)).toBeNull()
+    expect(formatLocalCommandDivider(undefined, cancelled?.kind === 'stdout' ? cancelled : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(undefined, keptEffort?.kind === 'stdout' ? keptEffort : undefined)).toBeNull()
+    expect(formatLocalCommandDivider(undefined, keptModel?.kind === 'stdout' ? keptModel : undefined)).toBeNull()
+
+    // 真正报错仍应提示
+    expect(
+      formatLocalCommandDivider(modelCmd?.kind === 'command' ? modelCmd : undefined, modelErr?.kind === 'stderr' ? modelErr : undefined),
+    ).toMatchObject({ label: '/model · Unknown model: nope', isError: true })
+
+    // 真正切换的 xhigh / default effort 正常展示
+    const xhighOut = parseLocalCommandText(
+      '<local-command-stdout>Set effort level to xhigh (this session only): Deeper reasoning</local-command-stdout>',
+    )
+    expect(
+      formatLocalCommandDivider(effortCmd?.kind === 'command' ? effortCmd : undefined, xhighOut?.kind === 'stdout' ? xhighOut : undefined)?.label,
+    ).toBe('推理强度已切换为 极高（仅此会话）')
   })
 
   it('识别 /compact、/clear、/fast 以及多行展开输出与 stderr', () => {

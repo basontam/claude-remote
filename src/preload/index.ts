@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld('ttmux', {
   remote: {
     prefer:(id:number|null,selectedHost?:string)=>ipcRenderer.invoke('remote:prefer',id,selectedHost),
     subagentTranscript:(id:number,tool:string,childId:string,identity:string,offset:number)=>ipcRenderer.invoke('remote:subagent-transcript',id,tool,childId,identity,offset),
-    transcript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:transcript',id,identity,offset),
+    transcript:(id:number,identity:string,offset:number,knownAgents?:unknown,forceReconcile?:boolean)=>ipcRenderer.invoke('remote:transcript',id,identity,offset,knownAgents,forceReconcile),
     peekTranscript:(id:number,identity:string,offset:number)=>ipcRenderer.invoke('remote:peek-transcript',id,identity,offset),
     earlierTranscript:(id:number,identity:string,before:number)=>ipcRenderer.invoke('remote:earlierTranscript',id,identity,before),
     verifyFile:(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string)=>ipcRenderer.invoke('remote:verify-file',id,key,path,pair,projectRoot),

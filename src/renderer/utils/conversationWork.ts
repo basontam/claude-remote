@@ -1,5 +1,32 @@
 import type { ConversationEvent as Event } from '../../shared/conversation'
-import { parseLocalCommandEvent, type LocalCommandDivider } from './localCommand'
+import { formatLocalCommandDivider, parseLocalCommandEvent, type LocalCommandDivider } from './localCommand'
+
+function isLocalCommandOnlyTurn(turn: Event[]): boolean {
+  if (!turn.length) return false
+  return turn.every(ev => {
+    const parsed = parseLocalCommandEvent(ev)
+    return parsed !== null && parsed.kind !== 'compact'
+  })
+}
+
+function isSuppressedCommandTurn(turn: Event[]): boolean {
+  if (!isLocalCommandOnlyTurn(turn)) return false
+  for (let i = 0; i < turn.length; i++) {
+    const parsed = parseLocalCommandEvent(turn[i])
+    if (!parsed || parsed.kind === 'caveat') continue
+    if (parsed.kind === 'command') {
+      const next = turn[i + 1] ? parseLocalCommandEvent(turn[i + 1]) : null
+      const output = next && (next.kind === 'stdout' || next.kind === 'stderr') ? next : undefined
+      if (output) i++
+      if (formatLocalCommandDivider(parsed, output)) return false
+    } else if (parsed.kind === 'stdout' || parsed.kind === 'stderr') {
+      if (formatLocalCommandDivider(undefined, parsed)) return false
+    } else {
+      return false
+    }
+  }
+  return true
+}
 
 export type TurnBlock =
   | { type: 'event'; event: Event }
@@ -27,7 +54,14 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
 
   for (const e of records) {
     if (e.kind === 'end') {
-      const currentHead = turns.at(-1)?.[0]
+      let currentHead: Event | undefined
+      for (let i = turns.length - 1; i >= 0; i--) {
+        if (!isLocalCommandOnlyTurn(turns[i])) {
+          currentHead = turns[i][0]
+          break
+        }
+      }
+      if (!currentHead) currentHead = turns.at(-1)?.[0]
       if (currentHead) {
         endedTurns.add(currentHead.id)
         if (e.time) endTimes.set(currentHead.id, e.time)
@@ -85,7 +119,8 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
     turns[turns.length - 1].push(e)
   }
 
-  return { turns, results, snapshots, net, endedTurns, endTimes, endDurations }
+  const visibleTurns = turns.filter(t => !isSuppressedCommandTurn(t))
+  return { turns: visibleTurns, results, snapshots, net, endedTurns, endTimes, endDurations }
 }
 
 export interface TurnCompletionInput {

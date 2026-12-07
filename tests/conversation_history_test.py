@@ -528,3 +528,64 @@ class TranscriptTests(unittest.TestCase):
         pull2_prompts = [e["text"] for e in pull2["events"] if e.get("history") == "user_message"]
         self.assertEqual(pull2_prompts, ["真实提问0"])
         self.assertEqual(pull2["before"], 0)
+
+    def test_reconcile_agents_recovers_missed_notices_at_eof_and_across_earlier_pages(self):
+        spawn_a = self.line("", uuid="sp-a", message=dict(content=[
+            dict(type="tool_use", id="toolu_agent_a", name="Agent",
+                 input=dict(description="复核任务A", prompt="核对A", run_in_background=True))
+        ]))
+        launch_a = self.line("", type="user", uuid="ln-a", message=dict(content=[
+            dict(type="tool_result", tool_use_id="toolu_agent_a", content="已启动")
+        ]), toolUseResult=dict(isAsync=True, status="async_launched", agentId="child_agent_a"))
+        spawn_b = self.line("", uuid="sp-b", message=dict(content=[
+            dict(type="tool_use", id="toolu_agent_b", name="Agent",
+                 input=dict(description="复核任务B", prompt="核对B", run_in_background=True))
+        ]))
+        launch_b = self.line("", type="user", uuid="ln-b", message=dict(content=[
+            dict(type="tool_result", tool_use_id="toolu_agent_b", content="已启动")
+        ]), toolUseResult=dict(isAsync=True, status="async_launched", agentId="child_agent_b"))
+        notice_a_body = "<task-notification><task-id>child_agent_a</task-id><tool-use-id>toolu_agent_a</tool-use-id><status>completed</status><summary>任务A结束</summary><result>A通过</result></task-notification>"
+        notice_b_body = "<task-notification><task-id>child_agent_b</task-id><status>completed</status><summary>任务B结束</summary><result>B通过</result></task-notification>"
+        notice_a = json.dumps(dict(sessionId=self.sid, type="queue-operation", operation="enqueue", timestamp="2026-01-01T00:05:00Z", content=notice_a_body)).encode() + b"\n"
+        notice_b = json.dumps(dict(sessionId=self.sid, type="user", promptSource="system", origin=dict(kind="task-notification"), timestamp="2026-01-01T00:06:00Z", message=dict(content=notice_b_body))).encode() + b"\n"
+
+        payload = b"".join([
+            self.line("第一轮：启动两个后台复核", type="user"),
+            spawn_a, launch_a, spawn_b, launch_b,
+            self.line("第一轮先返回"),
+            self.line("第二轮：继续收尾", type="user"),
+            notice_a, notice_b,
+            self.line("第二轮汇总完成"),
+            self.line("第三轮：最终确认", type="user"),
+            self.line("第三轮完成"),
+        ])
+        self.log.write_bytes(payload)
+
+        # 1) 尾页从第二轮开始，不包含第一轮的 spawn
+        tail = history.page(dict(self.req, recent=True, recentTurns=2, turnBoundary=True))
+        self.assertGreater(tail["before"], 0)
+        eof_offset = tail["offset"]
+
+        # 2) 前翻读取第一轮：即使主进程丢失 pendingAgentNotices，conversation.py 仍应向前扫描并补齐两个完成通知
+        earlier = history.page(dict(
+            self.req, identity=tail["identity"], before=tail["before"],
+            historyTurns=2, turnBoundary=True, compactHistory=True,
+        ))
+        earlier_notices = {e["agent"]["key"]: e["agent"]["phase"] for e in earlier["events"] if e.get("agent", {}).get("record") == "notice"}
+        self.assertEqual(earlier_notices.get("toolu_agent_a"), "completed")
+        self.assertEqual(earlier_notices.get("toolu_agent_b"), "completed")
+
+        # 3) 模拟本地缓存停在 EOF 且缺失完成通知：通过 reconcileAgents 一次即可自愈两个子任务（含无 childId 传参场景）
+        healed = history.page(dict(
+            self.req, identity=tail["identity"], offset=eof_offset,
+            recent=True, recentTurns=2, turnBoundary=True, fastForward=True,
+            reconcileAgents=[
+                dict(key="toolu_agent_a", childId="child_agent_a"),
+                dict(key="toolu_agent_b"),
+            ],
+        ))
+        self.assertFalse(healed["reset"])
+        self.assertEqual(healed["offset"], eof_offset)
+        healed_notices = {e["agent"]["key"]: e["agent"]["phase"] for e in healed["events"] if e.get("agent", {}).get("record") == "notice"}
+        self.assertEqual(healed_notices.get("toolu_agent_a"), "completed")
+        self.assertEqual(healed_notices.get("toolu_agent_b"), "completed")

@@ -16,13 +16,24 @@ interface Agent {
 }
 export function collectAgents(records:ConversationEvent[]){
   const agents=new Map<string,Agent>()
+  const byChild=new Map<string,string|null>()
   for(const event of records){
     const update=event.agent
-    if(event.kind!=='agent'||!update?.key)continue
-    let agent=agents.get(update.key)
+    if(event.kind!=='agent'||!update?.key||!update.childId||update.record==='notice')continue
+    const prev=byChild.get(update.childId)
+    if(prev===undefined)byChild.set(update.childId,update.key)
+    else if(prev!==update.key)byChild.set(update.childId,null)
+  }
+  for(const event of records){
+    const update=event.agent
+    if(event.kind!=='agent'||!update)continue
+    const linked=update.taskId?byChild.get(update.taskId):undefined
+    const key=update.key||(update.record==='notice'&&linked?linked:'')
+    if(!key)continue
+    let agent=agents.get(key)
     if(!agent){
       const firstTs=Date.parse(event.time)
-      agent={key:update.key,source:event.id,cwd:event.cwd,name:'子任务',phase:'unknown',startedAt:Number.isFinite(firstTs)?firstTs:undefined,activity:[],result:[],files:new Map()}
+      agent={key,source:event.id,cwd:event.cwd,name:'子任务',phase:'unknown',startedAt:Number.isFinite(firstTs)?firstTs:undefined,activity:[],result:[],files:new Map()}
       agents.set(agent.key,agent)
     }
     if(update.name)agent.name=update.name
@@ -118,9 +129,9 @@ export default function ConversationAgents({agents,selected,choose,close,connect
     index={index} label={status(agent,connected)} active={connected&&(agent.phase==='running'||agent.phase==='queued')}
     startedAt={agent.startedAt} selected={agent.key===selected?.key} choose={choose}/>
   return <aside className="chat-agents" aria-label="子智能体" onKeyDown={e=>{
-    if(narrow&&e.key==='Escape'){e.stopPropagation();close()}
+    if(e.key==='Escape'){e.stopPropagation();close()}
   }}>
-    <header className="agent-header"><h2>子智能体</h2>{narrow&&<button aria-label="收起子智能体" onClick={close}>收起</button>}</header>
+    <header className="agent-header"><h2>子智能体</h2><button type="button" aria-label="收起子智能体" onClick={close}>收起</button></header>
     <div className="agent-list">
       {rows.filter(({agent})=>agent.phase!=='completed').map(renderRow)}
       {completed.length>0&&<>

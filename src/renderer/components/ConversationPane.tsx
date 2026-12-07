@@ -1279,17 +1279,17 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const filesVisible=projectFilesVisible||!!preview
   const hasAgents=agents.size>0
   const hasAgentRail=hasAgents||hasEarlier
-  const useAgentDrawer=narrow||!hasAgents
-  const drawerVisible=useAgentDrawer&&drawer&&!filesVisible
-  const railVisible=hasAgentRail&&!filesVisible&&(!useAgentDrawer||drawerVisible)
+  const useAgentDrawer=narrow
+  const railVisible=hasAgentRail&&!filesVisible&&drawer
+  const drawerVisible=useAgentDrawer&&railVisible
   const agentSource=currentAgent?.source
   const openAgent=useCallback((ref:Reference)=>{if(agentSource)void open(ref,agentSource)},[open,agentSource])
   const history=useAgentHistory(currentAgent,source,connected&&visible&&!drawerVisible&&!(narrow&&preview),epoch)
   const choose=useCallback((key:string|null)=>{
     if(request.current){void window.ttmux.remote.cancel(request.current);request.current='';setNotice('')}
     if(key&&!parentScroll.current&&scroller.current)parentScroll.current={bookmark:captureBookmark(scroller.current),following:follow.current}
-    select(key);setDrawer(false)
-  },[])
+    select(key);if(narrow)setDrawer(false)
+  },[narrow])
   const rail=hasAgentRail&&<ConversationAgents agents={agents} selected={currentAgent} choose={choose} close={()=>setDrawer(false)}
     narrow={useAgentDrawer} connected={connected} expanded={agentHistoryExpanded} setExpanded={setAgentHistoryExpanded}
     earlier={hasEarlier?()=>void requestEarlier():undefined} loadingEarlier={loadingOlder||searchingEarlier}/>
@@ -1299,7 +1299,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
         <div className="chat-tag"><i data-online={connected}/><span>{connected?'远端 Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'远端 Claude 离线':'正在连接远端 Claude'}</span><span aria-hidden="true">·</span><span className="chat-tag-project">{root.split('/').filter(Boolean).pop()||pane.remote?.host}</span></div>
       </div>
       <div className="chat-search">
-        {useAgentDrawer&&!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={drawer} aria-pressed={drawer} title="查看子智能体" onClick={()=>setDrawer(!drawer)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{connected&&activeSubagentCount>0&&<ElapsedClock since={activeSubagentInfo.earliest}/>}{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
+        {!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={railVisible} aria-pressed={railVisible} title={railVisible?'收起子智能体':'查看子智能体'} onClick={()=>setDrawer(v=>!v)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{connected&&activeSubagentCount>0&&<ElapsedClock since={activeSubagentInfo.earliest}/>}{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
         {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
         <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={refresh}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
         <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
@@ -1350,7 +1350,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     {latestCompletedStats&&<footer className="chat-turn-stats" aria-label="本轮任务统计">{formatTurnStats(latestCompletedStats)}</footer>}
     </div></div>{(!atBottom||unread>0)&&<button type="button" className="chat-new chat-scroll-latest" onClick={bottom}>{unread>0?`查看 ${unread} 条新记录 ↓`:'回到最新 ↓'}</button>}
     </section>{currentAgent&&<AgentReader key={currentAgent.key} agent={currentAgent} index={[...agents.keys()].indexOf(currentAgent.key)} connected={connected}
-      root={root} history={history} notice={notice} open={openAgent} back={()=>choose(null)} tasks={narrow&&!filesVisible?()=>setDrawer(true):undefined}/>}
+      root={root} history={history} notice={notice} open={openAgent} back={()=>choose(null)} tasks={!filesVisible&&!railVisible?()=>setDrawer(true):undefined}/>}
     <ConversationSelection reader={reader} pane={pane} visible={visible&&!drawerVisible&&!(narrow&&preview)} readOnly={!!currentAgent} terminal={terminal}/>
     {useAgentDrawer&&railVisible&&rail}{!useAgentDrawer&&railVisible&&inspector&&createPortal(rail,inspector)}{preview&&directory&&inspector&&createPortal(<AssetPreview key={preview.token} opened={preview} directory={directory} pane={pane} fullscreen={assetFullscreen&&visible} setFullscreen={setAssetFullscreen} inspect={r=>void open(r,preview.source,false)} close={closeAsset} back={()=>{if(preview.source!==currentAgent?.source)jump(preview.source);closeAsset()}}/>,inspector)}</div>
 }
