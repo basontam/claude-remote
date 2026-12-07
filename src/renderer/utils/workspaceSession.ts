@@ -23,6 +23,7 @@ export function serializeWorkspaceSession(workspaces: Workspace[], panes: Map<nu
         // 新建提示只随当前运行时绑定传递。
         const remote = pane.remote?.initialControls ? binding(pane.remote) : pane.remote
         return { cwd: pane.cwd, title: pane.title, type: pane.type, url: pane.url,
+          state: (ws.id === activeId && id === ws.activePaneId && !pane.deferredRestore) ? 'active' as const : 'idle' as const,
           bufferKey: pane.bufferKey, remote, deferredRestore: pane.deferredRestore ? true : undefined,
           restoreCommand: pane.remote ? undefined : pane.restoreCommand }
       }),
@@ -53,7 +54,7 @@ export function restoreWorkspacePanes(saved: SessionData['workspaces'][number], 
     panes.push({ id, ptyId: null, cwd, title: old?.title || 'PowerShell',
       type: old?.type === 'browser' ? 'browser' : 'terminal', url: old?.url,
       bufferKey: old?.bufferKey || `${ws.uuid.replace(/[^A-Za-z0-9_.-]/g, '')}-${index}`,
-      deferredRestore: remote && (old?.deferredRestore || !wasActiveWorkspace || index !== saved.activePaneIndex) ? true : undefined,
+      deferredRestore: remote && (old?.deferredRestore || old?.state === 'idle' || !wasActiveWorkspace || index !== saved.activePaneIndex) ? true : undefined,
       remote, restoreCommand: remote ? undefined : restoreCommand, startupCommand: old?.type === 'browser' ? undefined : startup })
     return { type: 'leaf', paneId: id }
   }

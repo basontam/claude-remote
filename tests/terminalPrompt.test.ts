@@ -125,7 +125,7 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
     expect(prompt!.tabs).toEqual([
       { label: 'Auth', done: false, active: true },
       { label: 'Storage', done: false, active: false },
-      { label: 'Submit', done: true, active: false },
+      { label: 'Submit', done: true, active: false, isSubmit: true },
     ])
     expect(prompt!.title).toBe('Which authentication method should we use?')
     expect(prompt!.options).toHaveLength(3)
@@ -315,7 +315,7 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
       { label: '形式', done: false, active: false },
       { label: '故事线', done: false, active: false },
       { label: '第六部分', done: false, active: false },
-      { label: 'Submit', done: true, active: false },
+      { label: 'Submit', done: true, active: false, isSubmit: true },
     ])
     expect(prompt!.options).toHaveLength(4)
     expect(prompt!.options[0]).toMatchObject({
@@ -362,5 +362,159 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
   it('detectAgent 剥离 ANSI 且不会因路径含 /workspace/claude 与 waiting 而误报等待输入', () => {
     expect(detectAgent('\x1b[34m/workspace/claude/sp&c\x1b[0m still waiting for subagents', 9901)).toBeNull()
     expect(detectAgent('Claude Code is waiting for your input', 9902)).toBe('Claude Code')
+  })
+
+  it('通过 ANSI 高亮精准识别当前活跃页签与提交确认页，支持自由输入聚焦与多行折叠描述', () => {
+    const plainTabLine = ' ← ☐ 框架  ☐ 部署  ✔ Submit →'
+    const styledTab1 = ' ← ☐ 框架  \x1b[7m☐ 部署\x1b[27m  ✔ Submit →'
+    const q2 = parseTerminalPromptLines(
+      [
+        '────────────────────────────────────────────────────────────────',
+        plainTabLine,
+        '',
+        ' 请选择目标部署方式？',
+        '',
+        '   1. 容器部署',
+        '      第一行详细说明',
+        '      第二行详细说明',
+        '      第三行详细说明',
+        '      第四行详细说明',
+        '      第五行详细说明',
+        '      第六行详细说明',
+        '   2. 二进制部署',
+        ' ❯ 3. ',
+        '',
+        ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+      ],
+      [
+        '────────────────────────────────────────────────────────────────',
+        styledTab1,
+        '',
+        ' 请选择目标部署方式？',
+        '',
+        '   1. 容器部署',
+        '      第一行详细说明',
+        '      第二行详细说明',
+        '      第三行详细说明',
+        '      第四行详细说明',
+        '      第五行详细说明',
+        '      第六行详细说明',
+        '   2. 二进制部署',
+        ' ❯ 3. ',
+        '',
+        ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+      ],
+    )
+    expect(q2).toBeDefined()
+    expect(q2!.activeTabIndex).toBe(1)
+    expect(q2!.tabs?.map(t => t.active)).toEqual([false, true, false])
+    expect(q2!.tabs?.[2].isSubmit).toBe(true)
+    expect(q2!.options).toHaveLength(3)
+    expect(q2!.options[0].description).toContain('第六行详细说明')
+    expect(q2!.options[2].freeText).toBe(true)
+    expect(q2!.selectedIndex).toBe(2)
+
+    // 光标在 Type something 自由输入行时，切页前必须先移离自由输入行，避免左右箭头被输入框吃掉
+    expect(buildPromptKeystrokes(q2!, { type: 'prevTab' }).map(s => s.data)).toEqual(['\x1b[A', '\x1b[D'])
+    expect(buildPromptKeystrokes(q2!, { type: 'nextTab' }).map(s => s.data)).toEqual(['\x1b[A', '\x1b[C'])
+    expect(buildPromptKeystrokes(q2!, { type: 'gotoTab', index: 0 }).map(s => s.data)).toEqual(['\x1b[A', '\x1b[D'])
+    expect(buildPromptKeystrokes(q2!, { type: 'skip' }).map(s => s.data)).toEqual(['\x1b[A', '\x1b[C'])
+
+    // 切到最后一个 Submit / Review your answers 页签
+    const styledSubmit = ' ← ✔ 框架  ✔ 部署  \x1b[7m✔ Submit\x1b[27m →'
+    const submitPage = parseTerminalPromptLines(
+      [
+        '────────────────────────────────────────────────────────────────',
+        ' ← ✔ 框架  ✔ 部署  ✔ Submit →',
+        '',
+        ' Review your answers',
+        '   • 框架 → React',
+        '   • 部署 → 容器部署',
+        '',
+        ' ❯ 1. Submit answers',
+        '   2. Cancel',
+        '',
+        ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+      ],
+      [
+        '────────────────────────────────────────────────────────────────',
+        styledSubmit,
+        '',
+        ' Review your answers',
+        '   • 框架 → React',
+        '   • 部署 → 容器部署',
+        '',
+        ' ❯ 1. Submit answers',
+        '   2. Cancel',
+        '',
+        ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+      ],
+    )
+    expect(submitPage).toBeDefined()
+    expect(submitPage!.activeTabIndex).toBe(2)
+    expect(submitPage!.isSubmitTab).toBe(true)
+    expect(submitPage!.options[0].isSubmit).toBe(true)
+    expect(buildPromptKeystrokes(submitPage!, { type: 'submit' }).map(s => s.data)).toEqual(['\r'])
+  })
+
+  it('readTerminalPrompt 能从 xterm 反显单元格提取活跃页签', () => {
+    const tabRow = ' ← ☐ Auth  ☐ Storage  ✔ Submit →'
+    const highlightStart = tabRow.indexOf('☐ Storage')
+    const highlightEnd = highlightStart + '☐ Storage'.length
+    const rows = [
+      '────────────────────────────────────────────────────────────────',
+      tabRow,
+      '',
+      ' Which storage engine?',
+      ' ❯ 1. SQLite',
+      '   2. PostgreSQL',
+      ' Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+    ]
+    const term = {
+      cols: 80,
+      rows: rows.length,
+      buffer: {
+        active: {
+          baseY: 0,
+          viewportY: 0,
+          cursorX: 0,
+          cursorY: rows.length - 1,
+          getLine(idx: number) {
+            const text = rows[idx]
+            if (text == null) return undefined
+            return {
+              isWrapped: false,
+              length: text.length,
+              translateToString: (trimRight?: boolean) => (trimRight ? text.trimEnd() : text),
+              getCell(col: number) {
+                const ch = text[col] ?? ''
+                const inv = idx === 1 && col >= highlightStart && col < highlightEnd
+                return {
+                  isDim: () => false,
+                  isInvisible: () => false,
+                  isInverse: () => inv,
+                  isBold: () => false,
+                  isItalic: () => false,
+                  isUnderline: () => false,
+                  isBlink: () => false,
+                  isStrikethrough: () => false,
+                  isOverline: () => false,
+                  getWidth: () => (ch ? 1 : 0),
+                  getChars: () => ch,
+                  getFgColorMode: () => 0,
+                  getFgColor: () => 0,
+                  getBgColorMode: () => 0,
+                  getBgColor: () => 0,
+                }
+              },
+            }
+          },
+        },
+      },
+    } as unknown as Parameters<typeof readTerminalPrompt>[0]
+    const parsed = readTerminalPrompt(term)
+    expect(parsed).toBeDefined()
+    expect(parsed!.activeTabIndex).toBe(1)
+    expect(parsed!.tabs?.map(t => t.active)).toEqual([false, true, false])
   })
 })

@@ -5,6 +5,7 @@ import { leafPaneIds, workspaceLabel } from '../utils/workspaceSession'
 
 import Icon from './WorkbenchIcon'
 import SidebarToggle from './SidebarToggle'
+import AntigravityWorkingSpinner from './AntigravityWorkingSpinner'
 import RemoteSessionPopover, { type RemoteSessionCandidate } from './RemoteSessionPopover'
 
 interface Props {
@@ -44,6 +45,16 @@ const MIN_WIDTH = 160
 const MAX_WIDTH = 500
 const STORAGE_KEY = 'ttmux.sidebar.width'
 const CUSTOM_WIDTH_KEY = STORAGE_KEY + '.custom'
+const COLLAPSED_LOCAL_KEY = 'ttmux.sidebar.collapsed.local'
+const COLLAPSED_REMOTE_KEY = 'ttmux.sidebar.collapsed.remote'
+
+function readCollapsed(key: string): boolean {
+  try {
+    return localStorage.getItem(key) === 'true'
+  } catch {
+    return false
+  }
+}
 
 export default function Sidebar({ products, themes, panes, workspaces, activeId, onCollapse, onSelect, onReconnect, onClose, onRename, onChangeCwd, onSettings, onFiles, onMemory, toolsOpen, onTools, onBall, ballVisible, onToggleBall, remoteHost, remoteHosts, remoteHostsError, onRefreshRemoteHosts, onRemoteHostChange, loadRemoteSessions, onNewRemote, onRestoreRemote, onLocal, notifications, workspaceActivity }: Props) {
   const [renaming, setRenaming] = useState<{row: string; id: number} | null>(null)
@@ -110,82 +121,123 @@ export default function Sidebar({ products, themes, panes, workspaces, activeId,
 
   const [menu, setMenu] = useState<string | null>(null)
   const [popoverHost, setPopoverHost] = useState<string | null>(null)
+  const [localCollapsed, setLocalCollapsed] = useState<boolean>(() => readCollapsed(COLLAPSED_LOCAL_KEY))
+  const [remoteCollapsed, setRemoteCollapsed] = useState<boolean>(() => readCollapsed(COLLAPSED_REMOTE_KEY))
+  useEffect(() => {
+    try { localStorage.setItem(COLLAPSED_LOCAL_KEY, String(localCollapsed)) } catch {}
+  }, [localCollapsed])
+  useEffect(() => {
+    try { localStorage.setItem(COLLAPSED_REMOTE_KEY, String(remoteCollapsed)) } catch {}
+  }, [remoteCollapsed])
   const remoteAdd = useRef<HTMLButtonElement>(null)
   const hosts = Array.from(new Set([...(remoteHost ? [remoteHost] : []), ...remoteHosts]))
   const sessions = workspaces.map(ws=>({
     ws, leaves:leafPaneIds(ws.splits).map(id=>panes.get(id)).filter((p): p is PaneInfo=>!!p)
   }))
+  const localGroup = sessions.map(({ws,leaves}) => ({
+    ws, leaves: leaves.filter(p => !p.remote)
+  })).filter(s => s.leaves.length)
+  const remoteGroup = sessions.map(({ws,leaves}) => ({
+    ws, leaves: leaves.filter(p => p.remote?.host === remoteHost)
+  })).filter(s => s.leaves.length)
+  const renderSession = (ws: Workspace, leaves: PaneInfo[], remote: boolean) => {
+    const pane = leaves.find(p => p.id === ws.activePaneId) ?? leaves[0]
+    const row = JSON.stringify([remote ? remoteHost : null, ws.id])
+    const isIdleRemote = remote && (Boolean(pane.deferredRestore) || pane.remoteStatus?.phase === 'paused' || pane.remoteStatus?.phase === 'waiting')
+    const act = workspaceActivity?.[ws.id]
+    const running = Boolean(act && (act.working || act.activeSubagents > 0))
+    const runningTip = act && act.activeSubagents > 0 ? `${act.activeSubagents} 个子智能体运行中` : 'Claude 正在执行'
+    const hasUnread = !running && (ws.unread || notifications.some(n => n.workspaceId === ws.id && !n.read && (ws.id !== activeId || n.type === 'attention' || n.type === 'error')))
+    return <div key={ws.id} className="session-entry">
+      <div className="session-row" data-active={ws.id===activeId && pane.id===ws.activePaneId} data-idle={isIdleRemote ? 'true' : undefined} onContextMenu={e=>{e.preventDefault();setMenu(row)}}>
+        {renaming?.row===row?<input aria-label="会话名称" autoFocus value={renameValue} onChange={e=>setRenameValue(e.target.value)} onBlur={commitRename} onKeyDown={e=>{if(e.key==='Enter')commitRename();if(e.key==='Escape')setRenaming(null)}}/>:
+        <button className="nav-session" onClick={()=>{
+          const phase = pane.remoteStatus?.phase
+          if (remote && (pane.deferredRestore || (!pane.remoteStatus?.missingTmux && (phase==='paused' || phase==='waiting')))) onReconnect(ws.id,pane.id)
+          else onSelect(ws.id,pane.id)
+        }} onDoubleClick={()=>startRename(ws,row)} title={[ws.name,ws.topic,ws.cwd,ws.lastSession?.title,ws.notification].filter(Boolean).join('\n')}>
+          <span className="nav-session-lead" title={running ? runningTip : undefined} aria-label={running ? runningTip : undefined} aria-hidden={!running || undefined}>
+            {running && <AntigravityWorkingSpinner size={14} />}
+          </span>
+          <span className="nav-session-title">{workspaceLabel(ws,pane.remote?.root)}</span>
+          {hasUnread ? <i className="unread-dot" title="有未读更新"/> : null}
+        </button>}
+        <button className="session-more" aria-label={'管理 '+ws.name} onClick={()=>setMenu(menu===row?null:row)}>···</button>
+        {remote && leaves.map(p=>{
+          const connected = p.remoteStatus?.phase === 'connected' && !p.deferredRestore
+          const connecting = p.remoteStatus?.phase === 'connecting' && !p.deferredRestore
+          const restore = !p.deferredRestore && p.remoteStatus?.phase === 'paused' && p.remoteStatus.missingTmux && p.remote?.claudeSessionId
+          const action = p.deferredRestore
+            ? '重新连接会话'
+            : connected
+              ? '刷新会话'
+              : restore
+                ? '继续并重连会话'
+                : '重新连接'
+          const tip = p.deferredRestore
+            ? '未连接 · 点击重新连接此会话'
+            : connected
+              ? '已连接 · 点击刷新会话记录'
+              : restore
+                ? action + (p.remoteStatus?.reason ? ' · ' + p.remoteStatus.reason : '')
+                : p.remoteStatus?.reason || action
+          return <button key={p.id} className="session-retry" aria-label={action+' '+p.remote!.host+':'+p.remote!.session}
+            aria-description={p.remoteStatus?.reason} data-phase={p.deferredRestore ? 'deferred' : p.remoteStatus?.phase} data-kind={connected || connecting ? 'refresh' : 'reconnect'} title={tip}
+            onClick={()=>onReconnect(ws.id,p.id)}><Icon name={connected || connecting ? 'reload' : 'reconnect'}/></button>
+        })}
+      </div>
+      {menu===row && <div className="session-menu" onKeyDown={e=>{if(e.key==='Escape')setMenu(null)}}><button onClick={()=>{setMenu(null);startRename(ws,row)}}>重命名</button>
+        <button onClick={()=>{setMenu(null);void pickDir(ws.id)}}>选择本地目录…</button><button onClick={()=>{setMenu(null);onClose(ws.id)}}>关闭会话</button></div>}
+    </div>
+  }
   return <aside className="terminal-nav" style={{width}}>
     <div className="workbench-product-row">{products}<SidebarToggle expanded onClick={onCollapse}/></div>
     <div className="nav-scroll">
       <h2 className="workspace-heading">工作区</h2>
-      <div className="workspace-host-row">
-        <Icon name="device"/><b>本机</b>
-        <button type="button" className="session-add" onClick={onLocal} aria-label="打开本机终端" title="打开本机终端"><Icon name="plusCircle"/></button>
-        <small>本地终端</small>
-      </div>
-      {[true,false].map(remote=>{
-        const group = sessions.map(({ws,leaves}) => ({
-          ws, leaves: leaves.filter(p => remote ? p.remote?.host === remoteHost : !p.remote)
-        })).filter(s => s.leaves.length)
-        if(!remote && !group.length)return null
-        return <section key={String(remote)} aria-label={remote?'远端工作区':'本地会话'}>
-          {remote ? <div className="workspace-host-row">
+      <section className="workspace-group" aria-label="本机">
+        <div className="workspace-host-row">
+          <button type="button" className="workspace-collapse-toggle" aria-expanded={!localCollapsed}
+            onClick={()=>setLocalCollapsed(v=>!v)}>
+            <span className="workspace-collapse-chev"><Icon name="chev"/></span>
+            <Icon name="device"/><b>本机</b>
+            {localCollapsed && localGroup.length > 0 && <span className="workspace-collapse-count">{localGroup.length}</span>}
+          </button>
+          <button type="button" className="session-add" onClick={()=>{setLocalCollapsed(false);onLocal()}} aria-label="打开本机终端" title="打开本机终端"><Icon name="plusCircle"/></button>
+        </div>
+        {!localCollapsed && localGroup.length > 0 && <div className="workspace-session-list">
+          {localGroup.map(({ws,leaves})=>renderSession(ws,leaves,false))}
+        </div>}
+      </section>
+      <section className="workspace-group" aria-label="远端工作区">
+        <div className="workspace-host-row">
+          <button type="button" className="workspace-collapse-toggle" aria-expanded={!remoteCollapsed}
+            onClick={()=>setRemoteCollapsed(v=>!v)}>
+            <span className="workspace-collapse-chev"><Icon name="chev"/></span>
             <Icon name="server"/><b>远端工作区</b>
-            <button ref={remoteAdd} type="button" className="session-add" aria-haspopup="dialog" aria-expanded={popoverHost !== null}
-              aria-label="新建或恢复远端会话" title="新建或恢复远端会话"
-              onClick={()=>setPopoverHost(remoteHost)}><Icon name="plusCircle"/></button>
-            <label className="workspace-host-picker" title={remoteHost || '选择 SSH 主机'}>
-              <span aria-hidden="true">{remoteHost || '选择主机'}</span><Icon name="chev"/>
-              <select aria-label="切换远端工作区" value={remoteHost} onChange={e=>onRemoteHostChange(e.target.value)}
-                onPointerDown={onRefreshRemoteHosts} onKeyDown={e=>{if([' ', 'Enter', 'ArrowDown', 'ArrowUp'].includes(e.key))onRefreshRemoteHosts()}}>
-                {!remoteHost && <option value="" disabled>{hosts.length ? '选择主机' : '未发现 SSH 主机'}</option>}
-                {hosts.map(host=><option key={host} value={host}>{host}</option>)}
-              </select>
-            </label>
-            {popoverHost !== null && <RemoteSessionPopover host={popoverHost} anchor={remoteAdd}
-              loadSessions={loadRemoteSessions} onCreate={onNewRemote} onRestore={onRestoreRemote}
-              onCancel={()=>setPopoverHost(null)}/>}
-          </div> : <h2>本地会话</h2>}
-        {remote && remoteHostsError && <p className="remote-host-error" role="alert">{remoteHostsError}</p>}
-        {group.map(({ws,leaves})=>{
-          const pane = leaves.find(p => p.id === ws.activePaneId) ?? leaves[0]
-          const row = JSON.stringify([remote ? remoteHost : null, ws.id])
-          return <div key={ws.id} className="session-entry">
-          <div className="session-row" data-active={ws.id===activeId && pane.id===ws.activePaneId} onContextMenu={e=>{e.preventDefault();setMenu(row)}}>
-            {renaming?.row===row?<input aria-label="会话名称" autoFocus value={renameValue} onChange={e=>setRenameValue(e.target.value)} onBlur={commitRename} onKeyDown={e=>{if(e.key==='Enter')commitRename();if(e.key==='Escape')setRenaming(null)}}/>:
-            <button className="nav-session" onClick={()=>{
-              const phase = pane.remoteStatus?.phase
-              if (remote && (pane.deferredRestore || (!pane.remoteStatus?.missingTmux && (phase==='paused' || phase==='waiting')))) onReconnect(ws.id,pane.id)
-              else onSelect(ws.id,pane.id)
-            }} onDoubleClick={()=>startRename(ws,row)} title={[ws.name,ws.topic,ws.cwd,ws.lastSession?.title,ws.notification].filter(Boolean).join('\n')}>
-              <Icon name="term"/><span>{workspaceLabel(ws,pane.remote?.root)}</span>{(()=>{
-                const act = workspaceActivity?.[ws.id]
-                const running = Boolean(act && (act.working || act.activeSubagents > 0))
-                if (running) {
-                  const tip = act!.activeSubagents > 0 ? `${act!.activeSubagents} 个子智能体运行中` : 'Claude 正在执行'
-                  return <i className="running-dot" title={tip} aria-label={tip}/>
-                }
-                const hasUnread = ws.unread || notifications.some(n => n.workspaceId === ws.id && !n.read && (ws.id !== activeId || n.type === 'attention' || n.type === 'error'))
-                return hasUnread ? <i className="unread-dot" title="有未读更新"/> : null
-              })()}
-            </button>}
-            <button className="session-more" aria-label={'管理 '+ws.name} onClick={()=>setMenu(menu===row?null:row)}>···</button>
-            {remote && leaves.map(p=>{
-              if (p.deferredRestore) return <button key={p.id} className="session-pending" aria-label={'恢复 '+ws.name}
-                onClick={()=>onReconnect(ws.id,p.id)}>待恢复</button>
-              const restore = p.remoteStatus?.phase === 'paused' && p.remoteStatus.missingTmux && p.remote?.claudeSessionId
-              const action = restore ? '继续历史会话' : '重新连接'
-              return <button key={p.id} className="session-retry" aria-label={action+' '+p.remote!.host+':'+p.remote!.session}
-                aria-description={p.remoteStatus?.reason} data-phase={p.remoteStatus?.phase} title={restore ? action+' · '+p.remoteStatus?.reason : p.remoteStatus?.reason || action}
-                style={restore ? {width:'auto',paddingInline:4,whiteSpace:'nowrap'} : undefined}
-                onClick={()=>onReconnect(ws.id,p.id)}>{restore ? '继续' : <Icon name="reload"/>}</button>
-            })}
-          </div>
-          {menu===row && <div className="session-menu" onKeyDown={e=>{if(e.key==='Escape')setMenu(null)}}><button onClick={()=>{setMenu(null);startRename(ws,row)}}>重命名</button>
-            <button onClick={()=>{setMenu(null);void pickDir(ws.id)}}>选择本地目录…</button><button onClick={()=>{setMenu(null);onClose(ws.id)}}>关闭会话</button></div>}
-        </div>})}</section>
-      })}
+            {remoteCollapsed && remoteGroup.length > 0 && <span className="workspace-collapse-count">{remoteGroup.length}</span>}
+          </button>
+          <button ref={remoteAdd} type="button" className="session-add" aria-haspopup="dialog" aria-expanded={popoverHost !== null}
+            aria-label="新建或恢复远端会话" title="新建或恢复远端会话"
+            onClick={()=>setPopoverHost(remoteHost)}><Icon name="plusCircle"/></button>
+          <label className="workspace-host-picker" title={remoteHost || '选择 SSH 主机'}>
+            <span aria-hidden="true">{remoteHost || '选择主机'}</span><Icon name="chev"/>
+            <select aria-label="切换远端工作区" value={remoteHost} onChange={e=>onRemoteHostChange(e.target.value)}
+              onPointerDown={onRefreshRemoteHosts} onKeyDown={e=>{if([' ', 'Enter', 'ArrowDown', 'ArrowUp'].includes(e.key))onRefreshRemoteHosts()}}>
+              {!remoteHost && <option value="" disabled>{hosts.length ? '选择主机' : '未发现 SSH 主机'}</option>}
+              {hosts.map(host=><option key={host} value={host}>{host}</option>)}
+            </select>
+          </label>
+          {popoverHost !== null && <RemoteSessionPopover host={popoverHost} anchor={remoteAdd}
+            loadSessions={loadRemoteSessions}
+            onCreate={async (host, name) => { setRemoteCollapsed(false); await onNewRemote(host, name) }}
+            onRestore={async (host, session) => { setRemoteCollapsed(false); await onRestoreRemote(host, session) }}
+            onCancel={()=>setPopoverHost(null)}/>}
+        </div>
+        {remoteHostsError && <p className="remote-host-error" role="alert">{remoteHostsError}</p>}
+        {!remoteCollapsed && remoteGroup.length > 0 && <div className="workspace-session-list">
+          {remoteGroup.map(({ws,leaves})=>renderSession(ws,leaves,true))}
+        </div>}
+      </section>
       <h2>项目工具</h2>
       <button className="nav-tool" onClick={onFiles}><Icon name="folder"/>文件</button>
       <button className="nav-tool" onClick={onMemory}><Icon name="book"/>项目记忆</button>

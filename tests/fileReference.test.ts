@@ -53,9 +53,11 @@ describe('对话交付物按完整路径定位',()=>{
     const result=deliveryMessage('Sonnet 5.5，字号 7.5pt，行距 12.5px，缩进 `0.75em`。见 output/说明.md 和 [显式文件](7.5pt)。',root,root)
     expect(result.refs.map(ref=>ref.path)).toEqual(['output/说明.md','7.5pt'])
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:result.markdown,ctx:{root,cwd:result.cwd,open:()=>{}}}))
-    expect(html.match(/class="chat-path"/g)).toHaveLength(2)
-    expect(html).toContain('>output/说明.md</button>')
-    expect(html).toContain('>显式文件</button>')
+    expect(html.match(/class="chat-path chat-path-inline"/g)).toHaveLength(2)
+    expect(html).toContain('title="output/说明.md"')
+    expect(html).toContain('<span>说明.md</span></button>')
+    expect(html).toContain('file-type-icon')
+    expect(html).toContain('<span>显式文件</span></button>')
   })
   it('原回复的 cwd 已以 04_slides 结尾，精确路径优先，只有一个已验证候选才纠正',async()=>{
     const [ref]=deliveryMessage('正文 7.5pt，见 `04_slides/审阅/`。',cwd,root).refs
@@ -95,7 +97,7 @@ describe('云南交付目录的按需定位',()=>{
     expect(prepared.markdown).toContain(text)
     expect(prepared.refs.map(ref=>ref.path)).toEqual(['handoff/1.5x'])
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root,cwd:prepared.cwd,open:()=>{}}}))
-    expect(html.match(/class="chat-path"/g)).toHaveLength(2)
+    expect(html.match(/class="chat-path chat-path-inline"/g)).toHaveLength(2)
   })
   it('挂载总目录退化时，两入口保留完整引用与同一个项目查询范围',()=>{
     const label='claude/Yunan_Trip_Plan/handoff/report.json'
@@ -107,11 +109,12 @@ describe('云南交付目录的按需定位',()=>{
     expect(remoteFileError(Error("Error invoking remote method 'remote:files': Error: TTMUX_PATH_MISSING"))).toBe('文件不存在')
     expect(remoteFileError(Error("Error invoking remote method 'remote:files': Error: 查询范围超出当前项目"))).toBe('查询范围超出当前项目')
   })
-  it('正文按钮与本轮引用保留完整路径，并按唯一结果打开',async()=>{
+  it('正文文件仅显示文件名与图标（tooltip 保留完整路径），并按唯一结果打开',async()=>{
     const prepared=deliveryMessage(markdown,cwd,root)
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root,cwd:prepared.cwd,open:()=>{}}}))
-    expect(html).toContain('>claude/Yunan_Trip_Plan/handoff/report.json</button>')
-    expect(html).toContain('>Yunan Trip v3.html</button>')
+    expect(html).toContain('title="claude/Yunan_Trip_Plan/handoff/report.json"')
+    expect(html).toContain('<span>report.json</span></button>')
+    expect(html).toContain('<span>Yunan Trip v3.html</span></button>')
     const actual=['handoff/shots/report.json','Yunan Trip v3.html']
     const requested:string[]=[]
     const inspect=async(path:string)=>{
@@ -162,9 +165,11 @@ describe('受管工作区跨项目只读引用与同消息相对路径回退',()
       {path:'model/tools/rebuild.sh',siblingCandidates:[{root:siblingRoot,path:'model/tools/rebuild.sh'}]},
     ])
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root:sessionRoot,cwd:prepared.cwd,open:()=>{}}}))
-    expect(html.match(/class="chat-path"/g)).toHaveLength(2)
-    expect(html).toContain('>/workspace/claude/project_sibling/README.md</button>')
-    expect(html).toContain('>model/tools/rebuild.sh</button>')
+    expect(html.match(/class="chat-path chat-path-inline"/g)).toHaveLength(2)
+    expect(html).toContain('title="/workspace/claude/project_sibling/README.md"')
+    expect(html).toContain('<span>README.md</span></button>')
+    expect(html).toContain('title="model/tools/rebuild.sh"')
+    expect(html).toContain('<span>rebuild.sh</span></button>')
 
     const inspectCalls:Array<[string,string|undefined]>=[]
     const inspect=async(path:string,targetRoot?:string)=>{
@@ -200,7 +205,7 @@ describe('受管工作区跨项目只读引用与同消息相对路径回退',()
     const reply='参考 /workspace/claude/project_sibling/README.md 与 `rebuild.sh`。'
     const prepared=deliveryMessage(reply,sessionCwd,sessionRoot)
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root:sessionRoot,cwd:prepared.cwd,open:()=>{}}}))
-    expect(html.match(/class="chat-path"/g)).toHaveLength(2)
+    expect(html.match(/class="chat-path chat-path-inline"/g)).toHaveLength(2)
     const shortRef=prepared.refs.find(r=>r.path==='rebuild.sh')!
     const inspect=async(path:string,targetRoot?:string)=>{
       if(targetRoot===siblingRoot && path==='model/tools/rebuild.sh')return {kind:'file'}
@@ -227,11 +232,63 @@ describe('受管工作区跨项目只读引用与同消息相对路径回退',()
       spelling:'/workspace/claude/sp&c遗留问题探索/投资需求补充清单_样表_v1.xlsx',
     }])
     const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root:deepRoot,cwd:prepared.cwd,open:()=>{}}}))
-    expect(html).toContain('class="chat-path"')
-    expect(html).toContain('投资需求补充清单_样表_v1.xlsx</button>')
+    expect(html).toContain('class="chat-path chat-path-inline"')
+    expect(html).toContain('<span>投资需求补充清单_样表_v1.xlsx</span></button>')
     // 2. 实时预览跳过 deliveryMessage 直接走 ChatMarkdown.linkedText + referencePattern
     const liveHtml=renderToStaticMarkup(createElement(ChatMarkdown,{value:raw,ctx:{root:deepRoot,cwd:deepCwd,open:()=>{}}}))
-    expect(liveHtml).toContain('class="chat-path"')
-    expect(liveHtml).toContain('/workspace/claude/sp&amp;c遗留问题探索/投资需求补充清单_样表_v1.xlsx</button>')
+    expect(liveHtml).toContain('class="chat-path chat-path-inline"')
+    expect(liveHtml).toContain('title="/workspace/claude/sp&amp;c遗留问题探索/投资需求补充清单_样表_v1.xlsx"')
+    expect(liveHtml).toContain('<span>投资需求补充清单_样表_v1.xlsx</span></button>')
+  })
+
+  it('挂载根会话中同消息提及完整项目路径与子目录时，裸文件名（如 .py）自动关联该项目的子目录候选并可直查打开',async()=>{
+    const mountRoot='/opt/claude-code/workspace'
+    const mountCwd='/workspace'
+    const msg='报告存为 `/workspace/claude/demo_proj/01_out/report.md`。两个脚本 `sim_a.py` 和 `sim_b.py` 放在 `02_work/calc/`。'
+    const prepared=deliveryMessage(msg,mountCwd,mountRoot)
+    const simA=prepared.refs.find(r=>r.path==='sim_a.py')!
+    const dirRef=prepared.refs.find(r=>r.path==='02_work/calc')!
+    expect(simA).toBeDefined()
+    expect(simA.alternatives).toContain('02_work/calc/sim_a.py')
+    expect(simA.siblingCandidates).toContainEqual({
+      root:'/opt/claude-code/workspace/claude/demo_proj',
+      path:'02_work/calc/sim_a.py',
+    })
+    expect(dirRef.siblingCandidates).toContainEqual({
+      root:'/opt/claude-code/workspace/claude/demo_proj',
+      path:'02_work/calc',
+    })
+    const inspect=async(path:string,targetRoot?:string)=>{
+      if(targetRoot==='/opt/claude-code/workspace/claude/demo_proj' && path==='02_work/calc/sim_a.py')return {kind:'file'}
+      throw missing
+    }
+    const find=vi.fn(async()=>({complete:true,matches:[] as string[]}))
+    await expect(findDelivery(simA,inspect,find)).resolves.toEqual({
+      root:'/opt/claude-code/workspace/claude/demo_proj',
+      path:'02_work/calc/sim_a.py',
+      info:{kind:'file'},
+    })
+    expect(find).not.toHaveBeenCalled()
+  })
+
+  it('中文紧邻路径、带空格引号文档、目录图标及同轮工具编辑的裸文件名均能正确识别与渲染',()=>{
+    const mountRoot='/opt/claude-code/workspace'
+    const mountCwd='/workspace'
+    const turnToolRefs=[
+      {path:'claude/demo_proj/02_work/calc/sim_a.py'},
+      {path:'claude/demo_proj/01_out/summary_2026.md'},
+    ]
+    const msg='完整意见存为/workspace/claude/demo_proj/01_out/summary_2026.md，同步更新了sim_a.py，另附“季度 汇总 2026.md”与目录 `02_work/calc/`。'
+    const prepared=deliveryMessage(msg,mountCwd,mountRoot,turnToolRefs)
+    expect(prepared.refs.some(r=>r.path==='claude/demo_proj/01_out/summary_2026.md')).toBe(true)
+    const sim=prepared.refs.find(r=>r.path==='sim_a.py')
+    expect(sim?.alternatives).toContain('claude/demo_proj/02_work/calc/sim_a.py')
+    expect(prepared.refs.some(r=>r.path==='季度 汇总 2026.md')).toBe(true)
+    const html=renderToStaticMarkup(createElement(ChatMarkdown,{value:prepared.markdown,ctx:{root:mountRoot,cwd:prepared.cwd,open:()=>{}}}))
+    expect(html).toContain('<span>summary_2026.md</span></button>')
+    expect(html).toContain('<span>sim_a.py</span></button>')
+    expect(html).toContain('<span>季度 汇总 2026.md</span></button>')
+    expect(html).toContain('data-file-type="folder"')
+    expect(html).toContain('<span>02_work/calc</span></button>')
   })
 })

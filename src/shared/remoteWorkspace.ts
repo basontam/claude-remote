@@ -109,6 +109,7 @@ export interface RemoteBlockInstance {
 }
 export interface RemoteStatus {
   phase: 'connecting' | 'connected' | 'waiting' | 'paused'
+  creating?: true
   reason?: string
   identity?: string
   clientToken?: string

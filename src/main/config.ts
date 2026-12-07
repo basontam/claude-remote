@@ -37,6 +37,9 @@ export interface Config {
   quakeHotkey?: string
   // 会话模式：任务完成后自动折叠思考、工具调用与中间过渡说明（默认 true）
   autoCollapseWorkDetails?: boolean
+  // 用户绑定的 Claude 工作区路径（点击会话「+ → 选择工作区」直达该目录）
+  claudeWorkspacePath?: string
+  claudeWorkspaceScope?: 'remote' | 'local' | ''
 }
 
 export interface CustomCommand {
@@ -72,6 +75,8 @@ const DEFAULT_CONFIG: Config = {
   ballClickThrough: false,
   ballSize: 64,
   autoCollapseWorkDetails: true,
+  claudeWorkspacePath: '',
+  claudeWorkspaceScope: '',
 }
 
 function ensureConfigDir() {
@@ -105,10 +110,11 @@ export function saveConfig(config: Partial<Config>): void {
   }
 }
 
-export function setupConfigIPC(applyBallSettings: () => void) {
+export function setupConfigIPC(applyBallSettings: () => void, onConfigSaved?: (config: Partial<Config>) => void) {
   ipcMain.handle('config:load', () => loadConfig())
   ipcMain.handle('config:save', (_event, config: Partial<Config>) => {
     saveConfig(config)
+    onConfigSaved?.(config)
     if(config.theme==='dark' || config.theme==='light'){
       nativeTheme.themeSource=config.theme
       if (process.platform !== 'darwin') BrowserWindow.fromWebContents(_event.sender)?.setBackgroundColor(config.theme==='dark'?'#19191a':'#ffffff')

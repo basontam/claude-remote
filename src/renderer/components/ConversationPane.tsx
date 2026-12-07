@@ -6,6 +6,7 @@ import type {PaneInfo} from '../App'
 import {createPortal} from 'react-dom'
 import ConversationAgents,{AgentReader,collectAgents,useAgentHistory} from './ConversationAgents'
 import ConversationMarkdown from './ConversationMarkdown'
+import {CopyText} from './ChatMarkdown'
 import ConversationSelection from './ConversationSelection'
 import ConversationThinking from './ConversationThinking'
 import ConversationTurn,{type WorkExpandSignal} from './ConversationTurn'
@@ -15,10 +16,10 @@ import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandE
 import type {ConversationOutbox} from './ConversationOutbox'
 import type {ConversationBinding} from './ConversationPolling'
 import {useConversationHistory} from './useConversationHistory'
-import {captureBookmark,pendingConversationMessage,restoreBookmark,type ConversationBookmark} from './ConversationTimeline'
+import {captureBookmark,optimisticConversationMessages,pendingConversationMessage,restoreBookmark,type ConversationBookmark} from './ConversationTimeline'
 import {savedSessionPair} from '../utils/sessionPair'
 import RemoteFilesPane from './RemoteFilesPane'
-import {deliveryMessage,findDelivery,projectQueryPath,type DeliveryChoice,type DeliveryReference} from './fileReference'
+import {deliveryMessage,deliveryReference,findDelivery,projectQueryPath,type DeliveryChoice,type DeliveryReference} from './fileReference'
 import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
@@ -260,8 +261,16 @@ function useConversation(pane:PaneInfo,visible:boolean,onHistoryEvents?:(update:
       window.removeEventListener('focus',refresh)
     }
   },[id,connected,visible,pane.remote?.root,pane.remote?.attachmentRoot,connection])
+  useEffect(()=>{
+    const onRefresh:EventListener=e=>{
+      if((e as CustomEvent<{paneId?:number}>).detail?.paneId===paneId)refresh()
+    }
+    window.addEventListener('ttmux:refresh-pane',onRefresh)
+    return ()=>window.removeEventListener('ttmux:refresh-pane',onRefresh)
+  },[paneId,refresh])
+  const creating=Boolean(pane.remoteStatus?.creating||pane.freshLaunch)
   const status=connected?history.status:pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'
-    ?'远端连接已断开':'正在恢复远端会话…'
+    ?'远端连接已断开':creating?'正在新建远端会话…':'正在恢复远端会话…'
   return {...history,status,directory,setDirectory,connected,source,refresh}
 }
 function findMatches(turns:Event[][],results:Map<string,Event>,query:string){
@@ -301,33 +310,72 @@ function findMatches(turns:Event[][],results:Map<string,Event>,query:string){
   })
 }
 
-function AssetPreview({opened,pane,directory,back,close,inspect,fullscreen,setFullscreen}:{inspect:(r:Reference)=>void;opened:Opened;pane:PaneInfo;directory:FileDirectory;back:()=>void;close:()=>void;fullscreen:boolean;setFullscreen:React.Dispatch<React.SetStateAction<boolean>>}){
-  const [preview,setPreview]=useState(false),[status,setStatus]=useState(''),[busy,setBusy]=useState(false)
+const ASSET_WIDTH_RATIO_KEY = 'claude-remote:asset-width-ratio'
+
+function AssetPreview({opened,pane,directory,close,inspect,fullscreen,setFullscreen}:{inspect:(r:Reference)=>void;opened:Opened;pane:PaneInfo;directory:FileDirectory;back:()=>void;close:()=>void;fullscreen:boolean;setFullscreen:React.Dispatch<React.SetStateAction<boolean>>}){
+  const [preview,setPreview]=useState(false)
+  const [dragging,setDragging]=useState(false)
+  const asideRef=useRef<HTMLElement>(null)
   const effectiveRoot=opened.ref.root
   const previewDirectory=effectiveRoot?{...directory,root:effectiveRoot}:directory
   const segments=opened.ref.path?opened.ref.path.split('/'):[],file=opened.kind==='file'?segments.pop():undefined
   const heading=file||segments.at(-1)||previewDirectory.root?.split('/').pop()||directory.host
-  const verify=async()=>{
-    setBusy(true);setStatus('正在校验…')
-    try{
-      const pair=savedSessionPair(pane.remote!.host,pane.remote!.claudeSessionId)
-      if(!pair){setStatus('未建立同步');return}
-      const info=await window.ttmux.remote.verifyFile(pane.ptyId!,directory.key,opened.ref.path,pair,effectiveRoot)
-      let state=info.state
-      if(info.relative){
-        try{const sessions=await window.ttmux.workbench.request({op:'background',host:directory.host})
-          const normalize=(s:string)=>s.replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
-          if(sessions.some((s:any)=>s.host===directory.host&&normalize(s.local)===normalize(pair.local)&&s.remote.replace(/\/+$/,'')===pair.remote.replace(/\/+$/,'')&&s.conflictPaths?.some((p:string)=>p===''||info.relative===p||info.relative?.startsWith(p+'/'))))state='有同步冲突'
-        }catch{state+=' · 后台冲突状态未知'}
-      }
-      setStatus(state+(info.at?' · '+new Date(info.at).toLocaleTimeString():'')) 
-    }catch(e){setStatus('校验失败 · '+(e as Error).message)}finally{setBusy(false)}
-  }
+  const fullPath=[previewDirectory.root,opened.ref.path].filter(Boolean).join('/')
+  const isTextPreview=!!file && preview && !opened.downloadReason && !/\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif|mp4|webm|mov|mkv|avi|mp3|wav|ogg|flac|m4a|aac|pdf|docx?|xlsx?|xls|pptx?|zip|tar|gz|7z|rar|dmg|exe|msi|apk|hap|ipa)$/i.test(file)
+
   useEffect(()=>{
-    if(!file || !preview || opened.downloadReason || pane.remoteStatus?.phase!=='connected')return
-    const timer=setTimeout(()=>void verify(),250)
-    return ()=>clearTimeout(timer)
-  },[opened.token,preview,opened.downloadReason,pane.remoteStatus?.phase])
+    const page=asideRef.current?.closest('.terminal-page') as HTMLElement | null
+    if(!page)return
+    if(fullscreen){
+      page.style.removeProperty('--asset-custom-width')
+      return
+    }
+    try{
+      const saved=Number(localStorage.getItem(ASSET_WIDTH_RATIO_KEY))
+      if(Number.isFinite(saved)&&saved>=0.28&&saved<=0.82){
+        page.style.setProperty('--asset-custom-width',`clamp(360px, ${(saved*100).toFixed(2)}cqi, calc(100cqi - 320px))`)
+      }
+    }catch{}
+    return ()=>{
+      page.style.removeProperty('--asset-custom-width')
+    }
+  },[fullscreen])
+
+  const startResize=(e:React.PointerEvent<HTMLDivElement>)=>{
+    if(fullscreen)return
+    const page=asideRef.current?.closest('.terminal-page') as HTMLElement | null
+    if(!page)return
+    e.preventDefault()
+    setDragging(true)
+    const rect=page.getBoundingClientRect()
+    let latestRatio=0.54
+    const onMove=(ev:PointerEvent)=>{
+      const rawWidth=rect.right-ev.clientX
+      const maxWidth=Math.max(360,Math.min(rect.width*0.82,rect.width-320))
+      const clamped=Math.max(360,Math.min(maxWidth,rawWidth))
+      latestRatio=clamped/Math.max(1,rect.width)
+      page.style.setProperty('--asset-custom-width',`${Math.round(clamped)}px`)
+    }
+    const onUp=()=>{
+      setDragging(false)
+      window.removeEventListener('pointermove',onMove)
+      window.removeEventListener('pointerup',onUp)
+      window.removeEventListener('pointercancel',onUp)
+      const pct=`clamp(360px, ${(latestRatio*100).toFixed(2)}cqi, calc(100cqi - 320px))`
+      page.style.setProperty('--asset-custom-width',pct)
+      try{localStorage.setItem(ASSET_WIDTH_RATIO_KEY,String(latestRatio))}catch{}
+    }
+    window.addEventListener('pointermove',onMove)
+    window.addEventListener('pointerup',onUp)
+    window.addEventListener('pointercancel',onUp)
+  }
+
+  const resetWidth=()=>{
+    const page=asideRef.current?.closest('.terminal-page') as HTMLElement | null
+    page?.style.removeProperty('--asset-custom-width')
+    try{localStorage.removeItem(ASSET_WIDTH_RATIO_KEY)}catch{}
+  }
+
   useEffect(()=>{
     if(!fullscreen)return
     const onKeyDown=(e:KeyboardEvent)=>{
@@ -339,23 +387,25 @@ function AssetPreview({opened,pane,directory,back,close,inspect,fullscreen,setFu
     window.addEventListener('keydown',onKeyDown)
     return ()=>window.removeEventListener('keydown',onKeyDown)
   },[fullscreen])
-  return <aside className="chat-asset" data-fullscreen={fullscreen?'true':undefined} aria-label="远端交付物">
+
+  return <aside ref={asideRef} className="chat-asset" data-fullscreen={fullscreen?'true':undefined} data-resizing={dragging?'true':undefined} aria-label="文件预览">
+    {!fullscreen&&<div className="chat-asset-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览宽度" title="拖动调整预览宽度（双击重置）" onPointerDown={startResize} onDoubleClick={resetWidth}/>}
     <header onDoubleClick={()=>setFullscreen(v=>!v)}>
-      <span className="chat-asset-header-meta">
-        <span>{directory.host}{effectiveRoot?` · 跨项目只读 (${effectiveRoot.split('/').pop()})`:''}{fullscreen&&heading?` · ${heading}`:''} · {file&&preview?'只读预览':'文件位置'}</span>
+      <span className="chat-asset-header-meta" title={fullPath}>
+        <span className="chat-asset-header-title">{heading}</span>
       </span>
       <div className="chat-asset-header-actions">
+        {!isTextPreview&&fullPath&&<CopyText value={fullPath} label="复制路径"/>}
         <button type="button" className="chat-asset-fs-btn" aria-pressed={fullscreen} aria-label={fullscreen?'退出全屏预览':'全屏预览'} title={fullscreen?'退出全屏 (Esc)':'全屏预览'} onClick={()=>setFullscreen(v=>!v)}>
           <Icon name={fullscreen?'compress':'focus'}/><span>{fullscreen?'退出全屏':'全屏'}</span>
         </button>
         <button type="button" className="chat-asset-close-btn" aria-label="关闭预览" title="关闭预览" onClick={()=>{setFullscreen(false);close()}}>×</button>
       </div>
     </header>
-    <div className="chat-asset-body"><RemoteFilesPane pane={pane} target={previewDirectory} projectRoot={effectiveRoot} fullscreen={fullscreen} inspectFile={(path,line)=>inspect({...(effectiveRoot?{root:effectiveRoot}:{}),path,...(line?{line}:{})})}
+    <div className="chat-asset-body"><RemoteFilesPane pane={pane} target={previewDirectory} projectRoot={effectiveRoot} fullscreen={fullscreen} copyPath={fullPath} inspectFile={(path,line)=>inspect({...(effectiveRoot?{root:effectiveRoot}:{}),path,...(line?{line}:{})})}
       heading={heading}
       initialPath={segments.join('/')} initialFile={file} downloadReason={opened.downloadReason} line={opened.ref.line} previewMode={preview} onPreview={setPreview}/></div>
-    <footer>{file&&(preview||opened.downloadReason)&&<div className="chat-verify"><span>只读 ·</span><span role="status">{status||'尚未校验'}</span><button disabled={busy||pane.remoteStatus?.phase!=='connected'} onClick={verify}>校验两端文件</button></div>}
-      <div className="chat-asset-actions"><button onClick={()=>{setFullscreen(false);back()}}>返回引用处</button><button onClick={()=>void window.ttmux.copyText([previewDirectory.root,opened.ref.path].filter(Boolean).join('/'))}><Icon name="copy"/>复制路径</button></div></footer></aside>
+  </aside>
 }
 function recommendConflictPlan(instances: NonNullable<PaneInfo['remoteStatus']>['blockInstances']) {
   if (!instances?.length) return null
@@ -545,25 +595,55 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     }
   },[liveParts,livePreview?.active,livePreview?.parts.length,epoch,round])
   const showLive=connected&&visible&&activity?.kind!=='approval'&&effectiveLiveParts!==undefined
-  const liveThinking=showLive&&livePreview?.thinking?livePreview.thinking:undefined
+  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||effectiveLiveParts.length>0)?livePreview.thinking:undefined
   const liveStatus=showLive?livePreview?.status:undefined
   const liveBody=showLive&&(!!effectiveLiveParts.length||!!liveThinking)
   const liveBusyFallback=showLive&&!!livePreview?.active&&!liveStatus&&!activity
+  const hasLivePreviewWork=showLive&&(liveBody||!!liveStatus||!!livePreview?.active)
   const pendingItems=useSyncExternalStore(outbox?.subscribe??noOutboxSubscription,outbox?.get??noOutbox)?.items
   const head=pendingItems?.find(item=>item.cursor)??pendingItems?.[0]
   const pending=pendingConversationMessage(head,timeline,source.session)
+  const optimisticMessages=useMemo(
+    ()=>optimisticConversationMessages(pendingItems,timeline,source.session),
+    [pendingItems,timeline,source.session],
+  )
+  const optimisticKey=optimisticMessages.map(m=>`${m.id}:${m.state}`).join('|')
   const hasEarlier=typeof before==='number'&&before>0
   const reader=useRef<HTMLDivElement>(null)
   const root=directory?.root || pane.remote?.attachmentRoot || pane.remote?.root || '', sessionCwd=directory?.cwd || root
+  const {turns,results,snapshots,net,endedTurns,endTimes,endDurations}=useMemo(()=>groupConversationRecords(records),[records])
+  const turnToolRefsByEvent=useMemo(()=>{
+    const map=new WeakMap<Event,Reference[]>()
+    if(!root)return map
+    const fileTools=new Set(['Read','Write','Edit','MultiEdit','NotebookEdit'])
+    for(const turn of turns){
+      const refs:Reference[]=[]
+      const seen=new Set<string>()
+      for(const ev of turn){
+        if(ev.kind==='start'&&ev.path&&fileTools.has(ev.name||'')&&results.get(ev.tool||'')?.failed!==true){
+          const ref=deliveryReference(ev.path,ev.cwd||sessionCwd,root)
+          if(ref?.path){
+            const k=(ref.root||'')+'\0'+ref.path
+            if(!seen.has(k)){seen.add(k);refs.push(ref)}
+          }
+        }
+      }
+      if(refs.length){
+        for(const ev of turn){
+          if(ev.kind==='assistant')map.set(ev,refs)
+        }
+      }
+    }
+    return map
+  },[turns,results,root,sessionCwd])
   const messageFor=useMemo(()=>{
     const cache=new WeakMap<Event,ReturnType<typeof deliveryMessage>>()
     return (event:Event)=>{
       let message=cache.get(event)
-      if(!message){message=deliveryMessage(event.text,event.cwd || sessionCwd,root);cache.set(event,message)}
+      if(!message){message=deliveryMessage(event.text,event.cwd || sessionCwd,root,turnToolRefsByEvent.get(event));cache.set(event,message)}
       return message
     }
-  },[root,sessionCwd])
-  const {turns,results,snapshots,net,endedTurns,endTimes,endDurations}=useMemo(()=>groupConversationRecords(records),[records])
+  },[root,sessionCwd,turnToolRefsByEvent])
   const [autoCollapse,setAutoCollapse]=useState(true)
   const [allWorkExpanded,setAllWorkExpanded]=useState(false)
   const [globalExpandSignal,setGlobalExpandSignal]=useState<WorkExpandSignal>()
@@ -670,7 +750,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     if(follow.current)bottom()
     else if(liveCount>prior.liveCount&&prior.epoch===epoch)setUnread(v=>v+liveCount-prior.liveCount)
     lastScroll.current=el.scrollTop
-  },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,activity,livePreview])
+  },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,activity,livePreview])
   useEffect(()=>{
     setNotice('');setOpened(null);setFileChoices(null)
     return ()=>{if(request.current)void window.ttmux.remote.cancel(request.current);request.current=''}
@@ -842,7 +922,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       lastScroll.current=el.scrollTop
     }
   },[bottom])
-  const hasLiveActivity=showLive||!!activity||activeSubagentCount>0||(connected&&terminalBusy)
+  const hasLiveActivity=hasLivePreviewWork||!!activity||activeSubagentCount>0||(connected&&terminalBusy)
   // 外部忙碌冲突时的只读旁观模式：持续只读拉取进度，并在对端空闲后自动接管
   const isBusyExternalSpectator=Boolean(
     !connected &&
@@ -891,8 +971,10 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   const fileExistsPending=useRef(new Set<string>())
   const [fileExistsVersion,setFileExistsVersion]=useState(0)
   const prevLiveForFiles=useRef({liveCount:0,busy:false})
+  const fileExistsEpochRef=useRef(0)
   const remoteFileFilterActive=Boolean(connected&&pane.remote&&pane.ptyId&&directory?.key&&root)
   useEffect(()=>{
+    fileExistsEpochRef.current+=1
     fileExistsCache.current.clear()
     fileExistsPending.current.clear()
     setFileExistsVersion(v=>v+1)
@@ -903,15 +985,49 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     const recheckMissing=liveCount>prev.liveCount||(prev.busy&&!hasLiveActivity)
     prevLiveForFiles.current={liveCount,busy:hasLiveActivity}
     const grouped=new Map<string,Array<{key:string;paths:string[];name:string}>>()
-    const enqueued=new Set<string>()
+    const enqueued=new Map<string,{key:string;paths:string[];name:string}>()
     const enqueue=(targetRoot:string,key:string,paths:string[],name:string)=>{
       const dk=targetRoot+'\0'+key
-      if(enqueued.has(dk))return
-      enqueued.add(dk)
+      const existing=enqueued.get(dk)
+      if(existing){
+        for(const p of paths){
+          if(existing.paths.length<8 && !existing.paths.includes(p))existing.paths.push(p)
+        }
+        return
+      }
       const list=grouped.get(targetRoot)??[]
-      if(list.length>=60)return
-      list.push({key,paths,name})
+      const entry={key,paths:[...paths].slice(0,8),name}
+      enqueued.set(dk,entry)
+      list.push(entry)
       grouped.set(targetRoot,list)
+    }
+    const enqueueRef=(ref:DeliveryReference)=>{
+      if(!ref.path)return
+      const key=(ref.root||root)+'\0'+ref.path
+      if(fileExistsPending.current.has(key))return
+      const cached=fileExistsCache.current.get(key)
+      if(cached===true)return
+      if(cached===false&&!recheckMissing)return
+      const primaryRoot=ref.root||root
+      const paths=[ref.path,...(ref.alternatives||[]).filter(p=>p!==ref.path)]
+      const name=ref.path.split('/').filter(Boolean).pop()||ref.path
+      enqueue(primaryRoot,key,paths,name)
+      if(!ref.root&&ref.siblingCandidates?.length){
+        for(const sib of ref.siblingCandidates){
+          if(sib.root&&sib.path){
+            const sibName=sib.path.split('/').filter(Boolean).pop()||sib.path
+            enqueue(sib.root,key,[sib.path],sibName)
+          }
+        }
+      }
+    }
+    if(effectiveLiveParts?.length){
+      for(const part of effectiveLiveParts){
+        if(part.kind!=='assistant'||!part.text)continue
+        for(const ref of deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root).refs){
+          enqueueRef(ref)
+        }
+      }
     }
     for(let t=turns.length-1;t>=0;t--){
       const turn=turns[t]
@@ -919,57 +1035,42 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
         const ev=turn[i]
         if(ev.kind!=='assistant')continue
         for(const ref of messageFor(ev).refs){
-          if(!ref.path)continue
-          const key=(ref.root||root)+'\0'+ref.path
-          if(fileExistsPending.current.has(key))continue
-          const cached=fileExistsCache.current.get(key)
-          if(cached===true)continue
-          if(cached===false&&!recheckMissing)continue
-          const primaryRoot=ref.root||root
-          const paths=[ref.path,...(ref.alternatives||[]).filter(p=>p!==ref.path)]
-          const name=ref.path.split('/').filter(Boolean).pop()||ref.path
-          enqueue(primaryRoot,key,paths,name)
-          if(!ref.root&&ref.siblingCandidates?.length){
-            for(const sib of ref.siblingCandidates){
-              if(sib.root&&sib.path){
-                const sibName=sib.path.split('/').filter(Boolean).pop()||sib.path
-                enqueue(sib.root,key,[sib.path],sibName)
-              }
-            }
-          }
+          enqueueRef(ref)
         }
       }
     }
     if(!grouped.size)return
-    let cancelled=false
+    const epoch=fileExistsEpochRef.current
     const dirKey=directory.key
     const ptyId=pane.ptyId
-    for(const [targetRoot,items] of grouped){
-      for(const it of items)fileExistsPending.current.add(it.key)
+    for(const [targetRoot,allItems] of grouped){
       const projectRootArg=targetRoot!==root?targetRoot:undefined
-      void window.ttmux.remote.files(ptyId,dirKey,crypto.randomUUID(),'exists-batch',JSON.stringify(items),0,projectRootArg)
-        .then((res:{exists?:Record<string,boolean>})=>{
-          for(const it of items)fileExistsPending.current.delete(it.key)
-          if(cancelled)return
-          const map=res?.exists||{}
-          let changed=false
-          for(const it of items){
-            const ok=map[it.key]===true
-            const prior=fileExistsCache.current.get(it.key)
-            const merged=prior===true||ok
-            if(prior!==merged){
-              fileExistsCache.current.set(it.key,merged)
-              changed=true
+      for(let start=0;start<allItems.length;start+=60){
+        const items=allItems.slice(start,start+60)
+        for(const it of items)fileExistsPending.current.add(it.key)
+        void window.ttmux.remote.files(ptyId,dirKey,crypto.randomUUID(),'exists-batch',JSON.stringify(items),0,projectRootArg)
+          .then((res:{exists?:Record<string,boolean>})=>{
+            for(const it of items)fileExistsPending.current.delete(it.key)
+            if(fileExistsEpochRef.current!==epoch)return
+            const map=res?.exists||{}
+            let changed=false
+            for(const it of items){
+              const ok=map[it.key]===true
+              const prior=fileExistsCache.current.get(it.key)
+              const merged=prior===true||ok
+              if(prior!==merged){
+                fileExistsCache.current.set(it.key,merged)
+                changed=true
+              }
             }
-          }
-          if(changed)setFileExistsVersion(v=>v+1)
-        })
-        .catch(()=>{
-          for(const it of items)fileExistsPending.current.delete(it.key)
-        })
+            if(changed)setFileExistsVersion(v=>v+1)
+          })
+          .catch(()=>{
+            for(const it of items)fileExistsPending.current.delete(it.key)
+          })
+      }
     }
-    return ()=>{cancelled=true}
-  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,turns,messageFor,liveCount,hasLiveActivity])
+  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,effectiveLiveParts,liveCount,hasLiveActivity])
   const canLinkRemoteFile=useCallback((ref:Reference)=>fileExistsCache.current.get((ref.root||root)+'\0'+ref.path)===true,[root])
   const latestTurnStartTs=useMemo(()=>{
     const last=turns.at(-1)
@@ -1096,6 +1197,26 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       isApproval,
     }
   },[connected,liveStatus,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,terminalBusy,turns,endedTurns,results,effectiveLiveParts,agents,hasDockedPrompt,liveThinking,latestTurnStartTs])
+  const externalSpectatorBusy=Boolean(
+    pane.remoteStatus?.phase==='paused' &&
+    pane.remoteStatus.blockKind==='unmapped' &&
+    pane.remoteStatus.blockInstances?.length===1 &&
+    pane.remoteStatus.blockInstances[0].status==='busy'
+  )
+  const sidebarWorking=externalSpectatorBusy||Boolean(
+    connected &&
+    !approvalTool &&
+    activity?.kind!=='approval' &&
+    !liveWorkModel?.isApproval &&
+    !hasQuestionPrompt &&
+    (Boolean(liveWorkModel)||hasLiveActivity||Boolean(pending)||optimisticMessages.length>0||activeSubagentCount>0)
+  )
+  useEffect(()=>{
+    window.dispatchEvent(new CustomEvent('ttmux:pane-activity',{detail:{paneId:pane.id,working:sidebarWorking,activeSubagents:connected?activeSubagentCount:0}}))
+  },[pane.id,sidebarWorking,connected,activeSubagentCount])
+  useEffect(()=>()=>{
+    window.dispatchEvent(new CustomEvent('ttmux:pane-activity',{detail:{paneId:pane.id,working:false,activeSubagents:0}}))
+  },[pane.id])
   // 将会话实时工作状态同步到 macOS Boring Notch（对标 iOS 灵动岛并展示更丰富的桌面文案）
   const notchWasActiveRef=useRef(false)
   const notchFinishTimerRef=useRef<ReturnType<typeof setTimeout>>()
@@ -1204,7 +1325,24 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       const statsText=latestCompletedStats?formatTurnStats(latestCompletedStats):''
       const lastTurn=turns.at(-1)
       const lastAssistant=lastTurn?[...lastTurn].reverse().find(e=>e.kind==='assistant'&&e.text.trim()):undefined
-      const preview=(lastAssistant?.text||'').replace(/```[\s\S]*?```/g,' [代码] ').replace(/\s+/g,' ').trim().slice(0,68)
+      const preview=(lastAssistant?.text||'')
+        .replace(/```[\s\S]*?```/g,' [代码] ')
+        .replace(/\[([^\]]+)\]\((?:https?:\/\/[^)]+)\)/g,'$1')
+        .replace(/\$\$([\s\S]*?)\$\$/g,' $1 ')
+        .replace(/\\\(([\s\S]*?)\\\)/g,'$1')
+        .replace(/\\\[([\s\S]*?)\\\]/g,' $1 ')
+        .replace(/\$([^$\n]{1,80})\$/g,'$1')
+        .replace(/\\text\{([^{}]*)\}/g,'$1')
+        .replace(/\\([%$&#_{}])/g,'$1')
+        .replace(/\\(?:times|cdot)/g,'×')
+        .replace(/\\approx/g,'≈')
+        .replace(/\\leq?/g,'≤')
+        .replace(/\\geq?/g,'≥')
+        .replace(/\\pm/g,'±')
+        .replace(/[*_`~#]+/g,'')
+        .replace(/\s+/g,' ')
+        .trim()
+        .slice(0,68)
       const finishDetail=statsText
         ?(preview?`${preview} · ${statsText}`:`回合已结束 · ${statsText}`)
         :(preview||'回合已结束，点击查看结果')
@@ -1223,6 +1361,7 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
           shortTitle:'已结束',
           detail:finishDetail,
           toolTag:'已完成',
+          turnStartedAtMs:latestTurnStartTs,
           stepCount:lastTurn?lastTurn.filter(e=>e.kind==='start').length:0,
           activeSubagents:0,
           isFocused:visible,
@@ -1256,16 +1395,17 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       results,
       hasLiveActivity,
     })
+    const stats=completed?computeTurnStats(turn,results,endTimes.get(prompt.id),endDurations.get(prompt.id)):undefined
     return <ConversationTurn key={prompt.id} turn={turn} next={next} root={root} connected={connected}
       ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key}
       a={snapshots.get(prompt.id.split(':')[0])} b={next&&snapshots.get(next.id.split(':')[0])} live={net.get(prompt.id)}
       activeMatch={activeMatch&&turn.some(e=>e.id===activeMatch)?activeMatch:undefined}
-      completed={completed} endTime={endTimes.get(prompt.id)} autoCollapse={autoCollapse}
+      completed={completed} endTime={endTimes.get(prompt.id)} turnStats={stats} autoCollapse={autoCollapse}
       globalExpandSignal={globalExpandSignal}
       onBeforeAutoCollapse={beforeAutoCollapse} onAfterAutoCollapse={afterAutoCollapse}
       canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}
       results={results} messageFor={messageFor} open={open} openTerminal={openTerminal} nodes={nodes.current}/>
-  }),[turns,results,snapshots,net,endedTurns,endTimes,hasLiveActivity,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
+  }),[turns,results,snapshots,net,endedTurns,endTimes,endDurations,hasLiveActivity,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
   const preview=opened&&directory?.key===opened.directoryKey?opened:null
   const [assetFullscreen,setAssetFullscreen]=useState(false)
   useEffect(()=>{if(!preview||!visible)setAssetFullscreen(false)},[!!preview,visible])
@@ -1296,12 +1436,12 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
   return <div className="claude-conversation" ref={reader}><section className="chat-thread" hidden={!!currentAgent}>
     <header className="chat-thread-bar" title="双击跳转到已加载的最早消息（不自动加载更多）" onDoubleClick={e=>{if((e.target as HTMLElement).closest('button'))return;scrollToEarliestLoaded()}}>
       <div className="chat-thread-meta">
-        <div className="chat-tag"><i data-online={connected}/><span>{connected?'远端 Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'远端 Claude 离线':'正在连接远端 Claude'}</span><span aria-hidden="true">·</span><span className="chat-tag-project">{root.split('/').filter(Boolean).pop()||pane.remote?.host}</span></div>
+        <div className="chat-tag"><i data-online={connected}/><span>{connected?'Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'Claude Code 离线':pane.remoteStatus?.creating||pane.freshLaunch?'正在新建 Claude Code':'正在连接 Claude Code'}</span></div>
       </div>
       <div className="chat-search">
-        {!filesVisible&&hasAgentRail&&<button type="button" className="chat-agent-toggle" aria-expanded={railVisible} aria-pressed={railVisible} title={railVisible?'收起子智能体':'查看子智能体'} onClick={()=>setDrawer(v=>!v)}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6.5" cy="6" r="2.2"/><circle cx="14" cy="14" r="2.2"/><path d="M6.5 8.2V11a3 3 0 0 0 3 3h2.3"/></svg><span>子智能体</span>{connected&&activeSubagentCount>0&&<ElapsedClock since={activeSubagentInfo.earliest}/>}{(activeSubagentCount>0||agents.size>0)&&<em className="chat-agent-badge" data-active={activeSubagentCount>0?'true':undefined}>{activeSubagentCount>0?activeSubagentCount:agents.size}</em>}</button>}
+        {!filesVisible&&hasAgentRail&&<button type="button" className="chat-tool-icon chat-agent-toggle" aria-expanded={railVisible} aria-pressed={railVisible} aria-label={railVisible?'收起子智能体':'查看子智能体'} title={(railVisible?'收起子智能体':'查看子智能体')+(activeSubagentCount>0?`（运行中 ${activeSubagentCount} / 共 ${agents.size}）`:agents.size>0?`（${agents.size}）`:'')} data-active={connected&&activeSubagentCount>0?'true':undefined} onClick={()=>setDrawer(v=>!v)}><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="10" cy="4.2" r="2.1"/><circle cx="3.8" cy="15.5" r="2"/><circle cx="10" cy="15.5" r="2"/><circle cx="16.2" cy="15.5" r="2"/><path d="M10 6.3v7.2"/><path d="M3.8 13.5v-1.3a2.2 2.2 0 0 1 2.2-2.2h8a2.2 2.2 0 0 1 2.2 2.2v1.3"/></svg>{connected&&activeSubagentCount>0&&<i className="chat-agent-dot" aria-hidden="true"/>}</button>}
         {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
-        <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={refresh}><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
+        <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={()=>{if(pane.ptyId!=null)void window.ttmux?.remote?.detachPeers?.(pane.ptyId);refresh()}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
         <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
       </div>
     </header>
@@ -1324,16 +1464,22 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
     {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
-    {!turns.length&&!pending&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
+    {!turns.length&&!pending&&!optimisticMessages.length&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
-    {pending&&<section className="chat-turn"><article className="chat-message user" data-pending-message={pending.id}>{pending.text}</article></section>}
+    {optimisticMessages.map(item=><section className="chat-turn" key={'opt-'+item.id}>
+      <article className="chat-message user" data-pending-message={item.id}>{item.text}</article>
+      {item.state==='offline-waiting'&&<div className="chat-pending-meta" role="status">正在后台连接并自动发送…</div>}
+      {item.state==='uncertain'&&<div className="chat-pending-meta" role="status">送达待确认</div>}
+    </section>)}
     {liveBody&&<section className="chat-turn chat-live-preview" aria-label="终端模式预览">
       <div className="chat-author"><ClaudeMark/>Claude <span>实时输出</span></div>
       {liveThinking&&<ConversationThinking text={liveThinking} streaming/>}
-      {effectiveLiveParts!.filter(p=>p.kind==='assistant').map((part,i)=>
-        <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
-          <ConversationMarkdown value={closeStreamingMarkdown(part.text)} root={root} cwd={sessionCwd} source={'live:'+i} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}/>
-        </article>)}
+      {effectiveLiveParts!.filter(p=>p.kind==='assistant').map((part,i)=>{
+        const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)
+        return <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
+          <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+i} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
+        </article>
+      })}
     </section>}
     {liveWorkModel&&!(liveWorkModel.isApproval&&hasDockedPrompt)&&<LiveWorkBar
       steps={liveWorkModel.steps}
@@ -1347,7 +1493,6 @@ export default function ConversationPane({pane,terminal,visible,heading,inspecto
       isApproval={liveWorkModel.isApproval}
       onOpenTerminal={terminal}
     />}
-    {latestCompletedStats&&<footer className="chat-turn-stats" aria-label="本轮任务统计">{formatTurnStats(latestCompletedStats)}</footer>}
     </div></div>{(!atBottom||unread>0)&&<button type="button" className="chat-new chat-scroll-latest" onClick={bottom}>{unread>0?`查看 ${unread} 条新记录 ↓`:'回到最新 ↓'}</button>}
     </section>{currentAgent&&<AgentReader key={currentAgent.key} agent={currentAgent} index={[...agents.keys()].indexOf(currentAgent.key)} connected={connected}
       root={root} history={history} notice={notice} open={openAgent} back={()=>choose(null)} tasks={!filesVisible&&!railVisible?()=>setDrawer(true):undefined}/>}

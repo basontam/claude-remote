@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest'
-import {advanceHistory,applyTail,collectHistoryEvents,emptyTimeline,pendingConversationMessage,prependHistory,restoreBookmark} from '../src/renderer/components/ConversationTimeline'
+import {advanceHistory,applyTail,collectHistoryEvents,emptyTimeline,optimisticConversationMessages,pendingConversationMessage,prependHistory,restoreBookmark} from '../src/renderer/components/ConversationTimeline'
 import type {ConversationEvent,TranscriptPage} from '../src/shared/conversation'
 
 const event=(id:string,kind:ConversationEvent['kind']='assistant'):ConversationEvent=>({id,kind,time:'',cwd:'',text:id})
@@ -87,6 +87,19 @@ it('首屏给出空事件基线，同文件重绑时交付漏读记录及后续�
     .toMatchObject({mode:'baseline',offset:80,events:[]})
 })
 
+it('未追踪到回合起点时，末尾出现 end_turn 或 turn_duration 仍将 ended 标记为 true',()=>{
+  const base=applyTail(emptyTimeline(),page([event('mid:assistant','assistant')],{offset:100,reset:true}))
+  const endedDelta=advanceHistory(base,page([
+    {...event('mid:end','end'),history:'turn_duration'},
+  ],{offset:160}),undefined,false)
+  expect(endedDelta.ended).toBe(true)
+  const reopened=advanceHistory(endedDelta.next,page([
+    {...event('mid:end2','end'),history:'end_turn'},
+    {...event('next:user','user'),history:'user_message'},
+  ],{offset:220}),undefined,false)
+  expect(reopened.ended).toBe(false)
+})
+
 
 it('零基线后确认首句并推进新文件游标，积压未读齐时报告 more',()=>{
   const absent='absent:fixture'
@@ -147,4 +160,18 @@ it('原生入队只发等待回执，出队日志不确认，消费附件在原�
   expect(collectHistoryEvents(consumed.user,[end],consumed.commands).events).toEqual([
     {type:'turn-ended',user:merged,end},{type:'turn-ended',user:attachment,end},
   ])
+})
+
+it('异步乐观消息列表包含等待/离线/投递中条目，正式消息落盘后自动去重',()=>{
+  const user={...event('opt:0','user'),history:'user_message',historyText:'你好 Claude',logOffset:100} as const
+  const history=applyTail(emptyTimeline(),page([],{offset:100,reset:true}))
+  const items=[
+    {id:1,text:'你好 Claude',identity:'tmux',queued:false,state:'waiting' as const,after:0,cursor:{identity:history.identity,offset:100}},
+    {id:2,text:'离线消息',identity:'',queued:true,state:'offline-waiting' as const,after:0},
+    {id:3,text:'失败消息',identity:'tmux',queued:false,state:'refused' as const,after:0},
+    {id:4,text:'已收到',identity:'tmux',queued:false,state:'received' as const,after:0},
+  ]
+  expect(optimisticConversationMessages(items,history,'sid').map(i=>i.id)).toEqual([1,2])
+  const arrived=applyTail(history,page([user],{offset:210}))
+  expect(optimisticConversationMessages(items,arrived,'sid').map(i=>i.id)).toEqual([2])
 })

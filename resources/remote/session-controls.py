@@ -64,6 +64,7 @@ class WorkerCache:
     def __init__(self):
         self.containers = {}
         self.extended_keys = None
+        self.session_file_meta = {}
 
     def get_container(self, key, expected_args):
         cached = self.containers.get(key)
@@ -1918,6 +1919,7 @@ class Control:
         # 全读写路径均采集 ANSI 样式（-e），避免新会话淡色占位建议（❯ Try "..."）在 open/select/set-mode 时被误判为草稿。
         capture = tmux("capture-pane", "-e", "-p", "-t", pane)
         styled = capture.split("\n")
+        self.last_styled = styled
         if captured:
             lines = SGR.sub("", capture).rstrip().split("\n")
             def same_pane():
@@ -2589,7 +2591,7 @@ class Control:
         hook_at = hook.get("ts")
         if type(hook_at) in (int, float) and hook_at < int(getattr(self, "started", 0)):
             hook = {}
-        elif view["phase"] in ("draft", "approval") and hook.get("kind") in ACTIVE and hook["kind"] != "approval":
+        elif view["phase"] in ("draft", "approval", "menu") and hook.get("kind") in ACTIVE and hook["kind"] != "approval":
             hook = {k:v for k,v in hook.items() if k != "kind"}
         elif (idle_controls and hook.get("kind") in ("prompt", "pre_tool", "post_tool")
               and type(hook_at) in (int, float) and 0 < hook_at <= read_started - 2):
@@ -2638,6 +2640,23 @@ class Control:
             return self.btw()
         if req["op"] == "send-now":
             return self.send_now()
+        if req["op"] == "detach-peers" and req.get("force") is True and req.get("includeSnapshot") is not True:
+            if client_proof is _REAL_CLIENT_PROOF:
+                self._probe_clients()
+            peers = list(getattr(self, "peers", ()))
+            if self.clients <= 1 or not peers:
+                return {"receipt": "detached:0", "detached": 0}
+            self_tty = getattr(self, "self_tty", "")
+            detached = 0
+            for peer in peers:
+                tty = peer.get("tty") or ""
+                if not tty or tty == self_tty or not re.fullmatch(r"/dev/(?:pts/\d+|tty[\w/-]+)", tty):
+                    continue
+                tmux("detach-client", "-t", tty)
+                detached += 1
+            if client_proof is _REAL_CLIENT_PROOF:
+                self.pane, self.clients = self._probe_clients()
+            return {"receipt": f"detached:{detached}", "detached": detached}
         read_started = time.time() if req["op"] == "read" else 0
         lines, view = self.screen()
         sample, hook = read_samples(req)
@@ -2654,12 +2673,13 @@ class Control:
                 raise NativeOnly("其他客户端也在使用此会话，请在终端模式中审批")
             return write_approval_response(req)
         if req["op"] == "detach-peers":
+            force = req.get("force") is True
             if client_proof is _REAL_CLIENT_PROOF:
                 self._probe_clients()
             peers = list(getattr(self, "peers", ()))
             if self.clients <= 1 or not peers:
                 return self.attach_snapshot({"receipt": "detached:0", "detached": 0}, lines, view)
-            if not getattr(self, "peers_quiet", False):
+            if not force and not getattr(self, "peers_quiet", False):
                 raise NativeOnly("其他客户端刚刚有输入活动，请稍候 3 秒再断开")
             self_tty = getattr(self, "self_tty", "")
             detached = 0
@@ -3322,11 +3342,293 @@ def discover_commands(config_dir=None, project_dir=None):
     return {"skills": skills[:160], "commands": commands[:80]}
 
 
-def host_probe(req):
-    """常驻宿主机控制通道的轻量只读探测：合并 version / confirmed / clientMetadata / list-commands，消除每次新建与重连的多次冷 SSH 握手。"""
+_SESSION_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+_SESSION_WRAPPER_RE = re.compile(
+    r"<(system-reminder|local-command-[\w-]+|command-(?:name|message|args)|user-prompt-submit-hook|bash-(?:input|stdout|stderr))\b[^>]*>.*?</\1>",
+    re.I | re.S,
+)
+_SESSION_DIALOG_SKIP_RE = re.compile(
+    r"^(?:<[/!\w-]+(?:\s|>)|/[\w-]+(?:\s|$)|\[(?:Request interrupted|Pasted text|Image #)|This session is being continued from)",
+    re.I,
+)
+
+
+def _session_clean(text):
+    return " ".join(text.split())[:512] if isinstance(text, str) else ""
+
+
+def _session_stamp(value):
+    try:
+        t = float(value) / 1000.0
+        return t if (t == t and t != float("inf") and t != float("-inf")) else 0.0
+    except (ValueError, TypeError, OverflowError):
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except (ValueError, OSError, OverflowError):
+            return 0.0
+
+
+def _session_extract_text(value):
+    if isinstance(value, list):
+        return " ".join(
+            str(v["text"]) for v in value
+            if isinstance(v, dict) and v.get("type") == "text" and isinstance(v.get("text"), str)
+        )
+    return value if isinstance(value, str) else ""
+
+
+def _session_dialog(text):
+    cleaned = re.sub(r"<system-reminder\b[^>]*>.*?</system-reminder>", "", _session_extract_text(text), flags=re.I | re.S).strip()
+    if _SESSION_DIALOG_SKIP_RE.match(cleaned):
+        return ""
+    return _session_clean(cleaned)
+
+
+def _session_has_user_content(value):
+    if isinstance(value, list) and any(isinstance(v, dict) and v.get("type") in ("image", "document") for v in value):
+        return True
+    stripped = _SESSION_WRAPPER_RE.sub("", _session_extract_text(value)).strip()
+    if not stripped or re.match(r"^(?:/[\w-]+(?:\s|$)|\[Request interrupted)", stripped, re.I):
+        return False
+    return bool(_session_clean(stripped))
+
+
+def _session_has_assistant_content(value):
+    if isinstance(value, str):
+        return bool(_session_clean(value))
+    if not isinstance(value, list):
+        return False
+    return any(
+        isinstance(v, dict) and (
+            (v.get("type") == "text" and bool(_session_clean(v.get("text")))) or v.get("type") == "tool_use"
+        )
+        for v in value
+    )
+
+
+def _session_events(path, head, tail):
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        ranges = [(0, size)] if size <= head + tail else [(0, head), (size - tail, tail)]
+        for offset, length in ranges:
+            if not length:
+                continue
+            f.seek(offset)
+            for line in f.read(length).splitlines():
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except (ValueError, UnicodeError):
+                    pass
+
+
+def _parse_session_jsonl(path, st, sid, cache):
+    sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    cache_key = str(path)
+    file_cache = cache.session_file_meta if cache is not None else None
+    if file_cache is not None:
+        hit = file_cache.get(cache_key)
+        if hit and hit[0] == sig:
+            return hit[1]
+    meta = dict(
+        custom="", ai="", nativeSummary="", prompt="", latest="", reply="", cwd="",
+        hasConversation=False, truncated=st.st_size > (256 + 512) * 1024, aliases=[],
+    )
+    for e in _session_events(path, 256 * 1024, 512 * 1024):
+        if str(e.get("sessionId", sid)).lower() != sid or e.get("isSidechain"):
+            continue
+        typ = e.get("type")
+        meta["cwd"] = meta["cwd"] or _session_clean(e.get("cwd"))
+        for kind, prop, key in (
+            ("custom-title", "customTitle", "custom"),
+            ("ai-title", "aiTitle", "ai"),
+            ("summary", "summary", "nativeSummary"),
+        ):
+            val = _session_clean(e.get(prop)) if typ == kind else ""
+            if val:
+                if meta[key]:
+                    meta["aliases"].append(meta[key])
+                meta[key] = val
+                if kind == "summary":
+                    meta["hasConversation"] = True
+        msg = e["message"] if isinstance(e.get("message"), dict) else {}
+        if typ == "user" and not e.get("isMeta") and not e.get("isCompactSummary"):
+            if not meta["hasConversation"] and _session_has_user_content(msg.get("content")):
+                meta["hasConversation"] = True
+            text = _session_dialog(msg.get("content"))
+            meta["prompt"] = meta["prompt"] or text
+            if len(text) >= 8:
+                meta["latest"] = text
+        if typ == "last-prompt" and _session_dialog(e.get("lastPrompt")):
+            meta["latest"] = _session_dialog(e["lastPrompt"])
+            meta["hasConversation"] = True
+        if typ == "assistant" and not e.get("isApiErrorMessage") and msg.get("model") != "<synthetic>":
+            if not meta["hasConversation"] and _session_has_assistant_content(msg.get("content")):
+                meta["hasConversation"] = True
+            text = _session_dialog(msg.get("content"))
+            if len(text) >= 8:
+                meta["reply"] = text
+    if file_cache is not None:
+        if len(file_cache) >= 600:
+            file_cache.clear()
+        file_cache[cache_key] = (sig, meta)
+    return meta
+
+
+def list_sessions_on_host(config_dir=None, known=None, cache=None):
+    """通过常驻宿主机通道快速增量列出远端 Claude 会话，消除冷 .NET + 冷 SSH + 重复全盘扫描。"""
+    cfg = Path(config_dir) if isinstance(config_dir, str) and config_dir.startswith("/") else Path(
+        os.environ.get("CLAUDE_CONFIG_DIR") or "/opt/claude-code/home/.claude"
+    )
+    if not cfg.is_dir():
+        fallback = Path.home() / ".claude"
+        if fallback.is_dir():
+            cfg = fallback
+    projects = cfg / "projects"
+    known_map = known if isinstance(known, dict) else {}
+    rows = {}
+    logs = {}
+
+    def get_row(sid):
+        if isinstance(sid, str) and _SESSION_UUID_RE.fullmatch(sid):
+            return rows.setdefault(
+                sid.lower(),
+                dict(
+                    id=sid.lower(), mtime=0.0, hasHistory=False, hasConversation=False, truncated=False,
+                    registry=[], aliases=[], cwd="", prompt="", latest="", ai="", custom="", nativeSummary="",
+                ),
+            )
+        return None
+
+    def read_json_safe(p):
+        try:
+            return json.loads(p.read_bytes())
+        except (OSError, ValueError):
+            return {}
+
+    sessions_dir = cfg / "sessions"
+    if sessions_dir.is_dir():
+        for p in sessions_dir.glob("*.json"):
+            e = read_json_safe(p)
+            if not isinstance(e, dict) or (r := get_row(e.get("sessionId"))) is None:
+                continue
+            t = _session_stamp(e.get("updatedAt") or e.get("nameSince") or e.get("startedAt"))
+            r["registry"].append((e.get("nameSource") == "derived", -t, _session_clean(e.get("name")), _session_clean(e.get("cwd"))))
+            r["mtime"] = max(r["mtime"], t)
+
+    if projects.is_dir():
+        for directory, dirs, files in os.walk(projects):
+            dirs[:] = [d for d in dirs if d != "subagents"]
+            for name in files:
+                p = Path(directory) / name
+                if name == "sessions-index.json":
+                    index = read_json_safe(p)
+                    entries = index.get("entries") if isinstance(index, dict) else None
+                    for e in entries if isinstance(entries, list) else []:
+                        if isinstance(e, dict) and (r := get_row(e.get("sessionId"))) is not None:
+                            r["index"] = e
+                            r["mtime"] = max(r["mtime"], _session_stamp(e.get("modified") or e.get("created")))
+                if p.suffix != ".jsonl" or not _SESSION_UUID_RE.fullmatch(p.stem):
+                    continue
+                try:
+                    st = p.stat()
+                    r = get_row(p.stem)
+                    if not st.st_size or r is None:
+                        continue
+                    logs.setdefault(r["id"], []).append((p, st))
+                except OSError:
+                    pass
+
+    history_file = cfg / "history.jsonl"
+    try:
+        if history_file.is_file():
+            for e in _session_events(history_file, 0, 2 * 1024 * 1024):
+                text = _session_dialog(e.get("display"))
+                if text and (r := get_row(e.get("sessionId"))) is not None:
+                    r["input"] = text
+                    r["inputCwd"] = _session_clean(e.get("project"))
+                    r["mtime"] = max(r["mtime"], _session_stamp(e.get("timestamp")))
+    except OSError:
+        pass
+
+    result = []
+    for r in rows.values():
+        files = logs.get(r["id"], [])
+        versions = [(str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) for p, st in files]
+        rev = hashlib.sha256(json.dumps([r, versions], sort_keys=True).encode()).hexdigest()[:24]
+        if known_map and known_map.get(r["id"]) == rev:
+            result.append({"id": r["id"], "rev": rev, "u": 1})
+            continue
+        for p, st in files:
+            if st.st_mtime < r.get("fileTime", 0):
+                continue
+            try:
+                meta = _parse_session_jsonl(p, st, r["id"], cache)
+                r["aliases"].extend(meta.get("aliases") or [])
+                for k in ("custom", "ai", "nativeSummary", "prompt", "latest", "reply", "cwd", "hasConversation", "truncated"):
+                    r[k] = meta[k]
+                r["hasHistory"] = True
+                r["fileTime"] = st.st_mtime
+                r["mtime"] = max(r["mtime"], st.st_mtime)
+            except OSError:
+                rev = ""
+        reg = sorted(r["registry"])
+        idx = r.get("index", {})
+        if not (reg or idx or r["hasHistory"] or r.get("input")):
+            continue
+        titles = [r["custom"], _session_clean(idx.get("customTitle")), r["ai"], _session_clean(idx.get("aiTitle"))] + [n for d, t, n, c in reg if not d]
+        names = list(dict.fromkeys(filter(None, titles + [n for d, t, n, c in reg if d])))
+        title = next(iter(names), "")
+        brief = next((v for v in (r["nativeSummary"], _session_clean(idx.get("summary"))) if v and v != title), "")
+        text_list = list(dict.fromkeys(v[:160] for v in (r["prompt"], r["latest"], r.get("input"), _session_dialog(idx.get("firstPrompt"))) if v and v != title))
+        reply = r.get("reply")
+        excerpt = "\n".join(text_list[:1] + ["Claude: " + reply[:160]]) if reply and reply != title and reply[:160] not in text_list else " · ".join(text_list[:2])
+        idx_count = idx.get("messageCount") if isinstance(idx, dict) else 0
+        has_conversation = bool(r["hasHistory"] and (r.get("hasConversation") or (
+            r.get("truncated") and ((isinstance(idx_count, (int, float)) and idx_count > 0) or bool(r.get("input"))))))
+        if not has_conversation:
+            continue
+        cwd = r["cwd"] or next((c for d, t, n, c in reg if c), "") or (idx.get("projectPath") if isinstance(idx, dict) else "") or r.get("inputCwd") or ""
+        result.append({
+            "id": r["id"],
+            "rev": rev,
+            "mtime": r["mtime"],
+            "summary": title,
+            "conversationSummary": brief,
+            "conversationExcerpt": excerpt,
+            "cwd": cwd,
+            "hasHistory": bool(r["hasHistory"]),
+            "hasConversation": True,
+            "usesFallbackName": not any(titles),
+        })
+    return {"sessions": result}
+
+
+def host_probe(req, cache=None):
+    """常驻宿主机控制通道的轻量探测：合并 version / confirm / ensure / inspect / list-commands / list-sessions，消除重复冷 SSH 握手。"""
     op = req.get("op")
     if op == "list-commands":
         return discover_commands(req.get("config"), req.get("project"))
+    if op == "list-sessions":
+        return list_sessions_on_host(req.get("config"), req.get("known"), cache=cache)
+    if op == "host-inspect":
+        runtime = req.get("runtime")
+        sid = str(req.get("sid") or "").lower()
+        if runtime not in ("managed", "native") or not _SESSION_UUID_RE.fullmatch(sid):
+            raise NativeOnly("无效的会话 UUID")
+        r = subprocess.run([SESSION_ENTRY_BIN, "inspect", runtime, sid], text=True, capture_output=True, timeout=8)
+        return {"returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+    if op == "host-ensure":
+        runtime = req.get("runtime")
+        sid = str(req.get("sid") or "").lower()
+        directory = str(req.get("directory") or "").strip()
+        if runtime not in ("managed", "native") or not _SESSION_UUID_RE.fullmatch(sid):
+            raise NativeOnly("无效的会话 UUID")
+        if not directory.startswith("/") or ".." in directory.split("/") or any(ord(c) < 32 or ord(c) == 127 for c in directory):
+            raise NativeOnly("无效的远端项目目录")
+        r = subprocess.run([SESSION_ENTRY_BIN, "ensure", runtime, sid, directory], text=True, capture_output=True, timeout=18)
+        return {"returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
     if op == "host-version":
         entry = Path(SESSION_ENTRY_BIN)
         if not entry.is_file() or not os.access(entry, os.X_OK):
@@ -3335,12 +3637,15 @@ def host_probe(req):
         if r.returncode != 0:
             raise NativeOnly((r.stderr or r.stdout or "无法校验远端共享会话协议版本").strip())
         supports_launch = False
+        supports_new = False
         try:
-            supports_launch = 'action == "launch"' in entry.read_text(encoding="utf-8", errors="ignore")
+            entry_text = entry.read_text(encoding="utf-8", errors="ignore")
+            supports_launch = 'action == "launch"' in entry_text
+            supports_new = 'action == "new"' in entry_text
         except OSError:
             pass
         defaults = _read_host_defaults(req.get("config"))
-        return {"version": r.stdout.strip(), "supportsLaunch": supports_launch, "defaults": defaults}
+        return {"version": r.stdout.strip(), "supportsLaunch": supports_launch, "supportsNew": supports_new, "defaults": defaults}
     if op == "host-confirm":
         runtime = req.get("runtime")
         sid = str(req.get("sid") or "").lower()
@@ -3354,16 +3659,22 @@ def host_probe(req):
             return {"confirmed": False}
         identity = None
         session = None
+        self_tty = ""
+        parsed_clients = []
         listed = subprocess.run(
-            ["tmux", "-L", "default", "list-clients", "-F", "#{client_pid}\t#{pid}:#{session_id}:#{session_created}\t#{session_name}"],
+            ["tmux", "-L", "default", "list-clients", "-F", "#{client_pid}\t#{pid}:#{session_id}:#{session_created}\t#{session_name}\t#{client_tty}"],
             text=True, capture_output=True, timeout=4,
         )
         if listed.returncode == 0:
             for row in listed.stdout.splitlines():
-                parts = row.split("\t", 2)
-                if len(parts) != 3:
+                parts = row.split("\t", 3)
+                if len(parts) < 3:
                     continue
-                pid, ident_val, name_val = parts
+                pid, ident_val, name_val = parts[0], parts[1], parts[2]
+                tty_val = parts[3] if len(parts) >= 4 else ""
+                parsed_clients.append((pid, ident_val, name_val, tty_val))
+                if identity is not None:
+                    continue
                 try:
                     ppid = (Path("/proc") / pid / "stat").read_text().rsplit(") ", 1)[1].split()[1]
                     pargs = (Path("/proc") / ppid / "cmdline").read_bytes().decode("utf-8", "replace").strip("\0").split("\0")
@@ -3374,10 +3685,32 @@ def host_probe(req):
                     ):
                         identity = ident_val
                         session = name_val
-                        break
+                        self_tty = tty_val
                 except OSError:
                     continue
-        return {"confirmed": True, **({"identity": identity, "session": session} if identity and session else {})}
+        detached_peers = 0
+        if req.get("detachPeers") is True and identity and session and self_tty:
+            for _, ident_val, name_val, tty_val in parsed_clients:
+                if ident_val != identity or name_val != session:
+                    continue
+                if not tty_val or tty_val == self_tty or not re.fullmatch(r"/dev/(?:pts/\d+|tty[\w/-]+)", tty_val):
+                    continue
+                try:
+                    dr = subprocess.run(
+                        ["tmux", "-L", "default", "detach-client", "-t", tty_val],
+                        text=True, capture_output=True, timeout=4,
+                    )
+                    if dr.returncode == 0:
+                        detached_peers += 1
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        reply = {"confirmed": True}
+        if identity and session:
+            reply["identity"] = identity
+            reply["session"] = session
+        if req.get("detachPeers") is True:
+            reply["detachedPeers"] = detached_peers
+        return reply
     raise NativeOnly("未知的宿主机探测请求")
 
 
@@ -3405,8 +3738,8 @@ def serve(stream=None, out=None):
             req = envelope.get("req") if isinstance(envelope.get("req"), dict) else envelope
             if not isinstance(req, dict):
                 raise NativeOnly("远端请求格式无效")
-            if req.get("op") in ("host-version", "host-confirm", "list-commands"):
-                data = host_probe(req)
+            if req.get("op") in ("host-version", "host-confirm", "list-commands", "list-sessions", "host-ensure", "host-inspect"):
+                data = host_probe(req, cache=cache)
                 ok = True
                 writer.write(json.dumps({"id": req_id, "ok": ok, "data": data}, ensure_ascii=False) + "\n")
                 writer.flush()

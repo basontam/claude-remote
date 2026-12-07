@@ -18,6 +18,7 @@ export interface TerminalPromptTab {
   label: string
   done: boolean
   active: boolean
+  isSubmit?: boolean
 }
 
 export interface TerminalInteractivePrompt {
@@ -30,6 +31,8 @@ export interface TerminalInteractivePrompt {
   title: string
   contextLines: string[]
   tabs?: TerminalPromptTab[]
+  activeTabIndex?: number
+  isSubmitTab?: boolean
   options: TerminalPromptOption[]
   selectedIndex: number
   multiSelect: boolean
@@ -42,10 +45,12 @@ export type PromptAction =
   | { type: 'select'; index: number }
   | { type: 'toggle'; index: number }
   | { type: 'text'; index: number; text: string }
-  | { type: 'submit' }
+  | { type: 'submit'; index?: number }
   | { type: 'cancel' }
   | { type: 'prevTab' }
   | { type: 'nextTab' }
+  | { type: 'gotoTab'; index: number }
+  | { type: 'skip' }
 
 export interface KeystrokeStep {
   data: string
@@ -58,11 +63,11 @@ const BOX_WRAP = /^\s*[│┃]\s?(.*?)\s?[│┃]\s*$/u
 const LEFT_QUOTE_BAR = /^\s*[│┃]\s?(.*)$/u
 const CJK_CHAR = /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef“”‘’]/u
 const INTERRUPT_OR_RUNNING = /(?:^|[·•|]\s*|\s{2,})(?:esc to interrupt|esc to cancel[^·•|]*\brunning\b|\? for shortcuts|←\/→ to adjust effort)(?:$|\s*[·•|])/i
-const ACTION_HINT = /(?:^|[·•|]\s*|\s{2,})(?:esc to (?:cancel|deny|close|go back|exit)|tab to amend|enter to (?:select|confirm|submit|continue)|space to (?:toggle|select)|↑\/↓ to (?:navigate|move|select)|ctrl-?g to edit|ctrl\+e to explain)(?:\s|$|[·•|])/i
+const ACTION_HINT = /(?:^|[·•|]\s*|\s{2,})(?:esc to (?:cancel|deny|close|go back|exit)|tab to (?:amend|switch|navigate)|tab\/arrow keys to navigate|←\/→ to (?:switch|navigate)|enter to (?:select|confirm|submit|continue)|space to (?:toggle|select)|↑\/↓ to (?:navigate|move|select)|ctrl-?g to edit|ctrl\+e to explain)(?:\s|$|[·•|])/i
 const CANCEL_HINT = /\besc to (?:cancel|deny|close|go back|exit)\b/i
 const APPROVAL_HINT = /\b(?:esc to deny|tab to amend|ctrl\+e to explain)\b/i
 const MULTI_HINT = /\bspace to (?:toggle|select)\b/i
-const NUMBERED_OPTION = /^(\s*)([❯›>])?\s*(\d{1,2})\.\s*(?:\[([ xX✓✔●]?)\]\s*|([☐☑✓✔])\s*)?(.+)$/u
+const NUMBERED_OPTION = /^(\s*)([❯›>])?\s*(\d{1,2})\.\s*(?:\[([ xX✓✔●]?)\]\s*|([☐☑✓✔])\s*)?(.*)$/u
 const CHECKBOX_OPTION = /^(\s*)([❯›>])?\s*(?:\[([ xX✓✔●]?)\]|([☐☑✓✔]))\s+(.+)$/u
 const CURSOR_OPTION = /^(\s*)([❯›>])\s+(.+)$/u
 const SHORT_ACTION_LABEL = /^(?:submit(?:\s+answers?)?|next|confirm|done|continue|cancel|back|skip|yes(?:,\s*[^.]{0,40})?|no(?:,\s*[^.]{0,40})?|chat about this|提交|下一步|确认|取消|跳过|返回)$/i
@@ -99,24 +104,160 @@ function parseCheckboxMark(bracket?: string, symbol?: string): boolean | undefin
   return undefined
 }
 
-function parseTabBar(line: string): TerminalPromptTab[] | undefined {
+interface AnsiCharStyle {
+  inverse: boolean
+  hasBg: boolean
+  bold: boolean
+  fg: string
+}
+
+function parseAnsiCharStyles(styled: string): { plain: string; styles: AnsiCharStyle[] } {
+  let plain = ''
+  const styles: AnsiCharStyle[] = []
+  let inverse = false
+  let hasBg = false
+  let bold = false
+  let fg = ''
+  const re = /\x1b\[([0-9;?]*)m/g
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(styled)) !== null) {
+    const chunk = styled.slice(last, m.index).replace(/\u00a0/g, ' ')
+    for (let i = 0; i < chunk.length; i++) {
+      plain += chunk[i]
+      styles.push({ inverse, hasBg, bold, fg })
+    }
+    const rawParams = m[1]
+    if (!rawParams) {
+      inverse = false
+      hasBg = false
+      bold = false
+      fg = ''
+    } else {
+      const nums = rawParams.split(';').map(s => Number(s))
+      for (let i = 0; i < nums.length; i++) {
+        const code = nums[i]
+        if (code === 0) {
+          inverse = false
+          hasBg = false
+          bold = false
+          fg = ''
+        } else if (code === 1) {
+          bold = true
+        } else if (code === 22) {
+          bold = false
+        } else if (code === 7) {
+          inverse = true
+        } else if (code === 27) {
+          inverse = false
+        } else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+          fg = String(code)
+        } else if (code === 39) {
+          fg = ''
+        } else if (code === 38) {
+          if (nums[i + 1] === 5 && i + 2 < nums.length) {
+            fg = `38;5;${nums[i + 2]}`
+            i += 2
+          } else if (nums[i + 1] === 2 && i + 4 < nums.length) {
+            fg = `38;2;${nums[i + 2]};${nums[i + 3]};${nums[i + 4]}`
+            i += 4
+          }
+        } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+          hasBg = true
+        } else if (code === 49) {
+          hasBg = false
+        } else if (code === 48) {
+          hasBg = true
+          if (nums[i + 1] === 5) i += 2
+          else if (nums[i + 1] === 2) i += 4
+        }
+      }
+    }
+    last = re.lastIndex
+  }
+  const tail = styled.slice(last).replace(/\u00a0/g, ' ')
+  for (let i = 0; i < tail.length; i++) {
+    plain += tail[i]
+    styles.push({ inverse, hasBg, bold, fg })
+  }
+  return { plain, styles }
+}
+
+function detectStyledActiveTab(tabs: TerminalPromptTab[], styledLine?: string): number {
+  if (!styledLine || !styledLine.includes('\x1b[')) return -1
+  const { plain, styles } = parseAnsiCharStyles(styledLine)
+  if (!plain || styles.length !== plain.length) return -1
+  const spans: Array<{ start: number; end: number }> = []
+  let cursor = 0
+  for (const tab of tabs) {
+    const idx = plain.indexOf(tab.label, cursor)
+    if (idx < 0) return -1
+    spans.push({ start: idx, end: idx + tab.label.length })
+    cursor = idx + tab.label.length
+  }
+  const highlighted: number[] = []
+  const styleKeys: string[] = []
+  for (let i = 0; i < spans.length; i++) {
+    const { start, end } = spans[i]
+    let invOrBg = false
+    const keyCounts = new Map<string, number>()
+    for (let pos = start; pos < end; pos++) {
+      if (/\s/.test(plain[pos])) continue
+      const st = styles[pos]
+      if (st.inverse || st.hasBg) invOrBg = true
+      const k = `${st.bold ? 'b' : ''}|${st.fg}`
+      keyCounts.set(k, (keyCounts.get(k) || 0) + 1)
+    }
+    if (invOrBg) highlighted.push(i)
+    let bestKey = ''
+    let bestCount = -1
+    for (const [k, cnt] of keyCounts) {
+      if (cnt > bestCount) {
+        bestKey = k
+        bestCount = cnt
+      }
+    }
+    styleKeys.push(bestKey)
+  }
+  if (highlighted.length === 1) return highlighted[0]
+  // 若无反色/背景色，检查是否有唯一一个非空样式（例如单独加粗或高亮前景色）的页签
+  const freq = new Map<string, number>()
+  for (const k of styleKeys) freq.set(k, (freq.get(k) || 0) + 1)
+  const uniqueStyled = styleKeys
+    .map((k, idx) => (k !== '|' && freq.get(k) === 1 ? idx : -1))
+    .filter(idx => idx >= 0)
+  if (uniqueStyled.length === 1) return uniqueStyled[0]
+  return -1
+}
+
+function parseTabBar(line: string, styledLine?: string): TerminalPromptTab[] | undefined {
   const stripped = line.replace(/^\s*[←◄]\s*/, '').replace(/\s*[→►]\s*$/, '').trim()
   if (!stripped) return undefined
-  const matches = [...stripped.matchAll(/(?:([☐☑✓✔])|\[([ xX✓✔])\])\s*([^☐☑✓✔\[\]]+?)(?=\s{2,}(?:[☐☑✓✔]|\[[ xX✓✔]\])|$)/gu)]
+  const matches = [...stripped.matchAll(/(?:([☐☑✓✔])|\[([ xX✓✔])\])\s*([^☐☑✓✔\[\]]+?)(?=\s+(?:[☐☑✓✔]|\[[ xX✓✔]\])|$)/gu)]
   if (matches.length < 2) return undefined
   const tabs: TerminalPromptTab[] = []
-  let activeAssigned = false
   for (const m of matches) {
     const label = m[3].trim()
     if (!label) continue
     const done = m[1] ? /[☑✓✔]/.test(m[1]) : /[xX✓✔]/.test(m[2] || '')
-    const isSubmitTab = /^submit$/i.test(label)
-    const active = !activeAssigned && !done && !isSubmitTab
-    if (active) activeAssigned = true
-    tabs.push({ label, done, active })
+    const isSubmit = /^submit$/i.test(label)
+    tabs.push({ label, done, active: false, ...(isSubmit ? { isSubmit: true } : {}) })
   }
   if (tabs.length < 2) return undefined
-  if (!activeAssigned) tabs[tabs.length - 1].active = true
+  const styledActive = detectStyledActiveTab(tabs, styledLine)
+  if (styledActive >= 0 && styledActive < tabs.length) {
+    tabs[styledActive].active = true
+  } else {
+    let activeAssigned = false
+    for (const tab of tabs) {
+      if (!tab.done && !tab.isSubmit) {
+        tab.active = true
+        activeAssigned = true
+        break
+      }
+    }
+    if (!activeAssigned) tabs[tabs.length - 1].active = true
+  }
   return tabs
 }
 
@@ -170,8 +311,12 @@ function buildIds(
  * 纯函数解析终端视口逻辑行中的 Claude Code / CLI 交互式询问、工具确认、计划确认与多选问卷。
  * 调用方在标准聊天输入框处于 idle / draft / busy 时应直接跳过，避免正文列表误判。
  */
-export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalInteractivePrompt | undefined {
+export function parseTerminalPromptLines(
+  rawLines: readonly string[],
+  rawStyledLines?: readonly string[],
+): TerminalInteractivePrompt | undefined {
   const lines = rawLines.map(line => stripBox(line).replace(/\u00a0/g, ' ').trimEnd())
+  const styledOffset = rawStyledLines && rawStyledLines.length === rawLines.length ? 0 : -1
   let end = lines.length - 1
   while (end >= 0 && !lines[end].trim()) end--
   if (end < 0) return undefined
@@ -334,7 +479,8 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
     return false
   }
 
-  for (let i = scanEnd; i >= Math.max(0, scanEnd - 40); i--) {
+  let sawTopOverflow = false
+  for (let i = scanEnd; i >= Math.max(0, scanEnd - 65); i--) {
     const raw = lines[i]
     const trimmed = raw.trim()
     if (!trimmed) {
@@ -350,6 +496,10 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
       }
       break
     }
+    if (SCROLL_OVERFLOW_LINE.test(raw)) {
+      if (parsedItems.length > 0) sawTopOverflow = true
+      continue
+    }
     if (RULE_LINE.test(raw)) {
       if (isIntraOptionRule(i)) continue
       break
@@ -361,7 +511,8 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
       const cursor = Boolean(numMatch[2])
       const num = Number(numMatch[3])
       const checked = parseCheckboxMark(numMatch[4], numMatch[5])
-      const label = numMatch[6].trim()
+      const rawLabel = numMatch[6].trim()
+      const label = rawLabel || (cursor ? 'Type something.' : '')
       if (label) {
         const item: RawParsedItem = { lineIndex: i, indent, cursor, number: num, checked, label, descriptions: [] }
         flushDescInto(item)
@@ -425,7 +576,7 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
     }
 
     // 缩进较深的行视为前一个选项的说明文字（从下往上扫，先暂存，遇到上方选项时挂上去）
-    if (leadingSpaces >= 3 && pendingDesc.length < 4) {
+    if (leadingSpaces >= 3 && pendingDesc.length < 10) {
       pendingDesc.push({ lineIndex: i, indent: leadingSpaces, text: trimmed })
       continue
     }
@@ -441,10 +592,10 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
   if (selectedIndices.length !== 1) return undefined
   const selectedIndex = selectedIndices[0]
 
-  // 校验编号连续性（防止误吞正文里不连续的编号列表）
+  // 校验编号连续性（防止误吞正文里不连续的编号列表；若顶部有滚动折叠提示允许从 >1 开始）
   if (sawNumbered) {
     const numbered = parsedItems.filter(it => it.number !== undefined)
-    if (numbered.length < 2 || numbered[0].number !== 1) return undefined
+    if (numbered.length < 2 || (!sawTopOverflow && numbered[0].number !== 1)) return undefined
     for (let i = 1; i < numbered.length; i++) {
       if (numbered[i].number !== numbered[i - 1].number! + 1) return undefined
     }
@@ -453,7 +604,10 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
   const multiSelect = sawCheckbox || MULTI_HINT.test(hintText)
   const options: TerminalPromptOption[] = parsedItems.map((item, idx) => {
     const freeText = isFreeTextOption(item.label)
-    const isSubmit = multiSelect && item.checked === undefined && SUBMIT_LABEL.test(item.label.trim())
+    const isSubmit = item.checked === undefined && (
+      (multiSelect && SUBMIT_LABEL.test(item.label.trim())) ||
+      /^(?:submit(?:\s+answers?)?|提交)$/i.test(item.label.trim())
+    )
     return {
       index: idx,
       ...(item.number !== undefined ? { number: item.number } : {}),
@@ -467,10 +621,10 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
   })
 
   // 4. 在选项块上方提取多题页签、问题标题与上下文摘要
-  const headerRaw: Array<{ text: string; quoted: boolean; breakBefore: boolean }> = []
+  const headerRaw: Array<{ lineIndex: number; text: string; quoted: boolean; breakBefore: boolean }> = []
   let blankRun = 0
   let sawBlank = false
-  for (let i = optionRegionTop - 1; i >= Math.max(0, optionRegionTop - 26); i--) {
+  for (let i = optionRegionTop - 1; i >= Math.max(0, optionRegionTop - 32); i--) {
     const raw = lines[i]
     const trimmed = raw.trim()
     if (RULE_LINE.test(raw)) break
@@ -490,12 +644,12 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
         continue
       }
       blankRun = 0
-      headerRaw.push({ text: inner, quoted: true, breakBefore: sawBlank })
+      headerRaw.push({ lineIndex: i, text: inner, quoted: true, breakBefore: sawBlank })
       sawBlank = false
       continue
     }
     blankRun = 0
-    headerRaw.push({ text: trimmed, quoted: false, breakBefore: sawBlank })
+    headerRaw.push({ lineIndex: i, text: trimmed, quoted: false, breakBefore: sawBlank })
     sawBlank = false
   }
   headerRaw.reverse()
@@ -506,7 +660,8 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
   for (let idx = 0; idx < headerRaw.length; idx++) {
     const entry = headerRaw[idx]
     if (!tabs && !entry.quoted) {
-      const parsedTabs = parseTabBar(entry.text)
+      const styledLine = styledOffset === 0 && rawStyledLines ? rawStyledLines[entry.lineIndex] : undefined
+      const parsedTabs = parseTabBar(entry.text, styledLine)
       if (parsedTabs) {
         tabs = parsedTabs
         prevQuoted = false
@@ -571,15 +726,23 @@ export function parseTerminalPromptLines(rawLines: readonly string[]): TerminalI
     badge = '终端选择'
   }
 
+  const activeTabIndex = tabs ? tabs.findIndex(t => t.active) : -1
+  const isSubmitTab = Boolean(
+    (activeTabIndex >= 0 && tabs?.[activeTabIndex]?.isSubmit) ||
+    /^(?:ready to submit|review your answers)/i.test(title.trim()) ||
+    options.some(o => /^submit\s+answers?$/i.test(o.label.trim())),
+  )
+
   const { id, signature } = buildIds(kind, title, tabs, options, contextLines, selectedIndex)
   return {
     id,
     signature,
     kind,
-    badge,
+    badge: isSubmitTab ? '确认提交' : badge,
     title,
     contextLines,
-    ...(tabs ? { tabs } : {}),
+    ...(tabs ? { tabs, activeTabIndex } : {}),
+    ...(isSubmitTab ? { isSubmitTab: true } : {}),
     options,
     selectedIndex,
     multiSelect,
@@ -601,21 +764,44 @@ export function readTerminalPrompt(
   const buf = term.buffer.active
 
   const logicalLines: string[] = []
+  const styledLines: string[] = []
   for (let i = 0; i < term.rows; i++) {
     const line = buf.getLine(buf.baseY + i)
     if (!line) {
       logicalLines.push('')
+      styledLines.push('')
       continue
     }
     const nextWrapped = i + 1 < term.rows && Boolean(buf.getLine(buf.baseY + i + 1)?.isWrapped)
     const text = line.translateToString(!nextWrapped)
+    // 合成最小 ANSI 样式标记（反色 / 背景色 / 粗体），让 parseTabBar 准确识别激活页签。
+    let styledRow = ''
+    let inHighlight = false
+    const colCount = Math.min(term.cols, line.length)
+    for (let c = 0; c < colCount; c++) {
+      const cell = line.getCell(c)
+      if (!cell) continue
+      const w = cell.getWidth()
+      if (w === 0) continue
+      const ch = cell.getChars() || ' '
+      const hl = Boolean(cell.isInverse() || cell.getBgColorMode() !== 0)
+      if (hl !== inHighlight) {
+        styledRow += hl ? '\x1b[7m' : '\x1b[27m'
+        inHighlight = hl
+      }
+      styledRow += ch
+    }
+    if (inHighlight) styledRow += '\x1b[27m'
+    if (!nextWrapped) styledRow = styledRow.trimEnd()
     if (line.isWrapped && logicalLines.length > 0) {
       logicalLines[logicalLines.length - 1] += text
+      styledLines[styledLines.length - 1] += styledRow
     } else {
       logicalLines.push(text)
+      styledLines.push(styledRow)
     }
   }
-  return parseTerminalPromptLines(logicalLines)
+  return parseTerminalPromptLines(logicalLines, styledLines)
 }
 
 function navigationSteps(from: number, to: number): KeystrokeStep[] {
@@ -625,12 +811,29 @@ function navigationSteps(from: number, to: number): KeystrokeStep[] {
   return Array.from({ length: Math.abs(delta) }, () => ({ data: key, delayMs: 22 }))
 }
 
+function stepOffFreeText(prompt: TerminalInteractivePrompt): KeystrokeStep[] {
+  const cur = prompt.options[prompt.selectedIndex]
+  if (!cur?.freeText) return []
+  let safe: TerminalPromptOption | undefined
+  let bestDist = Infinity
+  for (const opt of prompt.options) {
+    if (opt.freeText) continue
+    const dist = Math.abs(opt.index - prompt.selectedIndex)
+    if (dist < bestDist) {
+      bestDist = dist
+      safe = opt
+    }
+  }
+  if (!safe) return []
+  return navigationSteps(prompt.selectedIndex, safe.index)
+}
+
 /**
  * 生成发往远端 PTY 的精准按键序列，带步间延时防 Ink TUI 丢键。
  */
 export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action: PromptAction): KeystrokeStep[] {
   if (prompt.kind === 'confirm') {
-    if (action.type === 'cancel') return [{ data: 'n', delayMs: 0 }, { data: '\r', delayMs: 25 }]
+    if (action.type === 'cancel' || action.type === 'skip') return [{ data: 'n', delayMs: 0 }, { data: '\r', delayMs: 25 }]
     if (action.type === 'select') {
       const answer = action.index === 0 ? 'y' : 'n'
       return [{ data: answer, delayMs: 0 }, { data: '\r', delayMs: 25 }]
@@ -642,12 +845,37 @@ export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action:
     return [{ data: '\x1b', delayMs: 0 }]
   }
 
+  if (action.type === 'skip') {
+    const tabs = prompt.tabs
+    const activeIdx = prompt.activeTabIndex ?? (tabs ? tabs.findIndex(t => t.active) : -1)
+    if (tabs && tabs.length > 1 && activeIdx >= 0 && activeIdx < tabs.length - 1 && !prompt.isSubmitTab) {
+      return buildPromptKeystrokes(prompt, { type: 'nextTab' })
+    }
+    return [{ data: '\x1b', delayMs: 0 }]
+  }
+
   if (action.type === 'prevTab') {
-    return [{ data: '\x1b[D', delayMs: 0 }]
+    const off = stepOffFreeText(prompt)
+    return [...off, { data: '\x1b[D', delayMs: off.length > 0 ? 45 : 0 }]
   }
 
   if (action.type === 'nextTab') {
-    return [{ data: '\x1b[C', delayMs: 0 }]
+    const off = stepOffFreeText(prompt)
+    return [...off, { data: '\x1b[C', delayMs: off.length > 0 ? 45 : 0 }]
+  }
+
+  if (action.type === 'gotoTab') {
+    const tabs = prompt.tabs
+    if (!tabs || action.index < 0 || action.index >= tabs.length) return []
+    const from = prompt.activeTabIndex ?? tabs.findIndex(t => t.active)
+    if (from < 0 || from === action.index) return []
+    const off = stepOffFreeText(prompt)
+    const key = action.index > from ? '\x1b[C' : '\x1b[D'
+    const steps: KeystrokeStep[] = [...off]
+    for (let i = 0; i < Math.abs(action.index - from); i++) {
+      steps.push({ data: key, delayMs: steps.length > 0 ? 45 : 0 })
+    }
+    return steps
   }
 
   if (action.type === 'select') {
@@ -665,7 +893,13 @@ export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action:
   }
 
   if (action.type === 'submit') {
-    const submitOpt = prompt.options.find(o => o.isSubmit)
+    const explicit = action.index !== undefined && action.index >= 0 && action.index < prompt.options.length
+      ? prompt.options[action.index]
+      : undefined
+    const submitOpt =
+      explicit ||
+      prompt.options.find(o => o.isSubmit) ||
+      (prompt.isSubmitTab ? prompt.options.find(o => /^submit/i.test(o.label.trim())) || prompt.options[0] : undefined)
     if (submitOpt) {
       const steps = navigationSteps(prompt.selectedIndex, submitOpt.index)
       steps.push({ data: '\r', delayMs: steps.length > 0 ? 45 : 0 })

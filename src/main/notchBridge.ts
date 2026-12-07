@@ -8,7 +8,8 @@ import { revealWorkspaceWindow } from './tray'
 const STATUS_DIR = join(homedir(), 'Library', 'Application Support', 'ClaudeRemote')
 const STATUS_FILE = join(STATUS_DIR, 'notch-status.json')
 const FOCUS_FILE = join(STATUS_DIR, 'notch-focus.json')
-const FINISHED_TTL_MS = 22_000
+// 结束状态由灵动岛在用户鼠标首次触碰后即时消失，此处仅保留长时兜底上限避免孤儿常驻。
+const FINISHED_TTL_MS = 12 * 60 * 60 * 1000
 const HEARTBEAT_MS = 12_000
 
 const sessions = new Map<number, NotchSessionStatus>()
@@ -99,15 +100,15 @@ function flushStatus(force = false): void {
 }
 
 function scheduleTimers(list: NotchSessionStatus[]): void {
-  const hasWorking = list.some(s => s.phase !== 'finished' && s.phase !== 'idle')
+  const hasAnyActive = list.some(s => s.phase !== 'idle')
   const hasFinished = list.some(s => s.phase === 'finished')
 
-  if (hasWorking && !heartbeatTimer) {
+  if (hasAnyActive && !heartbeatTimer) {
     heartbeatTimer = setInterval(() => {
       if (disposed) return
       flushStatus(true)
     }, HEARTBEAT_MS)
-  } else if (!hasWorking && heartbeatTimer) {
+  } else if (!hasAnyActive && heartbeatTimer) {
     clearInterval(heartbeatTimer)
     heartbeatTimer = null
   }
@@ -177,6 +178,11 @@ function startFocusWatcher(getMainWindow: () => BrowserWindow | null): void {
       const win = getMainWindow()
       revealWorkspaceWindow(win)
       if (win && !win.isDestroyed() && typeof parsed.paneId === 'number' && parsed.paneId > 0) {
+        const existing = sessions.get(parsed.paneId)
+        if (existing?.phase === 'finished') {
+          sessions.delete(parsed.paneId)
+          flushStatus(true)
+        }
         win.webContents.send('ttmux:focus-pane', parsed.paneId)
       }
     } catch {}
@@ -210,11 +216,15 @@ export function updateNotchSession(raw: Partial<NotchSessionStatus>): void {
     prev.toolName === entry.toolName &&
     prev.toolTag === entry.toolTag &&
     prev.startedAtMs === entry.startedAtMs &&
+    prev.turnStartedAtMs === entry.turnStartedAtMs &&
     prev.stepCount === entry.stepCount &&
     prev.activeSubagents === entry.activeSubagents &&
     prev.isFocused === entry.isFocused
   )
-  sessions.set(entry.paneId, entry)
+  const stored = sameContent && prev && entry.phase === 'finished'
+    ? { ...entry, updatedAtMs: prev.updatedAtMs }
+    : entry
+  sessions.set(entry.paneId, stored)
   if (!sameContent || !prev || entry.updatedAtMs - prev.updatedAtMs >= 4000) {
     flushStatus(true)
   }

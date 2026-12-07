@@ -3,6 +3,7 @@ import type { SplitNode, PaneInfo } from '../App'
 import type { BallEventType } from '../../shared/notification'
 import TerminalPane from './TerminalPane'
 import BrowserPane from './BrowserPane'
+import Icon from './WorkbenchIcon'
 
 interface Props {
   sessionHeading?:string
@@ -58,10 +59,11 @@ export default function SplitContainer(props: Props) {
 
         <div className="flex-1 relative overflow-hidden">
           {pane.deferredRestore && pane.remote ? (
-            <button type="button" className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-term-bg text-text-muted hover:text-text-primary focus-visible:outline-accent"
-              onClick={e => { e.stopPropagation(); onFocus(pane.id) }} aria-label={`恢复 ${pane.remote.host} 的 ${pane.title || '远端会话'}`}>
-              <span className="text-sm">待恢复</span>
-              <span className="text-xs">点击连接 {pane.remote.host}</span>
+            <button type="button" className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-term-bg text-text-muted hover:text-text-primary focus-visible:outline-accent"
+              onClick={e => { e.stopPropagation(); onFocus(pane.id) }} aria-label={`重新连接 ${pane.remote.host} 的 ${pane.title || '远端会话'}`}>
+              <span className="inline-flex items-center justify-center w-9 h-9 rounded-full border border-border-subtle bg-sidebar-bg text-accent"><Icon name="reconnect"/></span>
+              <span className="text-sm font-medium">会话未连接</span>
+              <span className="text-xs opacity-80">点击重新连接 {pane.remote.host}</span>
             </button>
           ) : pane.type === 'terminal' ? (
             <TerminalPane

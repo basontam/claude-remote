@@ -10,7 +10,7 @@ import { homedir } from 'os'
 import { isAbsolute, join, parse, resolve } from 'path'
 import * as pty from 'node-pty'
 import { RemoteAttach, probe, sshExecutable, type FreshLaunchSpec } from './remoteAttach'
-import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved } from './conversation'
+import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved, onRemoteTurnEnded } from './conversation'
 import { discoverDirectory, setupRemoteFiles, warmFileWorker } from './remoteFiles'
 import { closeAllFileWorkers, closeFileWorkersByKey } from './remoteFileWorker'
 import { directoryReporter, managedDirectoryReporter, FileDirectories, manualOrigin, type FileOrigin } from './fileDiscovery'
@@ -25,9 +25,9 @@ import { startSocketServer, stopSocketServer, handleRendererResponse } from './s
 import { setupCustomCommandsIPC } from './customCommands'
 import { setupClaudeTeamsIPC } from './claudeTeams'
 import { createTray, destroyTray, revealWorkspaceWindow } from './tray'
-import { onVerifiedSessionContext, setupSessionControlsIPC, submitNativeSendNow } from './sessionControls'
-import { closeAllHostWorkers, closeControlWorker, probeHostCommands, probeHostConfirm, probeHostVersion, warmupHostSession } from './sessionControlWorker'
-import { bindManagedContext, receiveVerifiedContext, setupClaudeMonitorIPC, updateActiveSubagents } from './claudeMonitor'
+import { forceDetachPeers, onControlIdleObserved, onVerifiedSessionContext, setupSessionControlsIPC, submitNativeSendNow } from './sessionControls'
+import { closeAllHostWorkers, closeControlWorker, probeHostCommands, probeHostConfirm, probeHostEnsure, probeHostInspect, probeHostVersion, warmupHostSession } from './sessionControlWorker'
+import { bindManagedContext, receiveVerifiedContext, reconcileRemoteIdle, setupClaudeMonitorIPC, updateActiveSubagents } from './claudeMonitor'
 import { setupNotchBridgeIPC } from './notchBridge'
 import { quotaSample } from '../shared/sessionControls'
 import { setupVaultIPC } from './vault'
@@ -522,10 +522,14 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
       probe,
       protocol: 'v1',
       hostVersion: signal => probeHostVersion(target.host, hostConfigDir, signal),
+      hostEnsure: (runtime, sid, dir, signal) => probeHostEnsure(target.host, runtime, sid, dir, signal),
+      hostInspect: (runtime, sid, signal) => probeHostInspect(target.host, runtime, sid, signal),
       hostConfirm: (runtime, sid, token, signal) => probeHostConfirm(target.host, runtime, sid, token, signal),
     }, data => { feed(data); send('pty:data',data,client.status.clientToken) }, status => {
-      if (status.phase === 'connected') remember()
-      else { forgetDirectory(id); resetReporter(); closeControlWorker(client); clearRemoteApprovalsForPty(id) }
+      if (status.phase === 'connected') {
+        remember()
+        if (!client.peersDetachedOnConfirm) void forceDetachPeers(client)
+      } else { forgetDirectory(id); resetReporter(); closeControlWorker(client); clearRemoteApprovalsForPty(id) }
       send('remote:status',status)
       if(id===activeQuotaPty)getFloatingBallWindow()?.webContents.send('ball:quotaTarget',id)
     }, options.cols,options.rows,options.ticket,options.ensureDirectory,options.freshLaunch)
@@ -696,6 +700,8 @@ ipcMain.handle('pty:isRemoteLaunched', async (_event, id: number) => {
 
 setupFileSystemIPC()
 onActiveSubagentsChanged(updateActiveSubagents)
+onRemoteTurnEnded(reconcileRemoteIdle)
+onControlIdleObserved(reconcileRemoteIdle)
 onSessionCwdObserved((client, cwd) => {
   if (client.status.phase !== 'connected' || !client.target.identity) return
   for (const [id, entry] of remotes) {
@@ -739,9 +745,14 @@ setupRemoteFiles(async (id,key) => {
   const view = await locateDirectory(id)
   if (!view || view.key !== key) throw Error('远端目录已切换或尚未接回')
   return directories.client(id,key)
-},requireWorkspaceWindow)
+},requireWorkspaceWindow,() => loadConfig().claudeWorkspacePath)
 ipcMain.handle('remote:status', (e,id:number) => {requireWorkspaceWindow(e); return remotes.get(id)?.status})
 ipcMain.handle('remote:retry', (e,id:number) => {requireWorkspaceWindow(e); remotes.get(id)?.request(true)})
+ipcMain.handle('remote:detach-peers', (e,id:number) => {
+  requireWorkspaceWindow(e)
+  const client = remotes.get(id)
+  return client ? forceDetachPeers(client) : Promise.resolve({ detached: 0, reason: '远端连接尚未就绪' })
+})
 ipcMain.handle('remote:continue', (e,id:number,hostDirectory?:string) => {requireWorkspaceWindow(e); remotes.get(id)?.requestContinue(hostDirectory)})
 ipcMain.handle('remote:reclaim', (e,id:number,expectedPid:number,hostDirectory?:string) => {
   requireWorkspaceWindow(e)
@@ -767,7 +778,7 @@ ipcMain.handle('remote:prepare-new-session', async (e, host: string) => {
   const configDir = loadConfig().claudeConfigDirs?.[host]
   const caps = await warmupHostSession(host, configDir)
   if (caps?.version && caps.version !== '1') throw Error('远端共享会话协议版本不兼容')
-  return { directLaunch: caps?.supportsLaunch === true, initialControls: caps?.defaults }
+  return { directLaunch: caps?.supportsLaunch === true || caps?.supportsNew === true, initialControls: caps?.defaults }
 })
 ipcMain.handle('remote:commands', async (e, host: string, projectDir?: string, force?: boolean) => {
   requireWorkspaceWindow(e)
@@ -818,7 +829,9 @@ app.once('will-quit', closeAllHostWorkers)
 // V6-2：终端滚动缓冲的落盘/读取 IPC
 setupSessionBufferIPC()
 setupSmartPaste()
-setupConfigIPC(applyBallSettingsFromConfig)
+setupConfigIPC(applyBallSettingsFromConfig, (saved) => {
+  if ('claudeWorkspacePath' in saved || 'claudeWorkspaceScope' in saved) refreshAllowedRoots()
+})
 setupCustomCommandsIPC()
 setupClaudeTeamsIPC()
 setupClaudeMonitorIPC()

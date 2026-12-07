@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { sampleClaudeOrbitDots } from '../src/renderer/components/ClaudeOrbitSpinner'
+import { ANTIGRAVITY_DOTS } from '../src/renderer/components/AntigravityWorkingSpinner'
 import { rememberAndGetPriorTokens } from '../src/main/sessionControls'
 
 describe('Claude 3-dot orbital spinner choreography', () => {
@@ -25,6 +26,16 @@ describe('Claude 3-dot orbital spinner choreography', () => {
       expect(d.opacity).toBeLessThanOrEqual(1.01)
     }
   })
+
+  it('defines 4 symmetric Antigravity spinning dots with trailing opacity cadence', () => {
+    expect(ANTIGRAVITY_DOTS).toHaveLength(4)
+    for (let i = 0; i < 4; i++) {
+      const dx = ANTIGRAVITY_DOTS[i].cx - 8
+      const dy = ANTIGRAVITY_DOTS[i].cy - 8
+      expect(Math.hypot(dx, dy)).toBeCloseTo(4.8, 3)
+      if (i > 0) expect(ANTIGRAVITY_DOTS[i].opacity).toBeLessThan(ANTIGRAVITY_DOTS[i - 1].opacity)
+    }
+  })
 })
 
 describe('Mac priorTokens & control parity guards', () => {
@@ -42,11 +53,15 @@ describe('Mac priorTokens & control parity guards', () => {
 
   it('guards idle main session against stale non-approval hooks and retries transient uncertain in remoteAttach', () => {
     const sc = readFileSync(resolve('src/main/sessionControls.ts'), 'utf8')
-    expect(sc).toContain("hook.kind === 'approval' || !(view.phase === 'idle' && view.nativeInput === 'idle')")
+    expect(sc).toContain("hook.kind === 'approval' || !(view.phase === 'menu' || (view.phase === 'idle' && view.nativeInput === 'idle'))")
     expect(sc).toContain('priorTokens: priors')
     const ra = readFileSync(resolve('src/main/remoteAttach.ts'), 'utf8')
     expect(ra).toContain('inspectSession')
     expect(ra).toContain('report.instances[0].canonical === true')
+    const cp = readFileSync(resolve('src/renderer/components/ConversationPane.tsx'), 'utf8')
+    const app = readFileSync(resolve('src/renderer/App.tsx'), 'utf8')
+    expect(cp).toContain("new CustomEvent('ttmux:pane-activity'")
+    expect(app).toContain("window.addEventListener('ttmux:pane-activity'")
   })
 })
 

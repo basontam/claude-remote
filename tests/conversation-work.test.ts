@@ -250,8 +250,9 @@ describe('ConversationTurn 折叠渲染行为', () => {
       totalTokens: 74700,
     })
     const formatted = formatTurnStats(stats!, Date.parse('2026-12-03T14:01:00.000Z'))
-    expect(formatted).toContain('完成')
-    expect(formatted).toContain('用时 42 秒')
+    expect(formatted).toMatch(/\d{2}:\d{2}/)
+    expect(formatted).not.toContain('完成')
+    expect(formatted).not.toContain('用时')
     expect(formatted).toContain('消耗 74.7k tokens')
   })
 

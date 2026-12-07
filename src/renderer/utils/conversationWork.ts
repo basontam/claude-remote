@@ -443,26 +443,9 @@ export function formatTurnStats(stats: TurnStats, now = Date.now()): string {
     const hm = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
     parts.push(
       sameDay
-        ? `${hm} 完成`
-        : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm} 完成`,
+        ? hm
+        : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`,
     )
-  }
-  if (stats.durationMs > 0) {
-    if (stats.durationMs < 1000) {
-      parts.push('用时 < 1 秒')
-    } else {
-      const totalSec = Math.round(stats.durationMs / 1000)
-      if (totalSec < 60) parts.push(`用时 ${totalSec} 秒`)
-      else if (totalSec < 3600) {
-        const m = Math.floor(totalSec / 60)
-        const s = totalSec % 60
-        parts.push(s > 0 ? `用时 ${m} 分 ${s} 秒` : `用时 ${m} 分钟`)
-      } else {
-        const h = Math.floor(totalSec / 3600)
-        const m = Math.floor((totalSec % 3600) / 60)
-        parts.push(m > 0 ? `用时 ${h} 小时 ${m} 分` : `用时 ${h} 小时`)
-      }
-    }
   }
   if (stats.totalTokens > 0) {
     const tok =

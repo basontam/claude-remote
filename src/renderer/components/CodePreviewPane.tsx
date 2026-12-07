@@ -14,6 +14,7 @@ interface Props {
   embedded?: boolean
   fullscreen?: boolean
   filePath: string
+  copyPath?: string
   initialContent?: string
   initialTooLarge?: boolean
   toolbarStart?: React.ReactNode
@@ -100,6 +101,7 @@ function renderLineTokens(
 
 export default function CodePreviewPane({
   filePath,
+  copyPath,
   embedded,
   fullscreen,
   line: targetLine,
@@ -315,11 +317,6 @@ export default function CodePreviewPane({
             </span>
           )}
           {toolbarStart}
-          <span className="fp-badge fp-badge-lang">{langLabel}</span>
-          <span className="fp-badge fp-badge-ro" title="只读查看模式，不支持修改文件">
-            <Icon name="lock" />
-            只读
-          </span>
         </div>
 
         <div className="fp-toolbar-group">
@@ -389,7 +386,8 @@ export default function CodePreviewPane({
             换行
           </button>
 
-          {!loading && !error && rawContent && <CopyText value={rawContent} label="复制" />}
+          {copyPath && <CopyText value={copyPath} label="复制路径" />}
+          {!loading && !error && rawContent && <CopyText value={rawContent} label="复制原文" />}
 
           {onToggleFullscreen && (
             <button
@@ -467,7 +465,6 @@ export default function CodePreviewPane({
       {/* 底部 IDE 状态栏 */}
       <div className="fp-status">
         <div className="fp-status-group">
-          <span>只读</span>
           <span>{langLabel}</span>
           <span>{lines.length} 行</span>
           <span>{formatBytes(byteSize)}</span>
