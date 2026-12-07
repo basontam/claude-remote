@@ -49,6 +49,23 @@ describe('resolveClientForRoot 受管跨项目边界校验', () => {
       '路径无效或超出远端目录范围',
     )
   })
+
+  it('允许打开主进程设置中显式绑定的 Claude 工作区路径，并继续拦截其他未授权路径', () => {
+    const client = makeClient('/opt/claude-code/workspace/claude/project_alpha')
+    const bound = resolveClientForRoot(client, '/workspace/claude', '/workspace/claude')
+    expect(bound.target.root).toBe('/opt/claude-code/workspace/claude')
+
+    const nested = resolveClientForRoot(
+      client,
+      '/workspace/claude/team/subproj',
+      '/opt/claude-code/workspace/claude/team/subproj/',
+    )
+    expect(nested.target.root).toBe('/opt/claude-code/workspace/claude/team/subproj')
+
+    expect(() => resolveClientForRoot(client, '/etc', '/workspace/claude')).toThrow('路径无效或超出远端目录范围')
+    expect(() => resolveClientForRoot(client, '/workspace/claude/..', '/workspace/claude/..')).toThrow('路径无效或超出远端目录范围')
+    expect(() => resolveClientForRoot(client, '/', '/')).toThrow('路径无效或超出远端目录范围')
+  })
 })
 
 // PATH contains a private SSH stub which executes ONLY the bundled read helper on this machine.

@@ -601,6 +601,12 @@ export function useSessionControls(
         localInputRef.current = snap
         setLocalInput({ key, at: now, input: snap })
       }
+      const localPhase =
+        snap?.nativeInput === 'idle' || snap?.nativeInput === 'busy'
+          ? snap.nativeInput
+          : !snap && native?.phase === 'idle' && now - nativeAt < 12000
+            ? 'idle'
+            : undefined
       if (
         queueRequestId !== undefined &&
         !lock.current &&
@@ -609,8 +615,8 @@ export function useSessionControls(
         native?.generation &&
         native.exclusive &&
         !inputBlocked &&
-        (snap?.nativeInput === 'idle' || snap?.nativeInput === 'busy') &&
-        snap.nativeInput === current.current.phase
+        localPhase &&
+        localPhase === current.current.phase
       ) {
         const candidate: QueueIdleReceipt = {
           connection: target!.token,
@@ -619,10 +625,10 @@ export function useSessionControls(
           requestedAt: now,
           sampledAt: now,
           expiresAt: now + queueIdleLifetime,
-          nativeInput: snap.nativeInput,
+          nativeInput: localPhase,
           localDirect: true,
-          ...(snap.nativeInput === 'busy'
-            ? { sendNow: !snap.queuedOnScreen, sendNowHint: snap.sendNowHint }
+          ...(localPhase === 'busy'
+            ? { sendNow: !snap?.queuedOnScreen, sendNowHint: snap?.sendNowHint }
             : {}),
         }
         if (now > receiptObstruction(candidate)) {

@@ -17,6 +17,18 @@ function mountRelative(raw:string,root:string){
     /^\/(?:opt\/claude-code\/)?workspace(?:\/claude(?:\/|$)|\/?$)/.test(root)
 }
 
+function mentionedProjectFromMountPath(root:string,relPath:string):{root:string;path:string}|null{
+  const normRoot=root.replace(/^\/workspace(?=\/|$)/,'/opt/claude-code/workspace').replace(/\/+$/,'')
+  const parts=relPath.split('/').filter(Boolean)
+  if(normRoot==='/opt/claude-code/workspace' && parts[0]==='claude' && parts.length>=3){
+    return {root:`/opt/claude-code/workspace/claude/${parts[1]}`,path:parts.slice(2).join('/')}
+  }
+  if(normRoot==='/opt/claude-code/workspace/claude' && parts.length>=2){
+    return {root:`/opt/claude-code/workspace/claude/${parts[0]}`,path:parts.slice(1).join('/')}
+  }
+  return null
+}
+
 // 当绑定暂时只提供挂载总目录时，搜索范围由精确引用中的项目段决定。
 export function projectQueryPath(root:string,path:string,name:string){
   const mount=root.replace(/^\/workspace(?=\/|$)/,'/opt/claude-code/workspace').replace(/\/+$/,'')
@@ -167,9 +179,43 @@ export async function locateDelivery<T>(reference:DeliveryReference,inspect:(pat
 const parser=unified().use(remarkParse).use(gfm)
 const pathToken=/(?<![\p{L}\p{N}_./\\:@%&~-])(?:\/{1,2}|\.{1,2}\/)?[\p{L}\p{N}_.@&+-]+(?:\/[\p{L}\p{N}_.@&+-]+)*\/?(?:(?::|#L)[1-9]\d*(?::\d+)?)?/gu
 const looksLikePath=(value:string)=>value.includes('/') || /\.[\w]+(?:(?::|#L)\d+(?::\d+)?)?$/.test(value)
+const WORKSPACE_EMBED_RE=/(?:\/opt\/claude-code)?\/workspace(?=\/|$)/
+const CJK_PROSE_PREFIX_RE=/^([\p{Script=Han}]+[为到见看在把将给用从于的和与及了是即])([A-Za-z0-9][A-Za-z0-9_.@+-]*(?:\/[\p{L}\p{N}_.@&+-]+)*\/?(?:(?::|#L)[1-9]\d*(?::\d+)?)?)$/u
+
+function trimEmbeddedProsePrefix(raw:string,turnToolNames?:Set<string>):{offset:number;raw:string}{
+  // 1. 中文紧跟容器绝对路径（如「存为/workspace/claude/.../a.md」）时剥离前缀正文。
+  if(!raw.startsWith('/')){
+    const wsMatch=WORKSPACE_EMBED_RE.exec(raw)
+    if(wsMatch && wsMatch.index>0){
+      return {offset:wsMatch.index,raw:raw.slice(wsMatch.index)}
+    }
+  }
+  // 2. 若整段以中文正文连接 ASCII 路径/文件名，且命中常见介词/动词尾字或同轮工具文件名，则剥离中文正文。
+  if(!raw.startsWith('/')){
+    if(turnToolNames?.size){
+      const m=/^([\p{Script=Han}]+)([A-Za-z0-9_][\w.-]*\.[A-Za-z0-9]+(?:(?::|#L)[1-9]\d*(?::\d+)?)?)$/u.exec(raw)
+      if(m){
+        const cleanBase=m[2].replace(/(?::|#L)\d+(?::\d+)?$/,'')
+        if(turnToolNames.has(cleanBase))return {offset:m[1].length,raw:m[2]}
+      }
+    }
+    const pm=CJK_PROSE_PREFIX_RE.exec(raw)
+    if(pm && looksLikePath(pm[2])){
+      return {offset:pm[1].length,raw:pm[2]}
+    }
+  }
+  return {offset:0,raw}
+}
 
 // 只处理 Markdown 的文字、行内代码和链接，保留围栏代码、转义和原始显示文本。
-export function deliveryMessage(value:string,cwd:string,root:string) {
+export function deliveryMessage(value:string,cwd:string,root:string,turnToolRefs?:Reference[]) {
+  const turnToolNames=new Set<string>()
+  if(turnToolRefs?.length){
+    for(const tr of turnToolRefs){
+      const base=tr.path.split('/').filter(Boolean).pop()
+      if(base)turnToolNames.add(base)
+    }
+  }
   const refs=new Map<string,DeliveryReference>()
   const base=deliveryReference('.',cwd,root)
   const renderCwd=[root.replace(/\/+$/,''),base?.path].filter(Boolean).join('/')
@@ -178,6 +224,8 @@ export function deliveryMessage(value:string,cwd:string,root:string) {
   const siblingMentions:{root:string;dir?:string}[]=[]
   const seenMentions=new Set<string>()
   const relativeRaws=new Map<string,string[]>()
+  const relativeDirs:string[]=[]
+  const seenRelDirs=new Set<string>()
   const recordSibling=(sibRoot:string,sibPath:string)=>{
     if(!seenMentions.has(sibRoot)){seenMentions.add(sibRoot);siblingMentions.push({root:sibRoot})}
     const slash=sibPath.lastIndexOf('/')
@@ -196,6 +244,8 @@ export function deliveryMessage(value:string,cwd:string,root:string) {
         const prior=refs.get(key)
         refs.set(key,{...ref,spelling:prior?.spelling||raw})
       }else{
+        const mountProj=mentionedProjectFromMountPath(root,ref.path)
+        if(mountProj)recordSibling(mountProj.root,mountProj.path)
         let alternatives=overlappingPaths(raw,cwd,root,ref.path)
         const prior=refs.get(key)
         // 同一条消息也可能显式引用精确绝对路径，保留各写法都允许的候选。
@@ -204,6 +254,13 @@ export function deliveryMessage(value:string,cwd:string,root:string) {
           const list=relativeRaws.get(key)??[]
           if(!list.includes(raw))list.push(raw)
           relativeRaws.set(key,list)
+          if(raw.endsWith('/')){
+            const cleanedDir=raw.replace(/^\.\//,'').replace(/\/+$/,'')
+            if(cleanedDir && !cleanedDir.split('/').includes('..') && !seenRelDirs.has(cleanedDir)){
+              seenRelDirs.add(cleanedDir)
+              relativeDirs.push(cleanedDir)
+            }
+          }
         }
         const spelling=mountRelative(raw,root)?raw:prior?.spelling
         refs.set(key,alternatives.length?{...ref,alternatives,spelling:spelling||raw}:spelling?{...ref,spelling}:ref)
@@ -256,44 +313,108 @@ export function deliveryMessage(value:string,cwd:string,root:string) {
     }
     if(node.type==='text'){
       const source=value.slice(start,end)
-      // 裸写的含空格 HTML 仅在整段是文件名，或有引号标明边界时处理。
-      const spaced=/^(?:[./\p{L}\p{N}_@&+-]+ )+[./\p{L}\p{N}_@&+ -]+\.html?$/iu
+      // 裸写的含空格交付文件名（如带引号的报告/脚本/图片/网页）在引号标明边界或整段为文件名时自动链接。
+      const spaced=/^(?:[./\p{L}\p{N}_@&+-]+ )+[./\p{L}\p{N}_@&+ -]+\.(?:html?|md|markdown|pdf|docx?|xlsx?|pptx?|csv|tsv|png|jpe?g|webp|svg|py|tsx?|jsx?|json|txt)$/iu
       const spans=[...source.matchAll(/["'“‘]([^"'“”‘’\r\n]+)["'”’]/gu)]
         .filter(m=>spaced.test(m[1])).map(m=>({start:m.index!+1,raw:m[1]}))
       if(spaced.test(source.trim()))spans.push({start:source.indexOf(source.trim()),raw:source.trim()})
       const localEdits=spans.map(({start:offset,raw})=>({start:start+offset,end:start+offset+raw.length,text:'['+label(raw)+']('+link(add(raw))+')'}))
       for(const match of source.matchAll(pathToken)){
         if(spans.some(span=>match.index!>=span.start && match.index!<span.start+span.raw.length))continue
-        const raw=match[0].replace(/\.+$/,'')
+        const stripped=match[0].replace(/\.+$/,'')
+        const trimmed=trimEmbeddedProsePrefix(stripped,turnToolNames)
+        const raw=trimmed.raw
+        const tokenStart=match.index!+trimmed.offset
         if(!looksLikePath(raw))continue
-        const suffix=source[match.index!+raw.length],percent=suffix==='%'||suffix==='％'
+        const suffix=source[tokenStart+raw.length],percent=suffix==='%'||suffix==='％'
         if(implicitValue(percent?raw+'%':raw))continue
         const ref=add(raw)
         if(!ref)continue
-        localEdits.push({start:start+match.index!,end:start+match.index!+raw.length,text:'['+raw+']('+link(ref)+')'})
+        localEdits.push({start:start+tokenStart,end:start+tokenStart+raw.length,text:'['+raw+']('+link(ref)+')'})
       }
       edits.push(...localEdits.sort((a,b)=>a.start-b.start))
     }else if('children' in node)node.children.forEach(visit)
   }
   visit(parser.parse(value))
-  if(siblingMentions.length){
+  // 将同轮次工具已真实读写过的路径补充为候选目录/精确文件，确保回复中只写裸文件名（如 mc_stoploss.py）时也能直达。
+  if(turnToolRefs?.length){
+    for(const toolRef of turnToolRefs){
+      if(!toolRef.path)continue
+      if(toolRef.root){
+        recordSibling(toolRef.root,toolRef.path)
+      }else{
+        const mountProj=mentionedProjectFromMountPath(root,toolRef.path)
+        if(mountProj)recordSibling(mountProj.root,mountProj.path)
+        const slash=toolRef.path.lastIndexOf('/')
+        if(slash>0){
+          const dir=toolRef.path.slice(0,slash)
+          if(dir && !dir.split('/').includes('..') && !seenRelDirs.has(dir)){
+            seenRelDirs.add(dir)
+            relativeDirs.push(dir)
+          }
+        }
+      }
+    }
+  }
+  if(siblingMentions.length || relativeDirs.length || turnToolRefs?.length){
     for(const [key,raws] of relativeRaws){
       const item=refs.get(key)
-      if(!item||item.root)continue
+      if(!item||item.root||mentionedProjectFromMountPath(root,item.path))continue
+      const extraAlts=[...(item.alternatives??[])]
       const siblingCandidates:DeliveryChoice[]=[]
       const seen=new Set<string>()
+      const pushSibling=(sibRoot:string,path:string)=>{
+        const ck=sibRoot+'\0'+path
+        if(seen.has(ck))return
+        seen.add(ck)
+        siblingCandidates.push({root:sibRoot,path})
+      }
       for(const raw of raws){
+        const isBareFile=!raw.includes('/') && !raw.endsWith('/')
+        // 若同轮次工具已直接读写过同名文件，优先关联其精确路径。
+        if(turnToolRefs?.length){
+          const cleanRaw=raw.replace(/^\.\//,'').replace(/\/+$/,'').replace(/(?::|#L)\d+(?::\d+)?$/,'')
+          for(const toolRef of turnToolRefs){
+            if(!toolRef.path)continue
+            const matched=isBareFile
+              ? toolRef.path.split('/').at(-1)===cleanRaw
+              : toolRef.path===cleanRaw || toolRef.path.endsWith('/'+cleanRaw)
+            if(!matched)continue
+            if(toolRef.root){
+              pushSibling(toolRef.root,toolRef.path)
+            }else if(toolRef.path!==item.path && !extraAlts.includes(toolRef.path)){
+              extraAlts.push(toolRef.path)
+            }
+          }
+        }
+        // 同条消息中明确提到了相对子目录（如 `02_工作底稿/测算/`）时，将裸文件名优先拼入该子目录候选。
+        if(isBareFile && relativeDirs.length){
+          for(const relDir of relativeDirs){
+            const joined=`${relDir}/${raw}`
+            const localCand=deliveryReference(joined,cwd,root)
+            if(localCand && !localCand.root && localCand.path && localCand.path!==item.path && !extraAlts.includes(localCand.path)){
+              extraAlts.push(localCand.path)
+            }
+            for(const mention of siblingMentions){
+              if(mention.dir)continue
+              const sibCand=resolveReference(joined,mention.root,mention.root)
+              if(sibCand?.path)pushSibling(mention.root,sibCand.path)
+            }
+          }
+        }
         for(const mention of siblingMentions){
           const baseDir=mention.dir?mention.root+'/'+mention.dir:mention.root
           const candidate=resolveReference(raw,baseDir,mention.root)
-          if(!candidate)continue
-          const ck=mention.root+'\0'+candidate.path
-          if(seen.has(ck))continue
-          seen.add(ck)
-          siblingCandidates.push({root:mention.root,path:candidate.path})
+          if(candidate?.path)pushSibling(mention.root,candidate.path)
         }
       }
-      if(siblingCandidates.length)refs.set(key,{...item,siblingCandidates})
+      if(extraAlts.length || siblingCandidates.length){
+        refs.set(key,{
+          ...item,
+          ...(extraAlts.length?{alternatives:extraAlts}:{}),
+          ...(siblingCandidates.length?{siblingCandidates}:{}),
+        })
+      }
     }
   }
   const chunks:string[]=[]

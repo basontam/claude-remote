@@ -134,4 +134,49 @@ describe('工作区任务恢复', () => {
   it('不存在的 pane 不写入不完整快照', () => {
     expect(() => serializeWorkspaceSession([workspace()], new Map(), 7)).toThrow('不存在的终端')
   })
+
+  it('仅将关闭前当前活跃工作区的活跃 pane 标记为 active，其余均标为 idle 并在重启时延迟恢复', () => {
+    const wsActive: Workspace = {
+      id: 10,
+      uuid: 'ws-active',
+      name: '主会话',
+      cwd: '/workspace/demo',
+      splits: { type: 'leaf', paneId: 101 },
+      activePaneId: 101,
+    }
+    const wsIdle: Workspace = {
+      id: 11,
+      uuid: 'ws-idle',
+      name: '历史会话',
+      cwd: '/workspace/other',
+      splits: { type: 'leaf', paneId: 102 },
+      activePaneId: 102,
+    }
+    const remotePaneA: PaneInfo = {
+      id: 101,
+      type: 'terminal',
+      title: 'A',
+      cwd: '/workspace/demo',
+      bufferKey: 'buf-a',
+      remote: { host: 'dev-host', session: 'sess-a', directory: '/workspace/demo' },
+    }
+    const remotePaneB: PaneInfo = {
+      id: 102,
+      type: 'terminal',
+      title: 'B',
+      cwd: '/workspace/other',
+      bufferKey: 'buf-b',
+      remote: { host: 'dev-host', session: 'sess-b', directory: '/workspace/other' },
+    }
+
+    const saved = serializeWorkspaceSession([wsActive, wsIdle], new Map([[101, remotePaneA], [102, remotePaneB]]), wsActive.id)
+    expect(saved.workspaces[0].panes?.[0].state).toBe('active')
+    expect(saved.workspaces[1].panes?.[0].state).toBe('idle')
+
+    let nextId = 300
+    const restoredActive = restoreWorkspacePanes(saved.workspaces[0], wsActive, () => ++nextId, true)
+    const restoredIdle = restoreWorkspacePanes(saved.workspaces[1], wsIdle, () => ++nextId, false)
+    expect(restoredActive[0].deferredRestore).toBeFalsy()
+    expect(restoredIdle[0].deferredRestore).toBe(true)
+  })
 })

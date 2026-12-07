@@ -6,6 +6,7 @@ import { homedir } from 'os'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { loadSession } from './session'
+import { loadConfig } from './config'
 
 const executeFile = promisify(execFile)
 const gitJobs = new Map<string, Promise<string>>()
@@ -73,6 +74,22 @@ export function refreshAllowedRoots(): void {
     }
   } catch {
     // session 读取失败不应导致白名单为空而全盘拒绝
+  }
+
+  try {
+    const cfg = loadConfig()
+    const bound = (cfg.claudeWorkspacePath || '').trim()
+    if (
+      bound &&
+      cfg.claudeWorkspaceScope !== 'remote' &&
+      isAbsolute(bound) &&
+      dirname(bound) !== bound &&
+      !/^\/(?:workspace|opt\/claude-code\/workspace)(?:\/|$)/.test(bound)
+    ) {
+      roots.add(normalizeRoot(bound))
+    }
+  } catch {
+    // 配置读取失败不影响白名单初始化
   }
 
   for (const r of runtimeGrantedRoots) roots.add(r)

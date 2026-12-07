@@ -95,6 +95,7 @@ interface PaneMonitor {
   usageHistory: UsageSnapshot[]  // 时序快照，最近 200 个数据点
   source: 'local' | 'remote'
   lastIngest: number             // 远端：最后一次收到 OSC 回传的时间
+  lastWorkIngest: number         // 远端：最后一次收到工作类 OSC hook（prompt/pre_tool/post_tool/approval）的时间
   relayEvent?: { ts:number; frames:Set<string> }
 }
 
@@ -120,6 +121,37 @@ export function updateActiveSubagents(client: RemoteAttach, count: number) {
   }
 }
 
+export function reconcileRemoteIdle(client: RemoteAttach, observedAt: number) {
+  if (client.status.phase !== 'connected') return
+  for (const [paneId, binding] of managedPanes) {
+    if (binding.client !== client) continue
+    const m = monitors.get(paneId)
+    if (!m || m.source !== 'remote') return
+    const busyControl = m.state.remoteControl?.phase === 'busy' || m.state.remoteControl?.phase === 'approval'
+    if (!m.state.isWorking && !m.state.currentTool && !busyControl) return
+    // 只有当空闲观测发起于最近一次工作类 OSC 之后，才判定当前工作状态已过时，避免清除刚启动的新回合。
+    if (m.lastWorkIngest > observedAt) return
+    const now = Date.now()
+    const nextRemoteControl = m.state.remoteControl && busyControl
+      ? {
+          ...m.state.remoteControl,
+          phase: 'idle' as const,
+          phaseAt: now,
+          activitySeq: (m.state.remoteControl.activitySeq ?? 0) + 1,
+          activityKind: 'stop' as const,
+        }
+      : m.state.remoteControl
+    m.state = {
+      ...m.state,
+      isWorking: false,
+      currentTool: null,
+      ...(nextRemoteControl ? { remoteControl: nextRemoteControl } : {}),
+    }
+    subagentObserver?.(m)
+    return
+  }
+}
+
 export function bindManagedContext(paneId:number, id:number, client:RemoteAttach) {
   const binding = {id,client}
   managedPanes.set(paneId,binding)
@@ -134,7 +166,7 @@ export function bindManagedContext(paneId:number, id:number, client:RemoteAttach
 function newRemoteMonitor(paneId:number, cwd:string) {
   const monitor:PaneMonitor = {
     paneId, cwd, jsonlPath:null, filePos:0, lastMtime:0, lastCheck:0, bindTime:Date.now(),
-    state:emptyState(), countedRequestIds:new Set(), locked:true, usageHistory:[], source:'remote', lastIngest:0,
+    state:emptyState(), countedRequestIds:new Set(), locked:true, usageHistory:[], source:'remote', lastIngest:0, lastWorkIngest:0,
   }
   monitors.set(paneId,monitor)
   return monitor
@@ -575,7 +607,7 @@ function recordSnapshot(monitor: PaneMonitor) {
 function newLocalMonitor(paneId:number,cwd:string):PaneMonitor {
   const monitor:PaneMonitor={
     paneId,cwd,jsonlPath:null,filePos:0,lastMtime:0,lastCheck:0,bindTime:Date.now(),
-    state:emptyState(),countedRequestIds:new Set(),locked:false,usageHistory:[],source:'local',lastIngest:0,
+    state:emptyState(),countedRequestIds:new Set(),locked:false,usageHistory:[],source:'local',lastIngest:0,lastWorkIngest:0,
   }
   monitors.set(paneId,monitor)
   return monitor
@@ -762,6 +794,9 @@ export function setupClaudeMonitorIPC() {
       cursor.frames.add(frame)
     }
     m.lastIngest = Date.now()
+    if (freshEvent && payload.kind !== 'status' && payload.kind !== 'stop') {
+      m.lastWorkIngest = m.lastIngest
+    }
     if (freshEvent && payload.kind!=='status' && payload.connection) publishStates({...snapshot,[paneId]:m.state},m.lastIngest)
     if (payload.ctx || payload.status_ctx) recordSnapshot(m)
   })

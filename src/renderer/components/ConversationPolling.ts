@@ -94,6 +94,11 @@ export function pollConversation(binding:ConversationBinding,read:()=>Promise<Tr
       wake()
     }
   })
+  const onManualWake=(event:Event)=>{
+    const detail=(event as CustomEvent<{paneId?:number}>).detail
+    if(detail?.paneId===binding.pane)wake(true)
+  }
+  window.addEventListener('ttmux:conversation-wake',onManualWake)
   document.addEventListener('visibilitychange',visibility)
   window.addEventListener('focus',focus)
   wake(true)
@@ -102,6 +107,7 @@ export function pollConversation(binding:ConversationBinding,read:()=>Promise<Tr
     clearTimeout(timer)
     removeData()
     removeHook()
+    window.removeEventListener('ttmux:conversation-wake',onManualWake)
     document.removeEventListener('visibilitychange',visibility)
     window.removeEventListener('focus',focus)
   }}

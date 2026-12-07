@@ -36,6 +36,7 @@ declare global {
         onProgress(cb:(req:string,bytes:number,size:number)=>void):()=>void
         status(id:number): Promise<RemoteStatus | undefined>
         retry(id:number): Promise<void>
+        detachPeers?(id:number): Promise<{ detached: number; reason?: string }>
         continueSession(id:number, hostDirectory?:string): Promise<void>
         reclaim?(id:number, expectedPid:number, hostDirectory?:string): Promise<{ ok: boolean; error?: string }>
         resolveConflict?(id:number, keepPid:number, terminatePids:number[], hostDirectory?:string): Promise<{ ok: boolean; error?: string }>

@@ -2,7 +2,7 @@ import React from 'react'
 import { fileKind } from './FileTypeIcon'
 import { isMarkdownPath } from '../utils/codeHighlight'
 import CodePreviewPane from './CodePreviewPane'
-import MarkdownPreviewPane from './MarkdownPreviewPane'
+import MarkdownPreviewPane, { type ResolvePreviewImage } from './MarkdownPreviewPane'
 import ExcelViewer from './ExcelViewer'
 import PdfViewer from './PdfViewer'
 import MediaViewer from './MediaViewer'
@@ -16,6 +16,8 @@ interface Props {
   fullscreen?: boolean
   onToggleFullscreen?: () => void
   onOpenRelativePath?: (relativePath: string) => void
+  resolveImage?: ResolvePreviewImage
+  copyPath?: string
   filePath: string
   onClose?: () => void
 }
@@ -26,6 +28,8 @@ export default function SmartPreview({
   fullscreen,
   onToggleFullscreen,
   onOpenRelativePath,
+  resolveImage,
+  copyPath,
   line,
   filePath,
   onClose,
@@ -182,11 +186,13 @@ export default function SmartPreview({
       <MarkdownPreviewPane
         key={filePath}
         filePath={filePath}
+        copyPath={copyPath || filePath}
         line={line}
         embedded={embedded}
         fullscreen={fullscreen}
         onToggleFullscreen={onToggleFullscreen}
         onOpenRelativePath={onOpenRelativePath}
+        resolveImage={resolveImage}
         onClose={onClose}
       />
     )
@@ -198,6 +204,7 @@ export default function SmartPreview({
       key={filePath}
       embedded={embedded}
       fullscreen={fullscreen}
+      copyPath={copyPath || filePath}
       line={line}
       filePath={filePath}
       onToggleFullscreen={onToggleFullscreen}

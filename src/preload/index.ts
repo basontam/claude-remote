@@ -81,6 +81,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     },
     status: (id:number) => ipcRenderer.invoke('remote:status',id),
     retry: (id:number) => ipcRenderer.invoke('remote:retry',id),
+    detachPeers: (id:number) => ipcRenderer.invoke('remote:detach-peers',id),
     continueSession: (id:number, hostDirectory?:string) => ipcRenderer.invoke('remote:continue',id,hostDirectory),
     reclaim: (id:number, expectedPid:number, hostDirectory?:string) => ipcRenderer.invoke('remote:reclaim',id,expectedPid,hostDirectory),
     resolveConflict: (id:number, keepPid:number, terminatePids:number[], hostDirectory?:string) => ipcRenderer.invoke('remote:resolve-conflict',id,keepPid,terminatePids,hostDirectory),

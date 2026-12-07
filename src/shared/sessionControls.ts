@@ -98,7 +98,7 @@ export type ControlRequest =
   | {op:'set-mode'; targetMode:string; expectedMode?:string; confirmedHighRisk?:boolean}
   | {op:'open'; field:ControlField}
   | {op:'cancel'|'apply'; field:ControlField; revision:string; index?:number}
-  | {op:'detach-peers'}
+  | {op:'detach-peers'; force?:boolean}
 export type ModelTypes = (string|null)[]
 export interface NativeMenu {choices:string[]; modelTypes?:ModelTypes; selected:number; checked:number|null; revision:string}
 export interface ControlReply { catalogExpires?:Partial<Record<ControlField,number>>; catalogs?:Partial<Record<ControlField,string[]>>; choices?:string[]; modelTypes?:ModelTypes; lkgChoices?:string[]; lkgModelTypes?:ModelTypes; lkgCatalogs?:Partial<Record<ControlField,string[]>>; lkgCatalogExpires?:Partial<Record<ControlField,number>>; catalogSource?:'exact'|'lkg'; scope?:string; model?:string; view?:ControlView; menu?:NativeMenu; receipt?:string; mode?:string; availableModes?:string[]; landedOnHighRisk?:boolean; approvals?:RemoteApprovalItem[]; exclusive?:boolean; reason?:string }

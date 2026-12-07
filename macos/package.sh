@@ -20,7 +20,7 @@ tar -xzf ".build/vendor/$archive" -C dist/mutagen mutagen mutagen-agents.tar.gz
 curl -fLSs --retry 3 https://raw.githubusercontent.com/mutagen-io/mutagen/a225ae50aee3d7ebb59139203cb84e8a6a3ff4bf/LICENSE -o dist/mutagen/LICENSE
 # The upstream npm archive ships its macOS PTY launcher with mode 0644.
 chmod +x node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper
-sips -z 1024 1024 resources/icon-256.png --out dist/macos/icon-1024.png >/dev/null
+cp resources/icon-1024.png dist/macos/icon-1024.png
 npm run build
 # Build outside file-provider managed folders: macOS signing rejects their Finder metadata.
 staging=$(mktemp -d /private/tmp/claude-remote-dmg.XXXXXXXX)

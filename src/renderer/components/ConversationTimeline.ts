@@ -60,6 +60,18 @@ export function collectHistoryEvents(user:ConversationEvent|undefined,records:Co
   return {user,commands,events}
 }
 
+function trailingTurnEnded(records:readonly ConversationEvent[]):boolean{
+  let ended=false
+  for(const record of records){
+    if(record.kind==='end'&&(record.history==='end_turn'||record.history==='turn_duration')){
+      ended=true
+    }else if(record.kind==='user'||record.kind==='start'||record.kind==='thinking'||(record.kind==='assistant'&&record.text.trim().length>0)){
+      ended=false
+    }
+  }
+  return ended
+}
+
 export function advanceHistory(history:ConversationTimeline,page:TranscriptPage,user:ConversationEvent|undefined,firstRead:boolean,commands:ConversationEvent[]=[]){
   const next=applyTail(history,page),reset=next.epoch!==history.epoch
   const records=next.records===history.records?[]:next.records.slice(reset?0:history.records.length)
@@ -71,7 +83,8 @@ export function advanceHistory(history:ConversationTimeline,page:TranscriptPage,
     {mode:created?'created':reset?'baseline':'delta',identity:next.identity,previousIdentity:history.identity,
       fromOffset:reset?page.before??0:history.offset,offset:next.offset,complete:next.complete,more:next.more,
       events:reset&&!created?[]:current.events}:undefined
-  return {next,reset,user:current.user,commands:current.commands,update,ended:current.events.at(-1)?.type==='turn-ended'}
+  const ended=current.events.at(-1)?.type==='turn-ended'||trailingTurnEnded(records)
+  return {next,reset,user:current.user,commands:current.commands,update,ended}
 }
 
 export function pendingConversationMessage(head:(OutgoingMessage&{digest?:string})|undefined,timeline:ConversationTimeline,session?:string){
@@ -84,6 +97,38 @@ export function pendingConversationMessage(head:(OutgoingMessage&{digest?:string
     (record.historyDigest!==undefined?record.historyDigest===head.digest:
       (record.historyText??record.text).replace(/\r\n?/g,'\n')===text))
   return arrived?undefined:head
+}
+
+/**
+ * 异步乐观展示：会话模式下用户按下回车后，消息视觉上立即进入对话流，
+ * 不再停留在输入框上方等待远端回执；一旦远端 .jsonl 日志同步到位自动无感去重衔接。
+ */
+export function optimisticConversationMessages(
+  items: readonly (OutgoingMessage & { digest?: string })[] | undefined,
+  timeline: ConversationTimeline,
+  session?: string,
+): OutgoingMessage[] {
+  if (!items?.length) return []
+  const result: OutgoingMessage[] = []
+  for (const item of items) {
+    if (item.state === 'received' || item.state === 'refused' || item.state === 'editing') continue
+    const cursor = item.cursor
+    if (cursor && (cursor.identity === timeline.identity || cursor.identity === 'absent:' + session)) {
+      const text = item.text.replace(/\r\n?/g, '\n')
+      const arrived = timeline.records.some(
+        record =>
+          (record.history === 'user_message' || record.history === 'queued_command') &&
+          record.logOffset !== undefined &&
+          record.logOffset >= cursor.offset &&
+          (record.historyDigest !== undefined
+            ? record.historyDigest === item.digest
+            : (record.historyText ?? record.text).replace(/\r\n?/g, '\n') === text),
+      )
+      if (arrived) continue
+    }
+    result.push(item)
+  }
+  return result
 }
 
 export interface ConversationBookmark {id?:string;relativeTop:number;scrollTop:number;scrollHeight:number}

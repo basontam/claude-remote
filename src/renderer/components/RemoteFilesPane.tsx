@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import type { PaneInfo } from '../App'
 import type { FileDirectory } from '../../shared/remoteWorkspace'
 import SmartPreview from './SmartPreview'
+import { loadRemotePreviewImageUrl } from './InlineChatImage'
 import {remoteFileError} from '../utils/implicitPath'
 import {resolveRelativePreviewPath} from '../utils/codeHighlight'
 
@@ -16,9 +17,11 @@ interface Props {
   initialFile?: string
   line?: number
   fullscreen?: boolean
+  copyPath?: string
   pane: PaneInfo
   target: FileDirectory
   projectRoot?: string
+  onResetProjectRoot?: () => void
   previewMode: boolean
   onPreview: (open: boolean) => void
 }
@@ -30,6 +33,7 @@ function RemoteDirectory({
   pane,
   target,
   projectRoot,
+  onResetProjectRoot,
   previewMode,
   onPreview,
   initialPath = '',
@@ -39,6 +43,7 @@ function RemoteDirectory({
   downloadReason,
   line,
   fullscreen,
+  copyPath,
 }: Props) {
   const online = !!target.root && (!pane.remote || pane.remoteStatus?.phase === 'connected'),
     api = window.ttmux.remote
@@ -87,8 +92,9 @@ function RemoteDirectory({
   React.useLayoutEffect(()=>{
     if(location.current)location.current.scrollLeft=location.current.scrollWidth
   },[path,previewMode])
+  const effectiveRoot = projectRoot || target.root
   const locatedPath=[initialPath,initialFile].filter(Boolean).join('/')
-  const reference=(p:string)=>[target.root?.replace(/\/$/,''),p].filter(Boolean).join('/').replace(/^\/opt\/claude-code\/workspace(?=\/|$)/,'/workspace')
+  const reference=(p:string)=>[effectiveRoot?.replace(/\/$/,''),p].filter(Boolean).join('/').replace(/^\/opt\/claude-code\/workspace(?=\/|$)/,'/workspace')
   async function transfer(name:string, mode:'preview'|'download') {
     if(pane.ptyId==null || !online || active.current)return
     const req=active.current=crypto.randomUUID()
@@ -133,14 +139,15 @@ function RemoteDirectory({
   return (
     <div className="flex flex-col h-full min-h-0 text-xs">
       <div className="remote-location px-3 py-2 border-b border-border-subtle flex items-center gap-2">
-        <nav ref={location} style={{scrollbarWidth:'thin'}} aria-label="远端文件位置" className="flex flex-1 items-center gap-1 overflow-x-auto" title={target.host + ':' + (target.root || '')}>
-          <button aria-current={inspectFile&&!locatedPath?'location':undefined} onClick={()=>move('')}>{target.root?.split('/').filter(Boolean).pop() || target.host}</button>
+        <nav ref={location} style={{scrollbarWidth:'thin'}} aria-label="远端文件位置" className="flex flex-1 items-center gap-1 overflow-x-auto" title={target.host + ':' + (effectiveRoot || '')}>
+          <button aria-current={inspectFile&&!locatedPath?'location':undefined} onClick={()=>move('')}>{effectiveRoot?.split('/').filter(Boolean).pop() || target.host}</button>
           {path.split('/').filter(Boolean).map((name,i,items)=><React.Fragment key={i}><span aria-hidden="true">›</span><button onClick={()=>move(items.slice(0,i+1).join('/'))}>{name}</button></React.Fragment>)}
         </nav>
+        {onResetProjectRoot && projectRoot && <button className="shrink-0 whitespace-nowrap text-accent" onClick={onResetProjectRoot}>返回会话目录</button>}
         {inspectFile && previewMode && cache && <button className="shrink-0 whitespace-nowrap" onClick={()=>{setTreeNeeded(true);onPreview(false)}}>在文件树中定位</button>}
-        {target.loginFallback && <span className="text-text-muted">登录目录</span>}
+        {target.loginFallback && !projectRoot && <span className="text-text-muted">登录目录</span>}
       </div>
-      {heading&&<h2 className="chat-asset-title" title={heading}>{heading}</h2>}
+      {heading&&!previewMode&&<h2 className="chat-asset-title" title={heading}>{heading}</h2>}
       {target.error && <div className="p-2 text-red-400" role="alert">{target.error}</div>}
       {!online && !target.error && (
         <div className="p-2 text-text-muted" role="status">
@@ -166,6 +173,7 @@ function RemoteDirectory({
             <SmartPreview
               key={cache.path}
               filePath={cache.path}
+              copyPath={copyPath || reference(cache.name)}
               embedded={!!heading}
               fullscreen={fullscreen}
               line={cache.name===[initialPath,initialFile].filter(Boolean).join('/')?line:undefined}
@@ -176,6 +184,16 @@ function RemoteDirectory({
                 if (inspectFile) inspectFile(resolved.path, resolved.line)
                 else void transfer(resolved.path, 'preview')
               }}
+              resolveImage={online && pane.ptyId != null ? async (src: string) => {
+                const resolved = resolveRelativePreviewPath(cache.name, src)
+                if (!resolved) return null
+                return loadRemotePreviewImageUrl({
+                  ptyId: pane.ptyId!,
+                  directoryKey: target.key,
+                  relPath: resolved.path,
+                  projectRoot,
+                })
+              } : undefined}
               onClose={heading?undefined:() => onPreview(false)}
             />
           </div>

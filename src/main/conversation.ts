@@ -34,6 +34,20 @@ let activeSubagentsListener:((client:RemoteAttach,count:number)=>void)|undefined
 export function onActiveSubagentsChanged(fn:(client:RemoteAttach,count:number)=>void){activeSubagentsListener=fn}
 let sessionCwdListener:((client:RemoteAttach,cwd:string)=>void)|undefined
 export function onSessionCwdObserved(fn:(client:RemoteAttach,cwd:string)=>void){sessionCwdListener=fn}
+let turnEndedListener:((client:RemoteAttach,observedAt:number)=>void)|undefined
+export function onRemoteTurnEnded(fn:(client:RemoteAttach,observedAt:number)=>void){turnEndedListener=fn}
+
+function trailingTurnEnded(events: readonly ConversationEvent[]): boolean {
+  let ended = false
+  for (const ev of events) {
+    if (ev.kind === 'end' && (ev.history === 'end_turn' || ev.history === 'turn_duration')) {
+      ended = true
+    } else if (ev.kind === 'user' || ev.kind === 'start' || ev.kind === 'thinking' || (ev.kind === 'assistant' && ev.text.trim().length > 0)) {
+      ended = false
+    }
+  }
+  return ended
+}
 
 function latestObservedCwd(events:ConversationEvent[]):string|undefined {
   for(let i=events.length-1;i>=0;i--){
@@ -160,6 +174,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
       :[]
     const reconcileAgents=reconcileTargets.map(a=>a.childId?{key:a.key,childId:a.childId}:{key:a.key})
     try{
+      const requestStartedAt = Date.now()
       const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
       const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
       if(!current())throw Error('会话目录或连接已切换')
@@ -181,6 +196,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
       for(const target of reconcileTargets)state.reconciledAgents.add(target.key)
       page.events=linkAgentPage(state,page.events)
       trackActiveSubagents(remote,state,page.events)
+      if(!page.more && trailingTurnEnded(page.events))turnEndedListener?.(remote,requestStartedAt)
       const observedCwd=latestObservedCwd(page.events)
       if(observedCwd)state.lastCwd=observedCwd
       if(state.lastCwd)sessionCwdListener?.(remote,state.lastCwd)

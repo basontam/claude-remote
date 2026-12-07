@@ -41,6 +41,51 @@ describe('LaTeX 数学公式预处理与 Mac 端 KaTeX 渲染', () => {
     expect(html).toContain('$200')
     expect(html).toContain('<code>$a+b$</code>')
   })
+
+  it('正确渲染纯数字行内公式（如 $0.27$、$0.45$、$12$），同时继续保护紧凑货币区间', () => {
+    const src = '风险因子从 $0.27$ 到 $0.45$，持续 $12$ 个月；预算区间 $100-$200 或 $100/$200，单价 $149.70。'
+    const out = preprocessMathMarkdown(src)
+    expect(out).toContain('$0.27$')
+    expect(out).toContain('$0.45$')
+    expect(out).toContain('$12$')
+    expect(out).toContain('\\$100-\\$200')
+    expect(out).toContain('\\$100/\\$200')
+    expect(out).toContain('\\$149.70')
+
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: src,
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    expect(html).toContain('class="katex"')
+    expect(html).not.toContain('$0.27$')
+    expect(html).not.toContain('$0.45$')
+    expect(html).toContain('$100-$200')
+    expect(html).toContain('$149.70')
+  })
+
+  it('表格中的百分比、千分位数值和带未转义 % 的行内公式（如 $5\\%$、$5%$、$1{,}120$、$-5{,}396$、$\\sigma = 25%$）均正常渲染', () => {
+    const md = '| 指标 | 阈值 | 区间 |\n|---|---|---|\n| 方案A | $0$ / $5\\%$ / $0.75%$ | $1{,}120$ 至 $-5{,}396$（$\\sigma = 25%$） |'
+    const out = preprocessMathMarkdown(md)
+    expect(out).toContain('$5\\%$')
+    expect(out).toContain('$0.75\\%$')
+    expect(out).toContain('$\\sigma = 25\\%$')
+    expect(out).toContain('$1{,}120$')
+    expect(out).toContain('$-5{,}396$')
+
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: md,
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    expect(html).toContain('class="katex"')
+    expect(html).not.toContain('$1{,}120$')
+    expect(html).not.toContain('$-5{,}396$')
+    expect(html).not.toContain('$5%$')
+    expect(html).not.toContain('$0.75%$')
+  })
 })
 
 describe('用户消息附件解析：图片按序号命名、文件保留原名', () => {
@@ -52,5 +97,25 @@ describe('用户消息附件解析：图片按序号命名、文件保留原名'
     expect(parsed.files[0]).toMatchObject({ photo: true, photoIndex: 1, displayName: '图片1', name: 'IMG_9012.jpg' })
     expect(parsed.files[1]).toMatchObject({ photo: false, photoIndex: 0, displayName: '财务报告.pdf', name: '财务报告.pdf' })
     expect(parsed.files[2]).toMatchObject({ photo: true, photoIndex: 2, displayName: '图片2', name: 'shot_2.png' })
+  })
+})
+
+describe('会话 Markdown 网页链接渲染与协议安全过滤', () => {
+  it('将 Markdown 链接、紧邻中文的裸网址和行内代码网址渲染为可点击外链，并屏蔽危险协议', () => {
+    const md = [
+      '请参考 [官方文档](https://docs.example.com/guide?tab=1) 或直接访问https://example.com/path_(v2)。',
+      '接口地址：`https://api.example.com/v1/status`，危险链接 [点我](javascript:alert(1))。',
+    ].join('\n\n')
+    const html = renderToStaticMarkup(
+      createElement(ChatMarkdown, {
+        value: md,
+        ctx: { cwd: '/workspace/claude/demo', root: '/workspace/claude/demo', open: () => {} },
+      }),
+    )
+    expect(html).toContain('class="chat-web-link"')
+    expect(html).toContain('href="https://docs.example.com/guide?tab=1"')
+    expect(html).toContain('href="https://example.com/path_(v2)"')
+    expect(html).toContain('href="https://api.example.com/v1/status"')
+    expect(html).not.toContain('javascript:')
   })
 })
