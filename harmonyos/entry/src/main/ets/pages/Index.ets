@@ -3,7 +3,7 @@ import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWi
 import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
-import { conversationRows, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
+import { conversationRows, activeAgentRefs, ActiveAgentRef, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
 import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
@@ -953,6 +953,8 @@ struct Index {
   @State quotaSampledAt: number = 0;
   private latestLifecycleQuota?: LifecycleQuota = undefined;
   private lastPersistedOffset: number = -1;
+  private reconciledAgentKeys: Set<string> = new Set();
+  private seenSpawnKeys: Set<string> = new Set();
   @State rail: boolean = true;
   private readonly restingComposerHeight: number = 50;
   @State presentSheet: boolean = true;
@@ -1792,7 +1794,11 @@ struct Index {
   private async refresh(snapshot?:ControlData, forceScrollLatest: boolean = false): Promise<void> {
     this.polling = true;
     try {
-      let page = await this.core.messages();
+      const pendingReconcile: ActiveAgentRef[] = this.core.cursor > 0
+        ? activeAgentRefs(this.records).filter((a: ActiveAgentRef) => forceScrollLatest || (!this.reconciledAgentKeys.has(a.key) && !this.seenSpawnKeys.has(a.key)))
+        : [];
+      let page = await this.core.messages(pendingReconcile.length > 0 ? pendingReconcile : undefined);
+      for (const a of pendingReconcile) this.reconciledAgentKeys.add(a.key);
       const next=reconcileGuides(this.queue,page.events,page.identity,this.core.identity);
       if (next!==this.queue) { this.queue=next; await this.saveQueue(); }
       const follow = forceScrollLatest || !this.messages.length || (!(this.widthVp<600 && this.workspace) && (this.pendingScrollToBottom || this.scroller.isAtEnd()));
@@ -1927,6 +1933,8 @@ struct Index {
     }
     this.parsedAttachments.clear();
     this.lastPersistedOffset = cached.tailOffset;
+    this.reconciledAgentKeys.clear();
+    this.seenSpawnKeys.clear();
     if (!(keepComposer && sameSession)) {
       this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
       this.draft = this.core.get(this.storage('draft-' + s.id));
@@ -1990,6 +1998,7 @@ struct Index {
       this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
       this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
       this.parsedAttachments.clear(); this.lastPersistedOffset = -1;
+      this.reconciledAgentKeys.clear(); this.seenSpawnKeys.clear();
       if (keepComposer && sameSession) {
         this.draft = savedDraft;
         this.attachments = savedAttachments;
@@ -2575,12 +2584,17 @@ struct Index {
       this.sentEchoes=[];
       this.records=[]; this.refCache.clear(); this.parsedAttachments.clear(); this.earlierBoundary=0;
       this.lastPersistedOffset = -1;
+      this.reconciledAgentKeys.clear();
+      this.seenSpawnKeys.clear();
     }
     if (page.before!==undefined) this.earlierBoundary=page.before;
     let added: Message[] = [];
     if (page.events.length) {
       const existing = new Set<string>(this.records.map((r: Message) => r.id));
       for (const m of page.events) {
+        if (m.kind === 'agent' && m.agent?.record === 'spawn' && m.agent.key) {
+          this.seenSpawnKeys.add(m.agent.key);
+        }
         if (m.kind==='user' && m.logOffset!==undefined) {
           const index=this.sentEchoes.findIndex((echo:Message) => (m.historyText ?? m.text).replace(/\r\n?/g,'\n')===echo.text && m.logOffset! >= (echo.logOffset ?? 0));
           if (index>=0) this.sentEchoes.splice(index,1);

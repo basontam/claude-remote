@@ -1,6 +1,7 @@
-import {activeAgentInfo} from './agentActivity';
+import {activeAgentInfo,activeAgentRefs} from './agentActivity';
 import {groupConversationRecords,partitionTurnBlocks,summarizeWorkProcess} from './conversationWork';
 export {parseTerminalPromptLines,buildPromptKeystrokes} from './terminalPrompt';
+export {activeAgentRefs};
 
 import {parseLocalCommandEvent, formatLocalCommandDivider, formatCompactSummaryDivider} from './localCommand';
 
@@ -301,7 +302,8 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
     const hasPendingTool=isLast && !endedTurns.has(id) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
     const turnActive=(active || hasPendingTool || terminalBusy) && isLast && !endedTurns.has(id);
     const blocks=commandBlocks(turn);
-    const isDividerOnly=blocks.length > 0 && blocks.every(b=>b.type==='command-divider');
+    if (!blocks.length) return;
+    const isDividerOnly=blocks.every(b=>b.type==='command-divider');
     if (turnActive && !isDividerOnly) {
       append(blocks.filter(b=>b.type==='command-divider' || (b.type==='event' && (b.event.kind==='user' || b.event.kind==='notice'))));
       hasLiveWork=true;

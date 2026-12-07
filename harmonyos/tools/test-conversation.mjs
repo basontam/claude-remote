@@ -106,7 +106,25 @@ assert.equal(timeline[6].isError,true)
 assert.match(timeline[6].detail,/second line/)
 assert.ok(timeline[0].text.includes('<command-name>'))
 assert.equal(conversationRows([event('alone',receipt('Fast mode ON'))],false,true,{})[0].text,'已开启快速模式')
-console.log('PASS desktop command dividers, hidden caveats, grouped compact details and ordinary dialogue')
+// Cancelled / unchanged / inspect-only /effort & /model must be hidden without masking prior turnStats
+const noopControlTimeline=conversationRows([
+  {id:'u-real',kind:'user',text:'检查状态',time:'2026-12-05T10:00:00.000Z'},
+  {id:'a-real',kind:'assistant',text:'一切正常。',time:'2026-12-05T10:00:06.000Z'},
+  {id:'e-real',kind:'end',text:'',time:'2026-12-05T10:00:07.000Z',durationMs:7000},
+  event('ef-cancel',command('effort')),event('ef-cancel-out',receipt('Cancelled')),
+  event('md-cancel',command('model')),event('md-cancel-out',receipt('Cancelled')),
+  event('ef-kept',command('effort')),event('ef-kept-out',receipt('Kept effort level as high')),
+  event('md-kept',command('model')),event('md-kept-out',receipt('Kept model as claude-opus-4-6')),
+  event('ef-bare',command('effort')),
+],false,true,{})
+assert.deepEqual(noopControlTimeline.map(r=>r.kind),['user','assistant'])
+assert.equal(noopControlTimeline[1].turnStats?.durationMs,7000)
+const backtickModel=conversationRows([
+  event('md-bt',command('model')),
+  event('md-bt-out',receipt('Set model to `Opus 5.5 (default)` and saved as your default for new sessions')),
+],false,true,{})
+assert.deepEqual(backtickModel.map(r=>r.text),['模型已切换为 Opus 5.5'])
+console.log('PASS desktop command dividers, hidden caveats, suppressed no-op effort/model, grouped compact details and ordinary dialogue')
 
 const {Remote}=await load('entry/src/main/ets/services/Remote.ets',[{name:'ssh-test-boundary',setup(b){
   b.onResolve({filter:/^(?:@kit\.|@ohos\.|libremote\.so$)/},a=>({path:a.path,namespace:'harmony'}))
@@ -504,6 +522,15 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
 assert.ok(indexEts.includes('Circle().width(this.d0d)') && indexEts.includes('#D97757'))
 assert.ok(indexEts.includes('refreshConversationBtn') && indexEts.includes('manualRefreshConversation') && indexEts.includes('syncSavedMetadataFromCatalog'))
 assert.ok(remoteEts.includes("'fastForward': true") || remoteEts.includes("'fastForward':true"))
+assert.ok(remoteEts.includes("'reconcileAgents'") && indexEts.includes('activeAgentRefs'))
+const {activeAgentRefs}=await load('entry/src/main/ets/desktop/interactions.js')
+assert.deepEqual(activeAgentRefs([
+  agent('r1','toolu_r1','queued',{record:'spawn',name:'子任务1'}),
+  agent('r2','toolu_r1','running',{childId:'child-r1'}),
+  agent('r3','toolu_r2','queued',{record:'spawn',name:'子任务2'}),
+  agent('r4','toolu_r2','running',{childId:'child-r2'}),
+  agent('r5','','completed',{record:'notice',taskId:'child-r2'}),
+]),[{key:'toolu_r1',childId:'child-r1'}])
 const liveViewEts = readFileSync(resolve('entry/src/main/ets/services/LiveViewActivity.ets'), 'utf8')
 assert.ok(liveViewEts.includes("from '@kit.LiveViewKit'") && liveViewEts.includes('startLiveView') && liveViewEts.includes('updateLiveView') && liveViewEts.includes('stopLiveView'))
 assert.ok(liveViewEts.includes('claude_buddy.png') && liveViewEts.includes('claude_buddy_stride.png'))

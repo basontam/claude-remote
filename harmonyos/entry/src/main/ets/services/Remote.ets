@@ -552,7 +552,7 @@ export class Remote {
       throw e as Error;
     }
   }
-  async peekMessages(sid: string, root: string): Promise<Page> {
+  async peekMessages(sid: string, root: string, reconcileAgents?: Object[]): Promise<Page> {
     if (!uuid.test(sid)) throw Error('会话 UUID 无效');
     const resolvedRoot = directory(root || WORKSPACE);
     if (this.peekSid !== sid) {
@@ -562,7 +562,7 @@ export class Remote {
       this.atTail = false;
       this.root = resolvedRoot;
     }
-    const page = await this.transcriptPage({
+    const req: Record<string, Object> = {
       'sid': sid,
       'config': CONFIG,
       'root': resolvedRoot,
@@ -573,7 +573,11 @@ export class Remote {
       'turnBoundary': true,
       'fastForward': true,
       'skipSnapshots': true
-    });
+    };
+    if (reconcileAgents && reconcileAgents.length > 0 && this.transcript && this.cursor > 0) {
+      req['reconcileAgents'] = reconcileAgents;
+    }
+    const page = await this.transcriptPage(req);
     this.transcript = page.identity;
     this.cursor = page.offset;
     this.atTail = !page.more;
@@ -584,14 +588,18 @@ export class Remote {
     if (!this.transcriptProgram) this.transcriptProgram=await this.raw('conversation.txt');
     return JSON.parse(await this.exec(PACKED_PYTHON+' '+quote(param),this.transcriptProgram+'\n')) as Page;
   }
-  async messages(): Promise<Page> {
+  async messages(reconcileAgents?: Object[]): Promise<Page> {
     const token=this.token;
     try { await request('drain', [this.owner, token]); }
     catch (e) {
       if (token===this.token && (e as Error).message.includes('远端会话已结束或已切换')) await this.detach();
       throw e as Error;
     }
-    const page = await this.transcriptPage({'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':2,'turnBoundary':true,'fastForward':true,'skipSnapshots':true});
+    const req: Record<string, Object> = {'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':2,'turnBoundary':true,'fastForward':true,'skipSnapshots':true};
+    if (reconcileAgents && reconcileAgents.length > 0 && this.transcript && this.cursor > 0) {
+      req['reconcileAgents'] = reconcileAgents;
+    }
+    const page = await this.transcriptPage(req);
     this.transcript = page.identity; this.cursor = page.offset; this.atTail=!page.more; return page;
   }
   async earlier(before:number,historyTurns:number):Promise<Page> {

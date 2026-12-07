@@ -2,7 +2,10 @@ export interface NativeReceipt {commandId?:string;deliveryId?:string;operation?:
 export interface UsageInfo {input?:number;output?:number;cacheCreate?:number;cacheRead?:number;messageId?:string}
 export interface LiveStep {id:string;name?:string;text:string;command?:string;running?:boolean;failed?:boolean;startedAt?:number;finishedAt?:number;durationMs?:number}
 export interface TurnStats {finishedAt:number;durationMs:number;totalTokens:number}
+export interface ActiveAgentRef {key:string;childId?:string}
+export interface AgentEventPayload {key?:string;record?:string;childId?:string;taskId?:string|null;phase?:string}
 export interface Message {
+  agent?:AgentEventPayload;
   agentLabel?:string;
   agentName?:string;
   agentCount?:number;
@@ -53,3 +56,4 @@ export interface KeyStep { data:string; delayMs:number }
 export function parseTerminalPromptLines(lines:string[]): Question | undefined;
 export function buildPromptKeystrokes(question:Question,action:QuestionAction): KeyStep[];
 export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean): Message[];
+export function activeAgentRefs(records:Message[]): ActiveAgentRef[];
