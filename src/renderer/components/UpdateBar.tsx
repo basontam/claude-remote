@@ -11,6 +11,7 @@ function summaryLine(notes?: string): string {
 }
 
 export default function UpdateBar() {
+  const mac = /Mac/.test(navigator.platform)
   const {
     status: state,
     version,
@@ -19,12 +20,15 @@ export default function UpdateBar() {
     error,
     waitingIdle,
     dismissed,
+    requestUpdate,
     startUpdate,
     installNow,
     dismiss,
   } = useAppUpdater()
 
   if (state === 'idle' || dismissed) return null
+  // Mac 端更新中由标题栏与 Dock 图标顺时针扇形动效承载进度，不再重复占侧栏卡片。
+  if (mac && (state === 'downloading' || state === 'installing')) return null
 
   const summary = summaryLine(releaseNotes)
 
@@ -81,10 +85,10 @@ export default function UpdateBar() {
       <div className="mt-1.5">
         {state === 'available' && (
           <button
-            onClick={() => void startUpdate()}
+            onClick={() => requestUpdate()}
             className="w-full py-1 text-[11px] font-medium bg-accent text-white rounded hover:bg-accent/80 transition-colors"
           >
-            更新并自动重启
+            查看更新并升级
           </button>
         )}
         {state === 'downloaded' && (

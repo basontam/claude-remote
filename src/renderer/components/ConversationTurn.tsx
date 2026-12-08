@@ -74,7 +74,7 @@ interface Props {
   root:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
   open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
   canLink?:(ref:Reference)=>boolean;linkVersion?:number
-  completed?:boolean;endTime?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
+  completed?:boolean;liveHandledByBar?:boolean;endTime?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
   onBeforeAutoCollapse?:()=>void;onAfterAutoCollapse?:()=>void
 }
 
@@ -145,7 +145,7 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
 
 export default memo(function ConversationTurn({
   turn,next,a,b,live,results,root,connected,ptyId,directoryKey,activeMatch,messageFor,open,openTerminal,nodes,canLink,linkVersion,
-  completed=false,endTime,turnStats,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
+  completed=false,liveHandledByBar=false,endTime,turnStats,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
 }:Props){
   const assets=new Map<string,{ref:DeliveryReference;source:string;badge?:string}>()
   const editTools=new Set(['Write','Edit','MultiEdit','NotebookEdit'])
@@ -189,11 +189,15 @@ export default memo(function ConversationTurn({
     [partition.collapsible,partition.process,activeMatch],
   )
 
-  // 历史已完成轮次挂起时即保持收起；正在运行的轮次结束后延迟 650ms 平滑收起并锚定滚动位置。
+  // 历史已完成轮次挂起时即保持收起；
+  // 若运行期间已由底部统一实时胶囊接管（liveHandledByBar），结束时按方案 B 立刻平滑收进「工作过程」，
+  // 避免先闪开几十条工具行再收起；否则沿用 650ms 平滑收起并锚定滚动位置。
   const [settledCompleted,setSettledCompleted]=useState(()=>completed)
   const [override,setOverride]=useState<'auto'|'open'|'closed'>('auto')
   const lastSignalSeq=useRef(globalExpandSignal?.seq??0)
   const pendingScrollRestore=useRef(false)
+  const wasLiveHandledRef=useRef(liveHandledByBar && !completed)
+  if(liveHandledByBar && !completed)wasLiveHandledRef.current=true
 
   useEffect(()=>{
     if(!globalExpandSignal || globalExpandSignal.seq===lastSignalSeq.current)return
@@ -207,6 +211,15 @@ export default memo(function ConversationTurn({
       return
     }
     if(settledCompleted)return
+    if(wasLiveHandledRef.current){
+      wasLiveHandledRef.current=false
+      if(autoCollapse && override==='auto'){
+        onBeforeAutoCollapse?.()
+        pendingScrollRestore.current=true
+      }
+      setSettledCompleted(true)
+      return
+    }
     const timer=setTimeout(()=>{
       if(autoCollapse && override==='auto'){
         onBeforeAutoCollapse?.()
@@ -259,8 +272,21 @@ export default memo(function ConversationTurn({
        e.kind==='user'?<UserMessageContent event={e} root={root} ptyId={ptyId} directoryKey={directoryKey} connected={connected} open={open}/>:e.text}</article>
   }
 
-  return <section className="chat-turn" data-command-turn={commandOnlyTurn?'true':undefined}>
-    {partition.collapsible && workSummary ? <>
+  const activeLiveInline=!completed && liveHandledByBar
+  const firstClaudeIdx=useMemo(()=>blocks.findIndex(
+    b=>b.type==='tool-group'||(b.type==='event'&&(b.event.kind==='assistant'||b.event.kind==='thinking'||b.event.kind==='start')),
+  ),[blocks])
+
+  return <section className="chat-turn" data-command-turn={commandOnlyTurn?'true':undefined} data-live-turn={activeLiveInline?'true':undefined}>
+    {activeLiveInline ? <>
+      {(firstClaudeIdx>=0?blocks.slice(0,firstClaudeIdx):blocks).map(block=>renderBlock(block,false))}
+      {first&&<div className="chat-author"><ClaudeMark/>Claude{first.time&&<time>{new Date(first.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
+      {firstClaudeIdx>=0&&blocks.slice(firstClaudeIdx).map(block=>{
+        const isProcessBlock=block.type==='tool-group'||(block.type==='event'&&(block.event.kind==='thinking'||block.event.kind==='start'))
+        if(isProcessBlock && override!=='open' && !blocksContainEvent([block],activeMatch))return null
+        return renderBlock(block,true)
+      })}
+    </> : partition.collapsible && workSummary ? <>
       {partition.leading.map(block=>renderBlock(block,false))}
       {first&&<div className="chat-author"><ClaudeMark/>Claude{first.time&&<time>{new Date(first.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
       <ConversationWorkSummary
@@ -273,7 +299,7 @@ export default memo(function ConversationTurn({
       </ConversationWorkSummary>
       {partition.final.map(block=>renderBlock(block,true))}
     </> : blocks.map(block=>renderBlock(block,false))}
-    {(()=>{
+    {completed&&(()=>{
       const statsText=turnStats?formatTurnStats(turnStats):''
       if(!reply&&!statsText)return null
       return <footer className="chat-turn-stats" aria-label="本轮任务统计">
@@ -281,7 +307,7 @@ export default memo(function ConversationTurn({
         {statsText&&<span>{statsText}</span>}
       </footer>
     })()}
-    {assets.size>0&&<details className="chat-deliveries"><summary>本轮引用的文件与目录 · {assets.size}</summary>{Array.from(assets.entries(),([key,{ref,source,badge}])=>{
+    {completed&&assets.size>0&&<details className="chat-deliveries"><summary>本轮引用的文件与目录 · {assets.size}</summary>{Array.from(assets.entries(),([key,{ref,source,badge}])=>{
       const fullPath=ref.spelling||(ref.root?[ref.root.split('/').pop(),ref.path].filter(Boolean).join('/'):ref.path)||'项目目录'
       const baseName=ref.path.split('/').filter(Boolean).pop()||ref.root?.split('/').filter(Boolean).pop()||'项目目录'
       const extensionlessFile=/^(?:makefile|dockerfile|cmakelists\.txt|jenkinsfile|license|readme|changelog|procfile|gemfile|rakefile|vagrantfile|\.[a-z0-9._-]+)$/i.test(baseName)
@@ -289,7 +315,7 @@ export default memo(function ConversationTurn({
       const label=isDir?fullPath.replace(/\/+$/,''):(baseName+(ref.line?`:${ref.line}`:''))
       return <button key={key} className="chat-path" title={fullPath} onClick={()=>void open(ref,source)}><FileTypeIcon name={baseName} kind={isDir?'dir':'file'}/>{label}{badge&&<span>{badge}</span>}</button>
     })}</details>}
-    {verified&&<details className="chat-changes"><summary>{observed?'项目文件净变化':'相邻轮初备份的净变化'} · {verified.length}</summary>
+    {completed&&verified&&<details className="chat-changes"><summary>{observed?'项目文件净变化':'相邻轮初备份的净变化'} · {verified.length}</summary>
       <p>{observed?'已按 SHA-256 核对项目内常规文件，跳过 .git、链接和跨设备目录。':'仅比较两次 Claude 轮初备份均有记录的项目路径。'} 同期可能有其他写入，无法逐项确定写入者。</p>
       {verified.map(c=>{const name=c.path.split('/').filter(Boolean).pop()||c.path;return <div key={c.path} className="chat-change-file"><span>{c.state}　</span>{c.state==='删除'?<code title={c.path}>{name}</code>:<button className="chat-path" title={c.path} onClick={()=>void open({path:c.path},assets.get(c.path)?.source||prompt.id)}>{name}</button>}{finalReply&&assets.get(c.path)?.source===finalReply.id&&<span>　· 最后回复已引用</span>}</div>})}</details>}
   </section>
@@ -297,7 +323,7 @@ export default memo(function ConversationTurn({
   // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
   return before.root===after.root&&before.connected===after.connected&&before.ptyId===after.ptyId&&before.directoryKey===after.directoryKey&&before.activeMatch===after.activeMatch&&
     before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
-    before.completed===after.completed&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
+    before.completed===after.completed&&before.liveHandledByBar===after.liveHandledByBar&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
     before.turnStats?.finishedAt===after.turnStats?.finishedAt&&before.turnStats?.totalTokens===after.turnStats?.totalTokens&&
     before.globalExpandSignal===after.globalExpandSignal&&
     before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&

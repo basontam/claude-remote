@@ -539,3 +539,114 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
     ...(sendNowHint ? { sendNowHint } : {}),
   }
 }
+
+export interface TerminalRuntimeState {
+  phase: 'idle' | 'draft' | 'busy' | 'approval' | 'menu' | 'unknown'
+  screenBusy: boolean
+  backgroundRunning: boolean
+  statusText?: string
+}
+
+const runtimeSpinnerPattern = /^[✻✽✢✶✳∗·∴]\s+\S.*(?:…|\.\.\.)(?:\s|$)/u
+const runtimeSpinnerDetailPattern = /^\s+⎿\s+\S/u
+const runtimeStickyNoticePattern = /^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|error\b)|new task\?\s*\/clear\b|context\s+(?:left|low)\b|auto-compact(?:ing)?\b|auto-updat(?:e|ing)\b|update (?:available|installed)\b|press (?:ctrl-c|esc) again\b|\d+\s+(?:local\s+)?agents?\b|\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|running\s+\d+\s+(?:local\s+)?agents?\b|.*↓\s*to\s+(?:view|manage)\b)/iu
+const runtimeBgPattern = /\besc to cancel\b[^·]*\brunning\b|\b\d+\s+(?:local\s+)?agents?\b|\b\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|\brunning\s+\d+\s+(?:local\s+)?agents?\b/i
+
+/**
+ * 终端实时权威状态采样器：
+ * 直接基于 xterm 底部缓冲（不依赖当前是否停留在会话模式，也不依赖 .jsonl 轮询延迟），
+ * 判定终端当前真实处于「工作中 / 后台子代理运行 / 待审批 / 待选择 / 已空闲」，
+ * 用于第一时间驱动 macOS 灵动岛（Boring Notch）与侧栏动效，避免终端已结束但灵动岛仍卡在“工作中”。
+ */
+export function readTerminalRuntimeState(
+  term: Pick<Terminal, 'buffer' | 'rows' | 'cols'>,
+  footer?: SessionFooter,
+  inputState?: LocalTerminalInput,
+): TerminalRuntimeState {
+  const f = footer ?? sessionFooter(term)
+  const inp = inputState ?? readTerminalInputState(term)
+  const buf = term.buffer.active
+  const { row, match } = promptFrameReader(term)
+
+  // 定位输入提示框边界（从 baseY 读取，即使处于后台标签页也能准确采样）
+  let top = -1
+  let bottom = -1
+  for (let y = term.rows - 1; y >= 1; y--) {
+    if (!row(y).startsWith('❯')) continue
+    if (!row(y - 1).startsWith('─────')) continue
+    for (let b = y + 1; b < Math.min(term.rows, y + 16); b++) {
+      if (row(b).startsWith('─────') && match(y - 1, b)) {
+        top = y - 1
+        bottom = b
+        break
+      }
+    }
+    if (top >= 0) break
+  }
+
+  let backgroundRunning = false
+  let statusText: string | undefined
+
+  if (bottom >= 0) {
+    for (let i = bottom + 1; i < Math.min(term.rows, bottom + 12); i++) {
+      if (runtimeBgPattern.test(row(i))) {
+        backgroundRunning = true
+        break
+      }
+    }
+  }
+
+  if (top > 0) {
+    // 扫描提示框上边框紧邻上方区域，同时检查后台任务提示与原生 spinner 行
+    let idx = top - 1
+    let checked = 0
+    while (idx >= 0 && checked < 8) {
+      const line = buf.getLine(buf.baseY + idx)
+      const text = row(idx)
+      if (!text.trim()) { idx--; continue }
+      checked++
+      if (runtimeBgPattern.test(text)) backgroundRunning = true
+      if (runtimeStickyNoticePattern.test(text) || runtimeSpinnerDetailPattern.test(text)) {
+        idx--
+        continue
+      }
+      if (!statusText && line && !line.isWrapped && runtimeSpinnerPattern.test(text)) {
+        const firstCol = Math.max(0, text.search(/\S/u))
+        const first = line.getCell(firstCol)
+        const rgb = first?.getFgColor() ?? 0
+        const neutral = !!first && !first.isDim() && !first.isInvisible() && (
+          first.isFgDefault() ||
+          (first.isFgPalette() && ([0, 7, 8, 15].includes(rgb) || (rgb >= 232 && rgb <= 255))) ||
+          (first.isFgRGB() && (rgb >> 16) === ((rgb >> 8) & 255) && ((rgb >> 8) & 255) === (rgb & 255))
+        )
+        const statusMark = !!first && !first.isInvisible() && !first.isInverse() && !neutral
+        if (statusMark) statusText = text.trim()
+      }
+      break
+    }
+  }
+
+  const approval = f?.phase === 'approval' || inp.phase === 'approval'
+  const screenBusy = !approval && Boolean(
+    statusText ||
+    f?.phase === 'busy' ||
+    inp.phase === 'busy' ||
+    inp.nativeInput === 'busy',
+  )
+  const menu = !approval && !backgroundRunning && !screenBusy && (f?.phase === 'menu' || inp.phase === 'menu')
+
+  let phase: TerminalRuntimeState['phase']
+  if (approval) phase = 'approval'
+  else if (menu) phase = 'menu'
+  else if (screenBusy || backgroundRunning) phase = 'busy'
+  else if (f?.phase === 'idle' || f?.phase === 'draft') phase = f.phase
+  else if (inp.phase === 'idle' || inp.phase === 'draft') phase = inp.phase
+  else phase = 'unknown'
+
+  return {
+    phase,
+    screenBusy,
+    backgroundRunning,
+    ...(statusText && !approval ? { statusText } : {}),
+  }
+}

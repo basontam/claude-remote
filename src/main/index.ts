@@ -34,6 +34,7 @@ import { setupVaultIPC } from './vault'
 import { setupUrlDetectorIPC } from './urlDetector'
 import { buildAppMenu, loadRecent, addRecent, clearRecent } from './appMenu'
 import { macTerminalsIdle, setupAutoUpdater, settleMacUpdate, stopAutoUpdater } from './updater'
+import { updateMacDockProgress } from './macDockProgress'
 import { applyBallSettingsFromConfig, createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
 import { setupQuakeHotkey, teardownQuakeHotkey } from './hotkey'
 import { mlog, logRendererFailure } from './log'
@@ -959,7 +960,7 @@ app.whenReady().then(() => {
       await requestSessionFlush(host.webContents)
       return !isQuitting && !savingBeforeQuit && (!!force || (!syncInProgress() && !uploadingAttachments()))
     },
-    mac ? { arch:process.arch, quit() {
+    mac ? { arch:process.arch, onProgressIcon:updateMacDockProgress, quit() {
       // 原生助手已经就绪，上面的最后一次保存已获确认。
       isQuitting = true
       app.quit()

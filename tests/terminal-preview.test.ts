@@ -191,4 +191,36 @@ describe('终端对话预览',()=>{
       expect(resumed?.parts).toEqual([{kind:'assistant',text:'两个子智能体均已完成校验，结论如下：'}])
     }finally{term.dispose()}
   })
+
+  it('Claude Code 折叠工具汇总行（Running 1 shell command... / Searched for ...）不混入正文也不泄漏残留',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      tracker.arm(false,'检查字层')
+      const preview=await draw(content([
+        '● 历史',
+        '❯ 检查字层',
+        '● 测量结论：原片最接近常规体。',
+        '',
+        '  Searched for 1 pattern, ran 5 shell commands',
+        '● 正在重出分镜图并检查小字。',
+        '',
+        '  Running 1 shell command...',
+        status('Germinating... (14m 57s · ↓ 46.6k tokens)'),
+      ],'esc to interrupt'))
+      expect(preview?.parts).toEqual([
+        {kind:'assistant',text:'测量结论：原片最接近常规体。'},
+        {kind:'tool',name:undefined},
+        {kind:'assistant',text:'正在重出分镜图并检查小字。'},
+        {kind:'tool',name:'Bash'},
+      ])
+      // 两条正文已落盘 .jsonl 后，reconcile 不应留下 "Running 1 shell command..." 作为正文
+      const reconciled=reconcileTerminalPreview(preview!,[
+        event('u1','user','检查字层'),
+        event('a1','assistant','测量结论：原片最接近常规体。'),
+        event('a2','assistant','正在重出分镜图并检查小字。'),
+      ])
+      expect(reconciled?.filter(p=>p.kind==='assistant')).toEqual([])
+    }finally{term.dispose()}
+  })
 })
