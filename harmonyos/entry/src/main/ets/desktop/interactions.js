@@ -54,7 +54,7 @@ function buildFallbackPatch(before, after) {
   return out.join('\n');
 }
 
-function liveWork(events, id, backgroundLabel) {
+function liveWork(events, id, backgroundLabel, results) {
   let text='', action='等待 Claude 响应';
   let turnStart=0;
   let lastEventTs=0;
@@ -65,6 +65,7 @@ function liveWork(events, id, backgroundLabel) {
   const toolStarts=new Map();
   const runningTools=[];
   const steps=[];
+  const processBlocks=[];
   const line=value=>value.trim().replace(/\s+/g,' ').slice(0,240);
 
   for (const e of events) {
@@ -77,10 +78,12 @@ function liveWork(events, id, backgroundLabel) {
       lastEventName='assistant';
       steps.push({id:e.id, name:'', text:e.text.trim(), command:'', running:false, failed:false, startedAt:ts || turnStart});
     } else if (e.kind==='thinking') {
+      processBlocks.push({type:'event', event:e});
       action='正在思考';
       lastEventId=e.id;
       lastEventName='thinking';
     } else if (e.kind==='start') {
+      processBlocks.push({type:'event', event:e});
       const label=e.name || '工具';
       action=e.text && e.text!==label ? label+' · '+e.text : label;
       lastEventId=e.tool || e.id;
@@ -105,10 +108,13 @@ function liveWork(events, id, backgroundLabel) {
       if (idx>=0) runningTools.splice(idx,1);
       const startTs = toolStarts.get(e.tool) || 0;
       const dur = ts && startTs && ts >= startTs ? ts - startTs : 0;
+      const rawDetail = (e.text || e.patch || '').trim();
+      const detail = rawDetail ? (rawDetail.length > 900 ? rawDetail.slice(0, 900) + '\n…' : rawDetail) : '';
       for (let i=steps.length-1; i>=0; i--) {
         if ((steps[i].id === e.tool || steps[i].command === tools.get(e.tool)) && steps[i].running) {
           steps[i].running = false;
           steps[i].failed = !!e.failed;
+          if (detail) steps[i].detail = detail;
           if (ts) steps[i].finishedAt = ts;
           if (dur > 0) steps[i].durationMs = dur;
           break;
@@ -131,6 +137,7 @@ function liveWork(events, id, backgroundLabel) {
     }
   }
 
+  const workSummary = processBlocks.length > 0 && results ? summarizeWorkProcess(processBlocks, results) : undefined;
   let runningCmd='';
   let cmdStartedAt=0;
   let activeToolId=lastEventId;
@@ -167,6 +174,8 @@ function liveWork(events, id, backgroundLabel) {
     activeToolName:activeToolName,
     cmdStartedAt:cmdStartedAt,
     startedAt:turnStart,
+    summaryHeadline:workSummary && workSummary.totalTools > 0 ? workSummary.headline : '',
+    failedCount:workSummary ? workSummary.failedCount : 0,
     liveSteps:recentSteps,
   };
 }
@@ -240,12 +249,13 @@ function computeTurnStats(turnSlice, endEvents) {
   return {finishedAt:maxTs, durationMs, totalTokens};
 }
 
-export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false) {
+export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false, terminalIdle = false) {
   const {turns,results,endedTurns,endTimes} = groupConversationRecords(records);
   const rows=[];
   const agentInfo=activeAgentInfo(records);
   const agentLabel=agentInfo ? agentInfo.label : '';
   const bgLabel=[agentLabel, backgroundLabel && !agentLabel.includes(backgroundLabel) ? backgroundLabel : ''].filter(Boolean).join(' · ');
+  const liveAgents = agentInfo && Array.isArray(agentInfo.items) ? agentInfo.items : [];
   let hasLiveWork=false;
 
   // Map end events (with durationMs/usage/time) to each turn head id (exact match with groupConversationRecords).
@@ -299,22 +309,39 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
   turns.forEach((turn,turnIndex)=>{
     const id=turn[0].id;
     const isLast=turnIndex===turns.length-1;
-    const hasPendingTool=isLast && !endedTurns.has(id) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
+    const hasPendingTool=isLast && !endedTurns.has(id) && !(terminalIdle && !bgLabel) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
     const turnActive=(active || hasPendingTool || terminalBusy) && isLast && !endedTurns.has(id);
     const blocks=commandBlocks(turn);
     if (!blocks.length) return;
     const isDividerOnly=blocks.every(b=>b.type==='command-divider');
     if (turnActive && !isDividerOnly) {
-      append(blocks.filter(b=>b.type==='command-divider' || (b.type==='event' && (b.event.kind==='user' || b.event.kind==='notice'))));
+      // 方案 B：执行过程中直接展现本轮所有中间正文（仅显示 1 个 Claude 发言头），
+      // 工具调用与思考步骤统一收口到底部唯一实时胶囊；回合完成后自动一并折叠进「工作过程」。
+      let emittedLiveProse=false;
+      for (const block of blocks) {
+        if (block.type==='command-divider') {
+          append([block]);
+        } else if (block.type==='event' && (block.event.kind==='user' || block.event.kind==='notice')) {
+          append([block]);
+        } else if (block.type==='event' && block.event.kind==='assistant' && block.event.text && block.event.text.trim()) {
+          rows.push({
+            ...block.event,
+            liveProse:true,
+            ...(emittedLiveProse ? { suppressAuthor:true } : {}),
+          });
+          emittedLiveProse=true;
+        }
+      }
       hasLiveWork=true;
       const startIdx=records.indexOf(turn[0]);
-      const lw=liveWork(startIdx>=0 ? records.slice(startIdx) : turn, id, backgroundLabel);
+      const lw=liveWork(startIdx>=0 ? records.slice(startIdx) : turn, id, backgroundLabel, results);
       rows.push({
         ...lw,
         agentLabel:bgLabel,
         agentName:agentInfo ? agentInfo.name : '',
         agentCount:agentInfo ? agentInfo.count : 0,
         agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
+        liveAgents:liveAgents,
       });
       return;
     }
@@ -361,6 +388,7 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       agentName:agentInfo ? agentInfo.name : '',
       agentCount:agentInfo ? agentInfo.count : 0,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
+      liveAgents:liveAgents,
     });
   } else if (bgLabel && !hasLiveWork) {
     rows.push({
@@ -371,6 +399,7 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       agentCount:agentInfo ? agentInfo.count : 0,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
       startedAt:agentInfo && agentInfo.startedAt ? agentInfo.startedAt : 0,
+      liveAgents:liveAgents,
     });
   }
   return rows;

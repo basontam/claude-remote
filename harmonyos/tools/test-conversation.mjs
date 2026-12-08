@@ -34,8 +34,8 @@ const ios = process.argv.includes('--ios')
   ? runInNewContext(readAsset(new URL('../../ios/App/ConversationEngine.txt',import.meta.url),'utf8')+';Harmony')
   : undefined
 let comparisons = 0
-function conversationRows(records,active,fold,overrides,background='',busy=false) {
-  const rows = harmonyRows(records,active,fold,overrides,background,busy)
+function conversationRows(records,active,fold,overrides,background='',busy=false,idle=false) {
+  const rows = harmonyRows(records,active,fold,overrides,background,busy,idle)
   if (ios) {
     const cwd = '/workspace/claude'
     const rendered = JSON.parse(ios.project(records,active,fold,overrides,background,busy,cwd))
@@ -227,14 +227,31 @@ const steps=[{kind:'user',id:'run:0',text:'核对文件'},{kind:'assistant',id:'
 for(let i=0;i<40;i++) {
   steps.push({kind:'start',id:'call'+i,tool:'t'+i,name:'Read',text:'data/'+i},{kind:'result',id:'out'+i,tool:'t'+i,text:'long output'})
   const rows=conversationRows(steps,true,true,{})
-  assert.deepEqual(rows.map(r=>r.kind),['user','live-work'])
+  assert.deepEqual(rows.map(r=>r.kind),['user','assistant','live-work'])
   assert.equal(rows[1].text,'我正在核对文件。')
-  assert.equal(rows[1].detail,'已完成 · Read · data/'+i)
+  assert.equal(rows[1].liveProse,true)
+  assert.equal(rows[1].suppressAuthor,undefined)
+  assert.equal(rows[2].text,'我正在核对文件。')
+  assert.equal(rows[2].detail,'已完成 · Read · data/'+i)
+  assert.match(rows[2].summaryHeadline,/读取/)
 }
+steps.push({kind:'assistant',id:'mid2',text:'已核对完 40 个文件，准备汇总。'})
+const twoProseLive=conversationRows(steps,true,true,{})
+assert.deepEqual(twoProseLive.map(r=>r.kind),['user','assistant','assistant','live-work'])
+assert.equal(twoProseLive[1].suppressAuthor,undefined)
+assert.equal(twoProseLive[2].suppressAuthor,true)
+assert.equal(twoProseLive[2].liveProse,true)
+steps.push({kind:'start',id:'call-summary',tool:'t-sum',name:'Bash',text:'wc -l'},{kind:'result',id:'out-summary',tool:'t-sum',text:'40'})
 steps.push({kind:'assistant',id:'final',text:'总计 40 个文件。'},{kind:'end',id:'done',text:''})
 assert.deepEqual(conversationRows(steps,true,true,{}).map(r=>r.kind),['user','process','assistant'])
 assert.equal(conversationRows(steps,false,true,{})[2].text,'总计 40 个文件。')
-assert.equal(conversationRows(steps,false,true,{'run:0':true}).filter(r=>r.kind==='result').length,40)
+assert.equal(conversationRows(steps,false,true,{'run:0':true}).filter(r=>r.kind==='result').length,41)
+assert.ok(conversationRows(steps,false,true,{'run:0':true}).some(r=>r.kind==='assistant'&&r.inProcess&&r.text==='我正在核对文件。'))
+assert.ok(conversationRows(steps,false,true,{'run:0':true}).some(r=>r.kind==='assistant'&&r.inProcess&&r.text==='已核对完 40 个文件，准备汇总。'))
+// 终端权威空闲时，不因遗留未配对工具永远卡在 live-work
+const stalePending=[{kind:'user',id:'sp:0',text:'测试'},{kind:'start',id:'sp:1',tool:'sp-t1',name:'Bash',text:'sleep 1'}]
+assert.equal(conversationRows(stalePending,false,true,{},'',false,false).at(-1).kind,'live-work')
+assert.equal(conversationRows(stalePending,false,true,{},'',false,true).at(-1).kind,'process')
 const failedNoFinal=[{kind:'user',id:'f1:0',text:'运行脚本'},{kind:'thinking',id:'f1:1',text:'检查'},
   {kind:'start',id:'f1:2',tool:'t-fail',name:'Bash',text:'false'},{kind:'result',id:'f1:3',tool:'t-fail',failed:true,text:'exit 1'}]
 assert.deepEqual(conversationRows(failedNoFinal,false,true,{}).map(r=>r.kind),['user','process'])

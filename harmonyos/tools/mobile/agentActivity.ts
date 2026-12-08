@@ -6,6 +6,14 @@ export interface ActiveAgentRef {
   childId?: string
 }
 
+export interface ActiveAgentItem {
+  key: string
+  name: string
+  activity?: string
+  startedAt: number
+  phase: string
+}
+
 export interface ActiveAgentInfo {
   label: string
   count: number
@@ -13,6 +21,7 @@ export interface ActiveAgentInfo {
   status: string
   startedAt: number
   activeAgents: ActiveAgentRef[]
+  items: ActiveAgentItem[]
 }
 
 // Reconcile notifications and TaskStop receipts using the desktop transcript protocol.
@@ -28,6 +37,8 @@ export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo |
   }
   const events = linkAgentPage({agents, pendingAgentNotices:new Map(), pendingAgentUpdates:new Map(), agentStops:new Set()}, records)
   const phases = new Map<string, {phase: AgentPhase; time?: number}>()
+  const names = new Map<string, string>()
+  const activities = new Map<string, string>()
   const labels = new Map<string, string>()
   const starts = new Map<string, number>()
   const children = new Map<string, string>()
@@ -39,6 +50,8 @@ export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo |
     if (!agent) continue
     if (agent.childId && !children.has(agent.key)) children.set(agent.key, agent.childId)
     if (agent.record === 'link') continue
+    if (agent.name) names.set(agent.key, agent.name.trim().replace(/\s+/g, ' '))
+    if (agent.activity) activities.set(agent.key, agent.activity.trim().replace(/\s+/g, ' '))
     if (agent.activity || agent.name) labels.set(agent.key, (agent.activity || agent.name)!.trim().replace(/\s+/g, ' '))
     const ts = event.time ? Date.parse(event.time) : NaN
     if (Number.isFinite(ts) && (!starts.has(agent.key) || ts < starts.get(agent.key)!)) starts.set(agent.key, ts)
@@ -54,11 +67,21 @@ export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo |
   const name = labels.get(active[0][0]) || ''
   let earliest = Infinity
   const activeAgents: ActiveAgentRef[] = []
-  for (const [key] of active) {
+  const items: ActiveAgentItem[] = []
+  for (const [key, entry] of active) {
     const t = starts.get(key)
     if (t && t < earliest) earliest = t
     const childId = children.get(key)
     activeAgents.push(childId ? {key, childId} : {key})
+    const agentName = names.get(key) || labels.get(key) || '子智能体'
+    const agentActivity = activities.get(key)
+    items.push({
+      key,
+      name: agentName,
+      ...(agentActivity && agentActivity !== agentName ? {activity: agentActivity} : {}),
+      startedAt: t && Number.isFinite(t) ? t : 0,
+      phase: entry.phase,
+    })
   }
   const label = (active.length > 1 ? active.length + ' 个子 Agent ' : '子 Agent ') + status + (name ? ' · ' + name : '')
   return {
@@ -68,6 +91,7 @@ export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo |
     status,
     startedAt: Number.isFinite(earliest) ? earliest : 0,
     activeAgents,
+    items,
   }
 }
 

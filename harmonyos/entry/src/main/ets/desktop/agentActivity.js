@@ -115,6 +115,8 @@ function activeAgentInfo(records) {
   }
   const events = linkAgentPage({ agents, pendingAgentNotices: /* @__PURE__ */ new Map(), pendingAgentUpdates: /* @__PURE__ */ new Map(), agentStops: /* @__PURE__ */ new Set() }, records);
   const phases = /* @__PURE__ */ new Map();
+  const names = /* @__PURE__ */ new Map();
+  const activities = /* @__PURE__ */ new Map();
   const labels = /* @__PURE__ */ new Map();
   const starts = /* @__PURE__ */ new Map();
   const children = /* @__PURE__ */ new Map();
@@ -126,6 +128,8 @@ function activeAgentInfo(records) {
     if (!agent) continue;
     if (agent.childId && !children.has(agent.key)) children.set(agent.key, agent.childId);
     if (agent.record === "link") continue;
+    if (agent.name) names.set(agent.key, agent.name.trim().replace(/\s+/g, " "));
+    if (agent.activity) activities.set(agent.key, agent.activity.trim().replace(/\s+/g, " "));
     if (agent.activity || agent.name) labels.set(agent.key, (agent.activity || agent.name).trim().replace(/\s+/g, " "));
     const ts = event.time ? Date.parse(event.time) : NaN;
     if (Number.isFinite(ts) && (!starts.has(agent.key) || ts < starts.get(agent.key))) starts.set(agent.key, ts);
@@ -141,11 +145,21 @@ function activeAgentInfo(records) {
   const name = labels.get(active[0][0]) || "";
   let earliest = Infinity;
   const activeAgents = [];
-  for (const [key] of active) {
+  const items = [];
+  for (const [key, entry] of active) {
     const t = starts.get(key);
     if (t && t < earliest) earliest = t;
     const childId = children.get(key);
     activeAgents.push(childId ? { key, childId } : { key });
+    const agentName = names.get(key) || labels.get(key) || "\u5B50\u667A\u80FD\u4F53";
+    const agentActivity = activities.get(key);
+    items.push({
+      key,
+      name: agentName,
+      ...agentActivity && agentActivity !== agentName ? { activity: agentActivity } : {},
+      startedAt: t && Number.isFinite(t) ? t : 0,
+      phase: entry.phase
+    });
   }
   const label = (active.length > 1 ? active.length + " \u4E2A\u5B50 Agent " : "\u5B50 Agent ") + status + (name ? " \xB7 " + name : "");
   return {
@@ -154,7 +168,8 @@ function activeAgentInfo(records) {
     name,
     status,
     startedAt: Number.isFinite(earliest) ? earliest : 0,
-    activeAgents
+    activeAgents,
+    items
   };
 }
 function activeAgentRefs(records) {

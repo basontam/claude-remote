@@ -80,6 +80,8 @@ export default class EntryAbility extends UIAbility {
     await this.mainWindow.setWindowSystemBarProperties({ statusBarColor:'#00000000', navigationBarColor:'#00000000' });
     AppStorage.setOrCreate('appForeground', true);
     AppStorage.setOrCreate('appResumeSeq', 0);
+    AppStorage.setOrCreate('unreadBadgeTotal', taskNotifier.getTotalUnread());
+    AppStorage.setOrCreate('unreadBadgeVersion', 0);
     this.syncColorMode();
     try {
       const envCb: EnvironmentCallback = {
@@ -111,7 +113,9 @@ export default class EntryAbility extends UIAbility {
     this.mainWindow.on('avoidAreaChange', this.updateInsets);
     this.mainWindow.on('windowSizeChange', this.updateInsets);
     setTimeout(() => {
-      void taskNotifier.ensurePermission(this.context);
+      void taskNotifier.ensurePermission(this.context).then(() => {
+        void taskNotifier.syncSystemBadge(taskNotifier.getTotalUnread());
+      });
     }, 900);
   }
   onForeground(): void {

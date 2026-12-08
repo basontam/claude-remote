@@ -5,7 +5,7 @@ import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWi
 import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks, parseDiff, ParsedDiff } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
-import { conversationRows, activeAgentRefs, ActiveAgentRef, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
+import { conversationRows, activeAgentRefs, ActiveAgentRef, ActiveAgentItem, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
 import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
@@ -384,6 +384,7 @@ struct LiveWorkCard {
   @Prop compact: boolean = false;
   @State nowMs: number = Date.now();
   @State expanded: boolean = false;
+  @State openStepId: string = '';
   private mountMs: number = Date.now();
   private lastCmdKey: string = '';
   private cmdBaseMs: number = Date.now();
@@ -470,12 +471,13 @@ struct LiveWorkCard {
 
   private canExpand(): boolean {
     const steps = this.row.liveSteps || [];
-    return steps.length > 0 || (this.row.kind === 'live-work' && Boolean((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel));
+    const agents = this.row.liveAgents || [];
+    return steps.length > 0 || agents.length > 0 || (this.row.kind === 'live-work' && Boolean((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel));
   }
 
   build() {
     Column({ space: 6 }) {
-      // Single-line Codex/Antigravity active bar: official 3-dot orbital animation + active command + fresh per-command ticking timer.
+      // Unified single-line active capsule: 3-dot orbit + active action + subagent/failure pills + single ticking timer.
       Row({ space: 6 }) {
         if (this.working) {
           MacWorkMotion({ marker: this.row.kind === 'live-agents' ? 'agentWorkPulse' : 'mainWorkPulse', tint: '#D97757', boxSize: this.compact ? 16 : 18 })
@@ -497,13 +499,44 @@ struct LiveWorkCard {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        if (this.row.kind === 'live-work' && (this.row.agentCount || 0) > 0 && this.row.activeToolName !== 'Agent') {
+          Text((this.row.agentCount || 0) > 1 ? String(this.row.agentCount) + ' 子智能体' : '子智能体')
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ACCENT_BRAND)
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(999)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .flexShrink(0)
+        }
+        if ((this.row.failedCount || 0) > 0) {
+          Text(String(this.row.failedCount) + ' 失败')
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#D97706')
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(999)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .flexShrink(0)
+        }
         Text(formatClockElapsed(this.cmdBaseMs, this.nowMs))
           .fontSize(this.compact ? 11 : 12)
           .fontFamily('monospace')
           .fontWeight(FontWeight.Medium)
           .fontColor(ACCENT_BRAND)
           .flexShrink(0)
-        if (this.row.liveSteps && this.row.liveSteps.length > 1) {
+        if (this.row.summaryHeadline) {
+          Text(this.row.summaryHeadline)
+            .fontSize(10)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 112 })
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(999)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .flexShrink(1)
+        } else if (this.row.liveSteps && this.row.liveSteps.length > 1) {
           Text(String(this.row.liveSteps.length) + '步')
             .fontSize(10)
             .fontColor($r('sys.color.font_secondary'))
@@ -522,58 +555,31 @@ struct LiveWorkCard {
         .padding({ left: 10, right: 10, top: this.compact ? 7 : 9, bottom: this.compact ? 7 : 9 })
         .borderRadius(11)
         .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .border((this.row.failedCount || 0) > 0 ? { width: 0.8, color: '#D97706' } : { width: 0 })
         .onClick(() => { if (this.canExpand()) this.expanded = !this.expanded; })
 
       if (this.expanded && this.canExpand()) {
         Column({ space: 4 }) {
-          if (this.row.liveSteps && this.row.liveSteps.length > 0) {
-            ForEach(this.row.liveSteps, (step: LiveStep) => {
+          if (this.row.liveAgents && this.row.liveAgents.length > 0) {
+            ForEach(this.row.liveAgents, (ag: ActiveAgentItem) => {
               Row({ space: 6 }) {
-                if (step.running) {
-                  Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
-                } else if (step.failed) {
-                  SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor(['#D9534F']).flexShrink(0)
-                } else {
-                  SymbolGlyph($r('sys.symbol.checkmark')).fontSize(10).fontColor(['#34986B']).flexShrink(0)
-                }
-                if (step.name) {
-                  Text(toolBadgeForName(step.name).tag)
-                    .fontSize(10)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(step.running ? toolBadgeForName(step.name).color : $r('sys.color.font_secondary'))
-                    .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
-                    .borderRadius(4)
-                    .backgroundColor($r('sys.color.comp_background_primary'))
-                    .flexShrink(0)
-                }
-                Text(step.command ? stripToolPrefix(step.command, step.name) : (step.text || '处理中'))
+                Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
+                Text('子智能体')
+                  .fontSize(10).fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND)
+                  .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                  .borderRadius(4).backgroundColor($r('sys.color.comp_background_primary')).flexShrink(0)
+                Text(ag.name + (ag.activity ? ' · ' + ag.activity : (ag.phase === 'queued' ? ' · 排队中' : '')))
                   .fontSize(this.compact ? 11.5 : 12.5)
-                  .fontFamily(step.command ? 'monospace' : 'sans-serif')
-                  .fontColor(step.running ? $r('sys.color.font_primary') : $r('sys.color.font_secondary'))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
-                if (step.running) {
-                  Text(formatClockElapsed(this.baseStart(step.startedAt || this.cmdBaseMs), this.nowMs))
-                    .fontSize(11)
-                    .fontFamily('monospace')
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(ACCENT_BRAND)
-                    .flexShrink(0)
-                } else if (step.durationMs && step.durationMs >= 100) {
-                  Text(formatStepDurationMs(step.durationMs))
-                    .fontSize(10.5)
-                    .fontFamily('monospace')
-                    .fontColor($r('sys.color.font_secondary'))
-                    .flexShrink(0)
-                }
+                  .fontColor($r('sys.color.font_primary'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                Text(formatClockElapsed(this.baseStart(ag.startedAt || this.row.agentStartedAt || this.row.startedAt), this.nowMs))
+                  .fontSize(11).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND).flexShrink(0)
               }.width('100%').alignItems(VerticalAlign.Center)
                 .padding({ left: 8, right: 8, top: 5, bottom: 5 })
                 .borderRadius(8)
                 .backgroundColor($r('sys.color.comp_background_tertiary'))
-            }, (step: LiveStep, idx: number) => step.id + ':' + String(idx) + ':' + String(step.running) + ':' + String(step.failed))
-          }
-          if (this.row.kind === 'live-work' && ((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel)) {
+            }, (ag: ActiveAgentItem) => 'ag:' + ag.key + ':' + ag.phase + ':' + (ag.activity || ''))
+          } else if (this.row.kind === 'live-work' && ((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel)) {
             Row({ space: 6 }) {
               Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
               Text('子智能体')
@@ -590,6 +596,72 @@ struct LiveWorkCard {
               .padding({ left: 8, right: 8, top: 5, bottom: 5 })
               .borderRadius(8)
               .backgroundColor($r('sys.color.comp_background_tertiary'))
+          }
+          if (this.row.liveSteps && this.row.liveSteps.length > 0) {
+            ForEach(this.row.liveSteps, (step: LiveStep) => {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  if (step.running) {
+                    Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
+                  } else if (step.failed) {
+                    SymbolGlyph($r('sys.symbol.xmark')).fontSize(10).fontColor(['#D9534F']).flexShrink(0)
+                  } else {
+                    SymbolGlyph($r('sys.symbol.checkmark')).fontSize(10).fontColor(['#34986B']).flexShrink(0)
+                  }
+                  if (step.name) {
+                    Text(toolBadgeForName(step.name).tag)
+                      .fontSize(10)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(step.running ? toolBadgeForName(step.name).color : $r('sys.color.font_secondary'))
+                      .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                      .borderRadius(4)
+                      .backgroundColor($r('sys.color.comp_background_primary'))
+                      .flexShrink(0)
+                  }
+                  Text(step.command ? stripToolPrefix(step.command, step.name) : (step.text || '处理中'))
+                    .fontSize(this.compact ? 11.5 : 12.5)
+                    .fontFamily(step.command ? 'monospace' : 'sans-serif')
+                    .fontColor(step.running ? $r('sys.color.font_primary') : $r('sys.color.font_secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  if (step.running) {
+                    Text(formatClockElapsed(this.baseStart(step.startedAt || this.cmdBaseMs), this.nowMs))
+                      .fontSize(11)
+                      .fontFamily('monospace')
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(ACCENT_BRAND)
+                      .flexShrink(0)
+                  } else if (step.durationMs && step.durationMs >= 100) {
+                    Text(formatStepDurationMs(step.durationMs))
+                      .fontSize(10.5)
+                      .fontFamily('monospace')
+                      .fontColor($r('sys.color.font_secondary'))
+                      .flexShrink(0)
+                  }
+                }.width('100%').alignItems(VerticalAlign.Center)
+                  .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                  .borderRadius(8)
+                  .backgroundColor($r('sys.color.comp_background_tertiary'))
+                  .onClick(() => {
+                    if (step.detail) {
+                      this.openStepId = this.openStepId === step.id ? '' : step.id;
+                    }
+                  })
+                if (step.detail && this.openStepId === step.id) {
+                  Text(step.detail)
+                    .fontSize(11)
+                    .fontFamily('monospace')
+                    .lineHeight(16)
+                    .fontColor(step.failed ? '#D9534F' : $r('sys.color.font_secondary'))
+                    .copyOption(CopyOptions.InApp)
+                    .width('100%')
+                    .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+                    .borderRadius(7)
+                    .backgroundColor($r('sys.color.comp_background_primary'))
+                }
+              }.width('100%')
+            }, (step: LiveStep, idx: number) => step.id + ':' + String(idx) + ':' + String(step.running) + ':' + String(step.failed) + ':' + String(this.openStepId === step.id))
           }
         }.width('100%').padding({ left: 8 })
           .border({ width: { left: 2 }, color: $r('sys.color.comp_divider') })
@@ -895,12 +967,14 @@ struct Index {
   @StorageProp('winWidthVp') winWidthVp: number = 0;
   @StorageProp('winHeightVp') winHeightVp: number = 0;
   @StorageProp('folded') folded: boolean = false;
-  @StorageProp('appForeground') appForeground: boolean = true;
+  @StorageProp('appForeground') @Watch('onViewVisibilityChanged') appForeground: boolean = true;
   @StorageProp('appResumeSeq') @Watch('onAppResume') appResumeSeq: number = 0;
   @StorageProp('networkOnline') networkOnline: boolean = true;
   @StorageProp('networkChangeSeq') @Watch('onNetworkChange') networkChangeSeq: number = 0;
   @StorageProp('networkLostSeq') @Watch('onNetworkLost') networkLostSeq: number = 0;
   @StorageProp('notifyOpenSid') @Watch('onNotifyOpenSid') notifyOpenSid: string = '';
+  @StorageProp('unreadBadgeTotal') unreadBadgeTotal: number = 0;
+  @StorageProp('unreadBadgeVersion') unreadBadgeVersion: number = 0;
   @State showSplash: boolean = true;
   @State splashOpacity: number = 1;
   @State promptDetailOpen: boolean = false;
@@ -930,8 +1004,8 @@ struct Index {
   private readonly restingComposerHeight: number = 50;
   @State presentSheet: boolean = true;
   private sheetResizeTimer: number = -1;
-  @State workspace: boolean = true;
-  @State panel: string = '';
+  @State @Watch('onViewVisibilityChanged') workspace: boolean = true;
+  @State @Watch('onViewVisibilityChanged') panel: string = '';
   private afterPairing: string = '';
   @State host: Host = { name: '', address: '', port: '22', user: '', pin: '' };
   @State devices: Host[] = [];
@@ -955,7 +1029,7 @@ struct Index {
   private firstCatalogRow: number = 0;
   @State saved: Session[] = [];
   @State sidebarTarget?: Session = undefined;
-  @State selected: string = '';
+  @State @Watch('onViewVisibilityChanged') selected: string = '';
   @State titleText: string = '';
   @State messages: Message[] = [];
   @State liveWorkRow?: Message = undefined;
@@ -1163,9 +1237,39 @@ struct Index {
       if (this.connectingSid === target.id) this.connectingSid = '';
     }
   }
+  private isViewingSessionForeground(sid: string): boolean {
+    if (!sid || !this.appForeground || this.selected !== sid) return false;
+    if (this.panel) return false;
+    if (this.effWidthVp() < 600 && this.workspace) return false;
+    return true;
+  }
+  private clearVisibleSessionBadge(): void {
+    if (this.selected && this.isViewingSessionForeground(this.selected) && taskNotifier.getSessionUnread(this.selected) > 0) {
+      void taskNotifier.clearSessionUnread(this.selected);
+    }
+  }
+  private onViewVisibilityChanged(): void {
+    this.clearVisibleSessionBadge();
+  }
+  private sessionUnreadCount(sid: string): number {
+    // Reference unreadBadgeVersion so ArkUI re-evaluates badge counts reactively.
+    const _v = this.unreadBadgeVersion;
+    if (_v < 0) return 0;
+    return taskNotifier.getSessionUnread(sid);
+  }
+  private formatBadgeCount(count: number): string {
+    return count > 99 ? '99+' : String(count);
+  }
   private onNotifyOpenSid(): void {
     const sid = this.notifyOpenSid;
-    if (!sid || sid === this.selected) return;
+    if (!sid) return;
+    AppStorage.setOrCreate('notifyOpenSid', '');
+    void taskNotifier.clearSessionUnread(sid);
+    this.panel = '';
+    if (sid === this.selected) {
+      this.workspace = false;
+      return;
+    }
     const match = this.saved.find((s: Session) => s.id === sid);
     if (match) this.openSavedImmediate(match);
   }
@@ -1178,6 +1282,9 @@ struct Index {
     this.notifySid = '';
     liveViewActivity.clear();
   }
+  private isTerminalAuthoritativeIdle(): boolean {
+    return this.ready && !this.conflict?.busyExternal && (this.screen.phase === 'idle' || this.screen.phase === 'draft') && this.screen.nativeInput !== 'busy' && !this.screen.backgroundTasks;
+  }
   private syncLiveView(): void {
     const sid = this.selected;
     if (!sid || !this.live) {
@@ -1188,6 +1295,7 @@ struct Index {
     const live = this.liveWorkRow;
     const stepCount = live?.liveSteps ? live.liveSteps.length : 0;
     const subagents = live?.agentCount ?? 0;
+    const terminalIdle = this.isTerminalAuthoritativeIdle();
 
     let phase: LiveWorkPhase = 'idle';
     let shortTitle = '工作中';
@@ -1212,6 +1320,8 @@ struct Index {
       detail = (live.agentLabel || live.text || '子代理运行中').slice(0, 64);
       actionId = 'agents:' + live.id;
       startedAtMs = live.agentStartedAt || live.startedAt;
+    } else if (terminalIdle) {
+      phase = 'idle';
     } else if (live && live.activeToolName && live.activeToolName !== 'thinking') {
       phase = 'tool';
       let startPath: string | undefined = undefined;
@@ -1270,7 +1380,7 @@ struct Index {
     }
     if (!this.wasWorkingForNotify || this.notifySid !== sid) return;
     if (this.question || this.approvals.length > 0) return;
-    if (this.screen.phase !== 'idle') return;
+    if (!this.isTerminalAuthoritativeIdle()) return;
     let finishedMsg: Message | undefined = undefined;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       if (this.messages[i].turnStats) {
@@ -1278,8 +1388,10 @@ struct Index {
         break;
       }
     }
-    if (!finishedMsg || !finishedMsg.turnStats) return;
-    const endKey = sid + ':' + finishedMsg.id + ':' + String(finishedMsg.turnStats.finishedAt);
+    const lastId = finishedMsg ? finishedMsg.id : (this.messages.length > 0 ? this.messages[this.messages.length - 1].id : 'idle');
+    const endKey = finishedMsg && finishedMsg.turnStats
+      ? (sid + ':' + finishedMsg.id + ':' + String(finishedMsg.turnStats.finishedAt))
+      : (sid + ':term-idle:' + lastId);
     if (endKey === this.lastNotifiedEndKey) {
       this.wasWorkingForNotify = false;
       return;
@@ -1287,16 +1399,17 @@ struct Index {
     if (this.pendingNotifyTimer >= 0) return;
     const targetSid = sid;
     const targetTitle = this.titleText || 'Claude Remote';
-    const preview = finishedMsg.kind === 'assistant' ? (finishedMsg.text || '') : '任务已完成，点击查看结果';
-    const statsText = formatTurnStatsText(finishedMsg.turnStats);
+    const preview = finishedMsg && finishedMsg.kind === 'assistant' ? (finishedMsg.text || '') : '任务已完成，点击查看结果';
+    const statsText = finishedMsg && finishedMsg.turnStats ? formatTurnStatsText(finishedMsg.turnStats) : '';
     this.pendingNotifyTimer = setTimeout(() => {
       this.pendingNotifyTimer = -1;
       if (this.selected !== targetSid || !this.wasWorkingForNotify) return;
       const stillWorking = Boolean(this.liveWorkRow) || this.screen.phase === 'busy' || this.screen.nativeInput === 'busy' || Boolean(this.screen.backgroundTasks);
-      if (stillWorking || this.question || this.approvals.length > 0 || this.screen.phase !== 'idle') return;
+      if (stillWorking || this.question || this.approvals.length > 0 || !this.isTerminalAuthoritativeIdle()) return;
       this.wasWorkingForNotify = false;
       this.lastNotifiedEndKey = endKey;
-      void taskNotifier.notifyTaskCompleted(this.core.context, targetSid, targetTitle, preview, statsText);
+      const addBadge = !this.isViewingSessionForeground(targetSid);
+      void taskNotifier.notifyTaskCompleted(this.core.context, targetSid, targetTitle, preview, statsText, addBadge);
       liveViewActivity.sync({
         sid: targetSid,
         sessionTitle: targetTitle,
@@ -1307,7 +1420,7 @@ struct Index {
         stepCount: 0,
         activeSubagents: 0
       });
-    }, 1500);
+    }, 1200);
   }
   private clearReconnectTimer(): void {
     if (this.reconnectTimer >= 0) {
@@ -1588,6 +1701,7 @@ struct Index {
   }
   private onAppResume(): void {
     if (this.appResumeSeq > 0) {
+      this.clearVisibleSessionBadge();
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       this.startPolling();
@@ -2847,6 +2961,7 @@ struct Index {
   }
   private openSavedImmediate(s: Session, forceConnect: boolean = false): void {
     this.sidebarTarget = undefined;
+    void taskNotifier.clearSessionUnread(s.id);
     if (this.busy) {
       if (this.connectingSid === s.id) {
         if (this.selected === s.id) this.workspace = false;
@@ -2940,6 +3055,7 @@ struct Index {
   private async closeSaved(s:Session):Promise<void> {
     await this.core.detachSession(s.id);
     this.clearTakenOver(s.id);
+    void taskNotifier.clearSessionUnread(s.id);
     this.syncConnectedSids();
     const next=this.saved.filter((item:Session) => item.id!==s.id);
     await this.core.save(this.storage('sessions'),JSON.stringify(next));
@@ -3162,7 +3278,8 @@ struct Index {
   }
   private updateRows(): void {
     const terminalBusy = this.screen.phase === 'busy' || this.screen.nativeInput === 'busy';
-    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy);
+    const terminalIdle = this.isTerminalAuthoritativeIdle();
+    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy, terminalIdle);
     let liveRow: Message | undefined = undefined;
     if (rows.length > 0 && (rows[rows.length - 1].kind === 'live-work' || rows[rows.length - 1].kind === 'live-agents')) {
       liveRow = rows.pop();
@@ -3652,10 +3769,25 @@ struct Index {
       .accessibilityText(label).onClick(action)
   }
   @Builder
-  sideButton() {
+  sideButton(showBadge: boolean = false) {
     Button({type:ButtonType.Circle}) {
-      Row() { Rect().width(2).height(13).margin({left: 4.5}).fill($r('sys.color.font_primary')) }
-        .width(20).height(16).border({width:1.5,color:$r('sys.color.font_primary'),radius:3})
+      Badge({
+        count: showBadge ? this.unreadBadgeTotal : 0,
+        maxCount: 99,
+        position: BadgePosition.RightTop,
+        style: {
+          color: Color.White,
+          fontSize: 10,
+          fontWeight: FontWeight.Medium,
+          badgeSize: 16,
+          badgeColor: $r('sys.color.ohos_id_color_badge_red'),
+          borderColor: $r('sys.color.comp_background_primary'),
+          borderWidth: 1
+        }
+      }) {
+        Row() { Rect().width(2).height(13).margin({left: 4.5}).fill($r('sys.color.font_primary')) }
+          .width(20).height(16).border({width:1.5,color:$r('sys.color.font_primary'),radius:3})
+      }
     }.width(this.isCompactLandscape() ? 34 : 38).height(this.isCompactLandscape() ? 34 : 38)
       .padding(0).backgroundColor(Color.Transparent)
       .accessibilityText(this.effWidthVp() >= 600 && this.rail ? '收起侧边栏' : '展开侧边栏').onClick(() => this.toggle())
@@ -3755,7 +3887,7 @@ struct Index {
       Row({space: this.isCompactLandscape() ? 6 : 8}) {
         Image($r('app.media.app_icon')).width(this.isCompactLandscape() ? 20 : 25).height(this.isCompactLandscape() ? 20 : 25)
         Text('Claude Remote').fontWeight(FontWeight.Bold).fontSize(this.isCompactLandscape() ? 15 : 18).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-        if (this.effWidthVp() >= 600) { this.sideButton() }
+        if (this.effWidthVp() >= 600) { this.sideButton(false) }
       }.width('100%').height(this.isCompactLandscape() ? 44 : 56).alignItems(VerticalAlign.Center)
       Row() {
         Text('远端工作区').fontSize(this.isCompactLandscape() ? 18 : 23).fontWeight(FontWeight.Bold).layoutWeight(1)
@@ -3791,6 +3923,20 @@ struct Index {
               Row({space:4}) {
                 Text(s.summary || s.id).layoutWeight(1).maxLines(this.isCompactLandscape() ? 1 : 2).textOverflow({overflow:TextOverflow.Ellipsis})
                   .fontSize(this.isCompactLandscape() ? 14 : 16).fontWeight(FontWeight.Medium)
+                if (this.sessionUnreadCount(s.id) > 0) {
+                  Text(this.formatBadgeCount(this.sessionUnreadCount(s.id)))
+                    .id('sessionUnreadBadge-' + s.id)
+                    .fontSize(10)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Color.White)
+                    .textAlign(TextAlign.Center)
+                    .height(16)
+                    .constraintSize({ minWidth: 16 })
+                    .padding({ left: 4.5, right: 4.5 })
+                    .borderRadius(8)
+                    .backgroundColor($r('sys.color.ohos_id_color_badge_red'))
+                    .border({ width: 1, color: $r('app.color.workspace_surface') })
+                }
                 if (this.isSessionConnected(s.id)) {
                   ConnectionLabel({online:true,label:'已连接',labelSize:this.isCompactLandscape() ? 10 : 11,marker:'sessionOnlineDot'})
                 } else if (this.connectingSid === s.id) {
@@ -3840,7 +3986,7 @@ struct Index {
             .backgroundColor(this.selected === s.id ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
             .id('savedRow-'+s.id).onClick(() => { this.openSavedImmediate(s); })
           }
-        },(s: Session) => s.id + ':' + (this.isSessionConnected(s.id) ? '1' : '0') + ':' + (this.connectingSid === s.id ? '1' : '0') + ':' + (this.isTakenOver(s.id) ? '1' : '0') + ':' + (this.selected === s.id ? '1' : '0') + ':' + (s.summary || ''))
+        },(s: Session) => s.id + ':' + (this.isSessionConnected(s.id) ? '1' : '0') + ':' + (this.connectingSid === s.id ? '1' : '0') + ':' + (this.isTakenOver(s.id) ? '1' : '0') + ':' + (this.selected === s.id ? '1' : '0') + ':' + String(this.sessionUnreadCount(s.id)) + ':' + (s.summary || ''))
         if (!this.saved.length) { ListItem() {
           Text('还没有会话').width('100%').textAlign(TextAlign.Center).fontSize(this.isCompactLandscape() ? 13 : 14).fontColor($r('sys.color.font_secondary')).padding(this.isCompactLandscape() ? 14 : 20)
         } }
@@ -4215,7 +4361,7 @@ struct Index {
   chat() {
     Column() {
       Row({space:8}) {
-        if (this.effWidthVp() < 600 || !this.rail) { this.sideButton() }
+        if (this.effWidthVp() < 600 || !this.rail) { this.sideButton(true) }
         Column({space:2}) {
           Text(this.titleText || 'Claude Remote').fontSize(this.isCompactLandscape() ? 15 : 17).fontWeight(FontWeight.Bold).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           ConnectionLabel({online:this.live && (!this.selected || this.isSessionConnected(this.selected)),label:this.headerStatusLabel(),prefix:this.host.name ? this.host.name + ' ·' : '',labelSize:this.isCompactLandscape() ? 11 : 12,marker:'headerOnlineDot'})
@@ -4328,7 +4474,7 @@ struct Index {
                     .padding({ left: 10, right: 6, top: 3, bottom: 3 })
                     .border({ width: { left: 2 }, color: $r('sys.color.comp_divider') })
                 } else {
-                if (m.kind !== 'user') {
+                if (m.kind !== 'user' && !m.suppressAuthor) {
                   Row({space:5}) { Image($r('app.media.claude_mark')).width(this.isCompactLandscape() ? 15 : 18).height(this.isCompactLandscape() ? 15 : 18); Text(m.kind === 'assistant' ? 'Claude' : m.name || m.kind).fontSize(this.isCompactLandscape() ? 11 : 12) }
                 }
                 if (m.kind==='assistant' && m.text) {
@@ -4367,7 +4513,7 @@ struct Index {
                   },(ref:FileRef) => (ref.root || '') + '/' + ref.path + ':' + (ref.line || 0))
                 }
                 }
-                if (m.turnStats || (m.kind === 'assistant' && !m.inProcess && m.text.trim().length > 0)) {
+                if (m.turnStats || (m.kind === 'assistant' && !m.inProcess && !m.liveProse && m.text.trim().length > 0)) {
                   Column({space:0}) {
                     Divider().color($r('sys.color.comp_divider')).strokeWidth(0.5).margin({top:10,bottom:6})
                     Row({space:8}) {
@@ -4408,7 +4554,7 @@ struct Index {
                   bottom: (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result' || m.inProcess) ? 2 : 6
                 })
             }
-          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + ((m.kind === 'user' && this.bodyOf(m).files.length > 0) || (m.kind === 'assistant' && m.text.includes('![')) ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : '') + (this.effWidthVp() >= 600 ? ':W' : ':N'))
+          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + ((m.kind === 'user' && this.bodyOf(m).files.length > 0) || (m.kind === 'assistant' && m.text.includes('![')) ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : '') + (m.liveProse ? ':lp' : '') + (m.suppressAuthor ? ':sa' : '') + (this.effWidthVp() >= 600 ? ':W' : ':N'))
           if (this.liveWorkRow) {
             ListItem() {
               Column() {
