@@ -11,6 +11,7 @@ import {
   formatWorkDuration,
   groupConversationRecords,
   isTurnCompleted,
+  parseLiveStatusText,
   partitionTurnBlocks,
   summarizeWorkProcess,
   type TurnBlock,
@@ -186,6 +187,32 @@ describe('ConversationTurn 折叠渲染行为', () => {
     expect(html).not.toContain('内部思考细节XYZ')
   })
 
+  it('运行中由底部统一胶囊接管时直出中间正文、隐藏重复执行过程框和提前页脚；完成后按方案 B 一并折叠', () => {
+    const liveHandled = renderToStaticMarkup(createElement(ConversationTurn, {
+      ...baseProps,
+      completed: false,
+      liveHandledByBar: true,
+      autoCollapse: true,
+    }))
+    expect(liveHandled).toContain('中间过渡说明ABC')
+    expect(liveHandled).toContain('这是最终结论内容')
+    expect(liveHandled).not.toContain('chat-work-summary')
+    expect(liveHandled).not.toContain('执行过程')
+    expect(liveHandled).not.toContain('chat-turn-stats')
+    expect(liveHandled).not.toContain('chat-deliveries')
+
+    const parsed = parseLiveStatusText('· Germinating... (14m 57s · ↓ 46.6k tokens · thought for 1s)')
+    expect(parsed).toEqual({
+      label: 'Germinating...',
+      tokens: '↓ 46.6k',
+      thought: 'thought for 1s',
+    })
+    expect(parseLiveStatusText('✳ Working… (8m 2s · ↓ 25.9k tokens)')).toEqual({
+      label: 'Working…',
+      tokens: '↓ 25.9k',
+    })
+  })
+
   it('运行中轮次、搜索命中折叠内部、以及关闭自动折叠时均保持展开', () => {
     const running = renderToStaticMarkup(createElement(ConversationTurn, {
       ...baseProps,
@@ -296,5 +323,54 @@ describe('ConversationTurn 折叠渲染行为', () => {
     expect(grouped.turns).toHaveLength(1)
     expect(grouped.turns[0][0].id).toBe('u1')
     expect(grouped.endedTurns.has('u1')).toBe(true)
+  })
+
+  it('无最终答复但中途存在 grep 等非零工具的多步调试轮次仍应可折叠，并以末尾失败工具分段保护排查', () => {
+    // 场景 1：中途 grep 返回非零退出码后继续执行工具与思考（如自动压缩切轮或被新消息接续），整段过程应可自动折叠并在摘要标红
+    const midFailedTurn: TurnBlock[] = [
+      { type: 'event', event: ev('u1', 'user', { text: '检查最后几页重叠问题' }) },
+      { type: 'event', event: ev('t1', 'start', { tool: 'c1', name: 'Bash', text: 'grep -n beat ch7.html' }) },
+      { type: 'event', event: ev('a1', 'assistant', { text: '正在逐帧看第 6、7 章截图…' }) },
+      { type: 'event', event: ev('t2', 'start', { tool: 'c2', name: 'Bash', text: 'cat ch7.html' }) },
+      { type: 'event', event: ev('th1', 'thinking', { text: '接下来我会写一个复现脚本…' }) },
+    ]
+    const midFailResults = new Map<string, Event>([
+      ['c1', ev('r1', 'result', { tool: 'c1', failed: true, code: 1 })],
+      ['c2', ev('r2', 'result', { tool: 'c2', failed: false, code: 0 })],
+    ])
+    const midPart = partitionTurnBlocks(midFailedTurn, midFailResults)
+    expect(midPart.collapsible).toBe(true)
+    expect(midPart.process).toHaveLength(4)
+    expect(midPart.final).toHaveLength(0)
+    expect(summarizeWorkProcess(midPart.process, midFailResults).failedCount).toBe(1)
+
+    // 场景 2：多步过程以失败工具收尾时，折叠前置中间步骤、仅保留末尾失败工具在外层便于定位
+    const endFailedTurn: TurnBlock[] = [
+      { type: 'event', event: ev('u2', 'user', { text: '运行完整构建' }) },
+      { type: 'event', event: ev('th2', 'thinking', { text: '先检查配置' }) },
+      { type: 'event', event: ev('t3', 'start', { tool: 'c3', name: 'Read', path: 'package.json' }) },
+      { type: 'event', event: ev('t4', 'start', { tool: 'c4', name: 'Bash', text: 'npm run build' }) },
+    ]
+    const endFailResults = new Map<string, Event>([
+      ['c3', ev('r3', 'result', { tool: 'c3', failed: false })],
+      ['c4', ev('r4', 'result', { tool: 'c4', failed: true, code: 1 })],
+    ])
+    const endPart = partitionTurnBlocks(endFailedTurn, endFailResults)
+    expect(endPart.collapsible).toBe(true)
+    expect(endPart.process).toHaveLength(2)
+    expect(endPart.final).toHaveLength(1)
+    expect(blocksContainEvent(endPart.final, 't4')).toBe(true)
+
+    // 场景 3：最终答复后若带空白 assistant，仍应正确识别最终答复并折叠前置工作过程
+    const trailingEmptyTurn: TurnBlock[] = [
+      { type: 'event', event: ev('u3', 'user', { text: '排查问题' }) },
+      { type: 'event', event: ev('t5', 'start', { tool: 'c5', name: 'Bash', text: 'grep foo bar' }) },
+      { type: 'event', event: ev('fin', 'assistant', { text: '已定位并修复完毕。' }) },
+      { type: 'event', event: ev('empty', 'assistant', { text: '   \n' }) },
+    ]
+    const trailPart = partitionTurnBlocks(trailingEmptyTurn, new Map([['c5', ev('r5', 'result', { tool: 'c5', failed: true })]]))
+    expect(trailPart.collapsible).toBe(true)
+    expect(blocksContainEvent(trailPart.process, 't5')).toBe(true)
+    expect(blocksContainEvent(trailPart.final, 'fin')).toBe(true)
   })
 })

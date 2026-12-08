@@ -1,7 +1,7 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
 import type {ControlPhase} from '../src/shared/sessionControls'
-import {outputDrewMode,queueIdleFromRead,queueInputMatches,readTerminalInputState,readTerminalQuota,sessionFooter,steerSequenceForHint,terminalPhase,usableQueueIdle} from '../src/renderer/utils/sessionFooter'
+import {outputDrewMode,queueIdleFromRead,queueInputMatches,readTerminalInputState,readTerminalQuota,readTerminalRuntimeState,sessionFooter,steerSequenceForHint,terminalPhase,usableQueueIdle} from '../src/renderer/utils/sessionFooter'
 
 function viewport(rows:string[],cursorY:number,cursorX=2,cols=150) {
   return {rows:rows.length,cols,buffer:{active:{cursorY,cursorX,baseY:7,getLine:(index:number)=>({
@@ -316,5 +316,39 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
       '  opus-4-7 · 5h 10%',
       '  opus-4-7 · 5h 20%',
     ],1,2,112))).toBeUndefined()
+  })
+
+  it('终端权威实时状态准确区分忙碌、后台子代理、待审批与已空闲',async()=>{
+    const term=new Terminal({allowProposedApi:true,cols:110,rows:14})
+    const write=(s:string)=>new Promise<void>(resolve=>term.write(s,resolve))
+    const frame=(body:string[],footer:string)=>'\x1b[2J\x1b[H'+[...body,'─'.repeat(110),'❯ ','─'.repeat(110),footer].join('\r\n')
+    try{
+      await write(frame(['\x1b[38;5;209m✻\x1b[0m Germinating... (14m 57s · ↓ 46.6k tokens)'],'  ⏵⏵ bypass permissions on · esc to interrupt'))
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        screenBusy:true,
+        backgroundRunning:false,
+        statusText:'✻ Germinating... (14m 57s · ↓ 46.6k tokens)',
+      })
+
+      await write(frame(['  2 local agents · ↓ to manage'],'  esc to cancel · 2 running'))
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        backgroundRunning:true,
+      })
+
+      await write(frame(['● 全部完成。'],'  ⏵⏵ bypass permissions on · ? for shortcuts'))
+      expect(readTerminalRuntimeState(term)).toEqual({
+        phase:'idle',
+        screenBusy:false,
+        backgroundRunning:false,
+      })
+
+      await write(frame(['Do you want to proceed?'],'  Esc to deny · Tab to amend'))
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'approval',
+        screenBusy:false,
+      })
+    }finally{term.dispose()}
   })
 })

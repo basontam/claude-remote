@@ -2565,64 +2565,70 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
         self.assertEqual(res["receipt"], "detached:1")
         self.assertEqual(detached_calls, [("detach-client", "-t", "/dev/pts/19")])
 
-    def test_host_confirm_detach_peers_kicks_other_clients_on_same_session(self):
+    def test_host_confirm_requires_complete_handoff_evidence(self):
         sid = "44444444-4444-4444-8444-444444444444"
-        tok = "55555555-5555-4555-8555-555555555555"
-        peer_tok = "66666666-6666-4666-8666-666666666666"
-        other_sid = "77777777-7777-4777-8777-777777777777"
-        list_stdout = "\n".join([
-            f"100\t1:$1:10\tttmux-claude--{sid}\t/dev/pts/10",
-            f"101\t1:$1:10\tttmux-claude--{sid}\t/dev/pts/11",
-            f"102\t1:$2:20\tttmux-claude--{other_sid}\t/dev/pts/12",
-        ])
-        detached = []
+        token = "55555555-5555-4555-8555-555555555555"
+        session = f"ttmux-claude--{sid}"
+        req = {"op": "host-confirm", "runtime": "managed", "sid": sid, "token": token, "detachPeers": True}
+        me = f"100\t1:$1:10\t{session}\t/dev/pts/10"
+        peer = f"101\t1:$1:10\t{session}\t/dev/pts/11"
+        second = f"103\t1:$1:10\t{session}\t/dev/pts/13"
+        other = "102\t1:$2:20\tother\t/dev/pts/12"
+        matched = ["python3", controls.SESSION_ENTRY_BIN, "attach", "managed", sid, token]
+        missing = {"confirmed": True, "detachedPeers": 0, "peersDetachComplete": False}
+        for label, rows, after, own_pids, outcomes, complete, metadata in [
+            ("alone", [me, other], None, [100], [], True, True),
+            ("handoff", [me, peer, other], [me, other], [100], [0], True, True),
+            ("list failed", 1, None, [100], [], False, False),
+            ("list timed out", controls.subprocess.TimeoutExpired("tmux", 4), None, [100], [], False, False),
+            ("no self", [me, peer], None, [], [], False, False),
+            ("ambiguous token", [me, peer], None, [100, 101], [], False, False),
+            ("incomplete row", [me, "101\tunknown"], None, [100], [], False, False),
+            ("missing self tty", [me.rsplit("\t", 1)[0] + "\t", peer], None, [100], [], False, True),
+            ("missing peer tty", [me, peer.rsplit("\t", 1)[0] + "\t"], None, [100], [], False, True),
+            ("partial detach", [me, peer, second], None, [100], [0, 1], False, True),
+            ("no detach receipt", [me, peer], None, [100], [OSError("lost")], False, True),
+            ("peer joined", [me, peer], [me, second], [100], [0], False, True),
+            ("recheck failed", [me, peer], 1, [100], [0], False, True),
+        ]:
+            with self.subTest(label=label):
+                listings = iter([rows] if after is None else [rows, after])
+                attempts = []
+                replies = iter(outcomes)
 
-        def fake_run(cmd, **kwargs):
-            r = Mock()
-            r.returncode = 0
-            r.stderr = ""
-            if cmd[0] == controls.SESSION_ENTRY_BIN and cmd[1] == "confirmed":
-                r.stdout = ""
-            elif cmd[:4] == ["tmux", "-L", "default", "list-clients"]:
-                r.stdout = list_stdout
-            elif cmd[:4] == ["tmux", "-L", "default", "detach-client"]:
-                detached.append(cmd[5])
-                r.stdout = ""
-            else:
-                raise AssertionError(f"Unexpected cmd: {cmd}")
-            return r
+                def fake_run(cmd, **kwargs):
+                    if cmd == [controls.SESSION_ENTRY_BIN, "confirmed", "managed", sid, token]:
+                        return SimpleNamespace(returncode=0)
+                    if cmd[:4] == ["tmux", "-L", "default", "list-clients"]:
+                        listed = next(listings)
+                        if isinstance(listed, BaseException):
+                            raise listed
+                        if isinstance(listed, int):
+                            return SimpleNamespace(returncode=listed, stdout="")
+                        return SimpleNamespace(returncode=0, stdout="\n".join(listed))
+                    self.assertEqual(cmd[:5], ["tmux", "-L", "default", "detach-client", "-t"])
+                    attempts.append(cmd[5])
+                    outcome = next(replies)
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    return SimpleNamespace(returncode=outcome)
 
-        def fake_read_text(self_path, *args, **kwargs):
-            s = str(self_path)
-            if s.endswith("/100/stat"):
-                return "100 (tmux) S 200 100 100"
-            if s.endswith("/101/stat"):
-                return "101 (tmux) S 201 101 101"
-            raise OSError("missing")
+                def stat(path):
+                    pid = int(path.parent.name)
+                    return f"{pid} (tmux) S {pid+100}"
 
-        def fake_read_bytes(self_path):
-            s = str(self_path)
-            if s.endswith("/200/cmdline"):
-                return f"python3\0/usr/local/bin/serversync-session\0attach\0managed\0{sid}\0{tok}\0".encode()
-            if s.endswith("/201/cmdline"):
-                return f"python3\0/usr/local/bin/serversync-session\0attach\0managed\0{sid}\0{peer_tok}\0".encode()
-            raise OSError("missing")
-
-        with patch.object(controls.subprocess, "run", side_effect=fake_run), \
-             patch.object(controls.Path, "read_text", fake_read_text), \
-             patch.object(controls.Path, "read_bytes", fake_read_bytes):
-            res = controls.host_probe({
-                "op": "host-confirm",
-                "runtime": "managed",
-                "sid": sid,
-                "token": tok,
-                "detachPeers": True,
-            })
-        self.assertEqual(res["confirmed"], True)
-        self.assertEqual(res["identity"], "1:$1:10")
-        self.assertEqual(res["session"], f"ttmux-claude--{sid}")
-        self.assertEqual(res["detachedPeers"], 1)
-        self.assertEqual(detached, ["/dev/pts/11"])
+                with patch.object(controls.subprocess, "run", side_effect=fake_run), \
+                     patch.object(controls.Path, "read_text", stat), \
+                     patch.object(controls, "arguments", side_effect=lambda p: matched if int(p)-100 in own_pids else ["tmux"]):
+                    res = controls.host_probe(req)
+                expected = dict(missing, detachedPeers=outcomes.count(0), peersDetachComplete=complete)
+                if metadata:
+                    expected.update(identity="1:$1:10", session=session)
+                self.assertEqual(res, expected)
+                self.assertEqual(attempts, ["/dev/pts/11", "/dev/pts/13"][:len(outcomes)])
+        with patch.object(controls.subprocess, "run", return_value=SimpleNamespace(returncode=1)) as run:
+            self.assertEqual(controls.host_probe(req), {"confirmed": False})
+            run.assert_called_once()
 
     def test_host_probe_list_sessions_incremental_and_ensure_validation(self):
         import tempfile

@@ -161,26 +161,11 @@ function blockHasWork(block: TurnBlock): boolean {
   return false
 }
 
-function countFailedInBlocks(blocks: TurnBlock[], results: Map<string, Event>): number {
-  let failed = 0
-  for (const block of blocks) {
-    if (block.type === 'tool-group') {
-      for (const item of block.items) {
-        if (item.tool && results.get(item.tool)?.failed) failed++
-      }
-    } else if (block.type === 'event' && block.event.kind === 'start') {
-      if (block.event.tool && results.get(block.event.tool)?.failed) failed++
-    }
-  }
-  return failed
+function endsWithFailedTool(block: TurnBlock, results: Map<string, Event>): boolean {
+  const last = block.type === 'tool-group' ? block.items.at(-1) : block.type === 'event' ? block.event : undefined
+  return last?.kind === 'start' && last.tool !== undefined && results.get(last.tool)?.failed === true
 }
 
-/**
- * 将一轮对话按「用户输入前缀 / 可折叠工作过程（思考、工具、中间说明）/ 最终答复正文」切分。
- * - 纯问答（无思考且无工具）或纯命令轮次不生成折叠块。
- * - 最终答复之前的全部思考、工具和中间过渡性说明归入 process；末尾连续最终答复（及末尾 notice）留在外层。
- * - 若不存在最终答复且工具出现失败，保持展开，避免隐藏报错信息。
- */
 export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Event>): PartitionedTurnBlocks {
   if (!blocks.some(blockHasWork)) {
     return { collapsible: false, leading: blocks, process: [], final: [] }
@@ -206,7 +191,8 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
       splitIdx--
       continue
     }
-    if (candidate.type === 'event' && candidate.event.kind === 'notice' && !sawFinalAssistant) {
+    if (!sawFinalAssistant && (candidate.type === 'command-divider' ||
+        (candidate.type === 'event' && (candidate.event.kind === 'notice' || candidate.event.kind === 'assistant')))) {
       splitIdx--
       continue
     }
@@ -221,13 +207,12 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
     }
   }
 
-  // 无最终答复的纯工具/思考轮次：无失败且包含多步过程时也可折叠，有失败则保持展开以便排查
-  if (!sawFinalAssistant) {
-    const process = body.slice(0, splitIdx)
-    const final = body.slice(splitIdx)
-    const failed = countFailedInBlocks(process, results)
-    if (failed === 0 && process.length >= 2 && process.some(blockHasWork)) {
-      return { collapsible: true, leading, process, final }
+  if (!sawFinalAssistant && splitIdx >= 2) {
+    // 最后一步失败时保留在外层；中途失败仍计入折叠摘要。
+    const processEnd = endsWithFailedTool(body[splitIdx - 1], results) ? splitIdx - 1 : splitIdx
+    const process = body.slice(0, processEnd)
+    if (process.length >= 2 && process.some(blockHasWork)) {
+      return { collapsible: true, leading, process, final: body.slice(processEnd) }
     }
   }
 
@@ -265,6 +250,53 @@ const SEARCH_TOOLS = new Set(['Grep', 'Glob', 'ToolSearch', 'LSP', 'WebSearch', 
 const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const COMMAND_TOOLS = new Set(['Bash'])
 const AGENT_TOOLS = new Set(['Agent', 'Task'])
+
+export interface ParsedLiveStatus {
+  label: string
+  tokens?: string
+  thought?: string
+}
+
+/**
+ * 清洗 Claude Code 终端原生活动状态文案（如 `· Germinating... (14m 57s · ↓ 46.6k tokens · thought for 1s)`）：
+ * 去掉前导符号（UI 已有三点动效）和括号内重复耗时，提取可复用的 token 指标，避免同屏出现多重计时器。
+ */
+export function parseLiveStatusText(raw?: string): ParsedLiveStatus {
+  const cleaned = (raw || '').trim().replace(/^[✻✽✢✶✳∗·∴]+\s*/u, '').trim()
+  if (!cleaned) return { label: '' }
+  let label = cleaned
+  let tokens: string | undefined
+  let thought: string | undefined
+  const parenMatch = /\s*\(([^()]*)\)\s*$/.exec(cleaned)
+  if (parenMatch) {
+    const inside = parenMatch[1]
+    const segments = inside.split(/\s*[·•]\s*/).map(s => s.trim()).filter(Boolean)
+    const kept: string[] = []
+    for (const seg of segments) {
+      const tok = /(?:[↓↑]\s*)?\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?\b/i.exec(seg)
+      if (tok) {
+        tokens = tok[0].replace(/\s*tokens?\b/i, '').replace(/\s+/g, ' ').trim()
+        continue
+      }
+      if (/^thought\s+for\s+/i.test(seg)) {
+        thought = seg
+        continue
+      }
+      // 跳过纯耗时片段（例如 14m 57s / 8m 2s / 12s… / 1h 2m）
+      if (/^(?:\d+\s*h\s*)?(?:\d+\s*m\s*)?\d+(?:\.\d+)?\s*s(?:\.\.\.|…)?$/i.test(seg) || /^\d+\s*[hm](?:\.\.\.|…)?$/i.test(seg)) {
+        continue
+      }
+      kept.push(seg)
+    }
+    const base = cleaned.slice(0, parenMatch.index).trim()
+    label = kept.length > 0 ? `${base} (${kept.join(' · ')})` : base
+  }
+  return {
+    label: label || cleaned,
+    ...(tokens ? { tokens } : {}),
+    ...(thought ? { thought } : {}),
+  }
+}
 
 export function formatWorkDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 500) return ''

@@ -1,6 +1,6 @@
 {
   "name": "ttmux",
-  "version": "1.0.22",
+  "version": "1.0.23",
   "type": "module",
   "description": "Claude Remote 远端终端与工作区同步",
   "main": "dist/main/index.cjs",
@@ -29,7 +29,7 @@
     "@xterm/xterm": "^5.5.0",
     "electron-store": "^10.0.0",
     "jszip": "^3.10.1",
-    "katex": "^0.19.1",
+    "katex": "^0.16.47",
     "mammoth": "^1.12.0",
     "mermaid": "^12.4.1",
     "node-pty": "^1.0.0",

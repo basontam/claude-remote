@@ -42,14 +42,23 @@ function macAssetName(version: string, arch: string) {
 }
 
 function readMacManifest(raw: string, arch: string): UpdateInfo | null {
-  if (raw.length > 8192) return null
+  if (raw.length > 32768) return null
   const m = JSON.parse(raw)
   if (!m || typeof m.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(m.version) ||
       m.arch !== arch || m.file !== macAssetName(m.version, arch) ||
       typeof m.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(m.sha256) ||
       !Number.isSafeInteger(m.size) || m.size <= 0) return null
-  return { version: m.version, url: `${RELEASES_DOWNLOAD_BASE}v${m.version}/${m.file}`,
-    hash: m.sha256, hashAlgorithm: 'sha256', size: m.size }
+  const releaseNotes = typeof m.releaseNotes === 'string' ? m.releaseNotes : undefined
+  const releaseDate = typeof m.releaseDate === 'string' ? m.releaseDate : undefined
+  return {
+    version: m.version,
+    url: `${RELEASES_DOWNLOAD_BASE}v${m.version}/${m.file}`,
+    hash: m.sha256,
+    hashAlgorithm: 'sha256',
+    size: m.size,
+    ...(releaseNotes ? { releaseNotes } : {}),
+    ...(releaseDate ? { releaseDate } : {}),
+  }
 }
 
 export interface ParsedLatestYml {
@@ -221,7 +230,7 @@ const FOCUS_CHECK_COOLDOWN_MS = 15 * 60 * 1000
 export function setupAutoUpdater(
   getMainWindow: () => BrowserWindow | null,
   canInstall: (force?: boolean) => Promise<boolean>,
-  mac?: { arch: string; quit: () => void },
+  mac?: { arch: string; quit: () => void; onProgressIcon?: (state: { active: boolean; progress: number; installing?: boolean }) => void },
   authorize?: (event: Electron.IpcMainInvokeEvent) => void,
 ) {
   const currentVersion = app.getVersion()
@@ -230,7 +239,7 @@ export function setupAutoUpdater(
   let checking:Promise<UpdateInfo>|undefined
   let retryAt=0
   let lastAutoCheckAt=0
-  const releaseNotesCache = new Map<string, string>()
+  const releaseMetaCache = new Map<string, { releaseNotes: string; releaseDate: string }>()
   const macCache = mac ? join(app.getPath('userData'), 'update-cache') : undefined
   // 异常退出后仅清除本应用更新目录里按 UUID 命名的下载。
   const cacheReady = macCache ? readdir(macCache).then(names => Promise.all(
@@ -239,6 +248,7 @@ export function setupAutoUpdater(
   )).catch(error => { if (error.code !== 'ENOENT') mlog('Updater', '清理旧下载失败：'+error.message) }) : undefined
   let partialMacFile: string | undefined
   if (mac) cleanupMacDownload = () => {
+    mac.onProgressIcon?.({ active: false, progress: 0 })
     for (const file of [partialMacFile, downloadedFilePath]) {
       if (file) try { rmSync(file, {force:true}) } catch (error) { mlog('Updater', '清理下载失败：'+String(error)) }
     }
@@ -277,22 +287,25 @@ export function setupAutoUpdater(
     return false
   }
 
-  async function fetchOptionalReleaseNotes(version: string): Promise<string> {
-    const cached = releaseNotesCache.get(version)
+  async function fetchOptionalReleaseMeta(version: string): Promise<{ releaseNotes: string; releaseDate: string }> {
+    const cached = releaseMetaCache.get(version)
     if (cached !== undefined) return cached
-    if (Date.now() < retryAt) return ''
+    if (Date.now() < retryAt) return { releaseNotes: '', releaseDate: '' }
     try {
       const res = await fetch(
         `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/tags/v${version}`,
         { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ttmux-workbench' }, signal: AbortSignal.timeout(4000) },
       )
-      if (applyApiRateLimit(res) || !res.ok) return ''
-      const data = await res.json() as { body?: unknown }
-      const body = typeof data?.body === 'string' ? data.body : ''
-      releaseNotesCache.set(version, body)
-      return body
+      if (applyApiRateLimit(res) || !res.ok) return { releaseNotes: '', releaseDate: '' }
+      const data = await res.json() as { body?: unknown; published_at?: unknown }
+      const meta = {
+        releaseNotes: typeof data?.body === 'string' ? data.body : '',
+        releaseDate: typeof data?.published_at === 'string' ? data.published_at : '',
+      }
+      releaseMetaCache.set(version, meta)
+      return meta
     } catch {
-      return ''
+      return { releaseNotes: '', releaseDate: '' }
     }
   }
 
@@ -309,14 +322,14 @@ export function setupAutoUpdater(
       if (!isNewerVersion(parsed.version, currentVersion)) {
         return { version: parsed.version, url: '', hash: '', hashAlgorithm: 'sha512' }
       }
-      const releaseNotes = await fetchOptionalReleaseNotes(parsed.version)
+      const meta = await fetchOptionalReleaseMeta(parsed.version)
       return {
         version: parsed.version,
         url: `${RELEASES_DOWNLOAD_BASE}v${parsed.version}/${parsed.path}`,
         hash: parsed.sha512,
         hashAlgorithm: 'sha512',
-        releaseNotes,
-        releaseDate: parsed.releaseDate,
+        releaseNotes: meta.releaseNotes,
+        releaseDate: parsed.releaseDate || meta.releaseDate,
       }
     } catch {
       return null
@@ -353,7 +366,11 @@ export function setupAutoUpdater(
       const response = await fetch(LATEST_MAC_URL, {headers:{'Cache-Control':'no-cache'}, signal:AbortSignal.timeout(15000)})
       const manifest = response.ok && readMacManifest(await response.text(), arch)
       if (manifest) {
-        if (isNewerVersion(manifest.version, currentVersion)) manifest.releaseNotes = await fetchOptionalReleaseNotes(manifest.version)
+        if (isNewerVersion(manifest.version, currentVersion) && (!manifest.releaseNotes || !manifest.releaseDate)) {
+          const meta = await fetchOptionalReleaseMeta(manifest.version)
+          if (!manifest.releaseNotes && meta.releaseNotes) manifest.releaseNotes = meta.releaseNotes
+          if (!manifest.releaseDate && meta.releaseDate) manifest.releaseDate = meta.releaseDate
+        }
         return manifest
       }
     } catch { /* 旧版发布只含 DMG，继续用 GitHub 附件记录校验。 */ }
@@ -510,6 +527,7 @@ export function setupAutoUpdater(
     if(downloading||installing)return {success:false,error:'更新正在进行'}
     downloading=true
     setSnapshot({ status: 'downloading', version: info.version, progress: 0, error: undefined })
+    mac?.onProgressIcon?.({ active: true, progress: 0 })
     const win=getMainWindow()
     const destPath=join(macCache ?? app.getPath('temp'),`Claude-Remote-setup-${info.version}-${randomUUID()}.${mac?'dmg':'exe'}`)
     try {
@@ -520,6 +538,7 @@ export function setupAutoUpdater(
       }
       await downloadFile(info,destPath,percent=>{
         snapshot = { ...snapshot, status: 'downloading', progress: percent }
+        mac?.onProgressIcon?.({ active: true, progress: percent })
         if(win&&!win.isDestroyed()){
           win.webContents.send('updater:progress',{percent})
           win.webContents.send('updater:state', { ...snapshot })
@@ -530,11 +549,13 @@ export function setupAutoUpdater(
       if(downloadedFilePath)await rm(downloadedFilePath,{force:true})
       downloadedFilePath=destPath
       setSnapshot({ status: 'downloaded', version: info.version, progress: 100, error: undefined })
+      mac?.onProgressIcon?.({ active: true, progress: 100, installing: true })
       if(win&&!win.isDestroyed())win.webContents.send('updater:downloaded',{path:destPath,version:info.version})
       return {success:true}
     } catch (e: any) {
       await rm(destPath,{force:true})
       setSnapshot({ status: 'error', error: e.message })
+      mac?.onProgressIcon?.({ active: false, progress: 0 })
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:error', { message: e.message })
       }
@@ -550,11 +571,20 @@ export function setupAutoUpdater(
     try {
       const info=latestUpdateInfo
       const expectedKey = digestKey(info)
-      if(!await canInstall(force))return 'busy'
+      if(!await canInstall(force)){
+        mac?.onProgressIcon?.({ active: false, progress: 0 })
+        return 'busy'
+      }
       if(!downloadedFilePath||!info?.hash||!info.hashAlgorithm||!await verifyFileHash(downloadedFilePath,info.hashAlgorithm,info.hash))
         throw Error('已下载的安装文件需要重新校验')
-      if(mac) prepared = await prepareMacUpdate({dmgPath:downloadedFilePath, version:info.version})
-      if(!await canInstall(force))return 'busy'
+      if(mac) {
+        mac.onProgressIcon?.({ active: true, progress: 100, installing: true })
+        prepared = await prepareMacUpdate({dmgPath:downloadedFilePath, version:info.version})
+      }
+      if(!await canInstall(force)){
+        mac?.onProgressIcon?.({ active: false, progress: 0 })
+        return 'busy'
+      }
       if(digestKey(latestUpdateInfo)!==expectedKey)throw Error('发布版本已变更，请重新下载')
       setSnapshot({ status: 'installing', version: info.version, error: undefined })
       if (mac && prepared) {
@@ -578,6 +608,7 @@ export function setupAutoUpdater(
       return 'installing'
     } catch (e: any) {
       setSnapshot({ status: 'error', error: e.message })
+      mac?.onProgressIcon?.({ active: false, progress: 0 })
       throw Error('安装程序启动失败：'+e.message)
     }finally{
       if(!launched){
