@@ -163,6 +163,14 @@ let checkInterval: ReturnType<typeof setInterval> | null = null
 let retryCheck: ReturnType<typeof setTimeout> | undefined
 let initialCheck:ReturnType<typeof setTimeout>|undefined
 let cleanupFocusListener: (() => void) | undefined
+let cleanupProgress: (() => void) | undefined
+
+export interface UpdateProgressState {
+  active: boolean
+  progress: number
+  installing?: boolean
+  version?: string
+}
 
 const AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1000
 const FOCUS_CHECK_COOLDOWN_MS = 15 * 60 * 1000
@@ -171,6 +179,7 @@ export function setupAutoUpdater(
   getMainWindow: () => BrowserWindow | null,
   canInstall: (force?: boolean) => Promise<boolean>,
   authorize?: (event: Electron.IpcMainInvokeEvent) => void,
+  onProgress?: (state: UpdateProgressState) => boolean | void,
 ) {
   const currentVersion = app.getVersion()
   let installing=false, downloading=false
@@ -178,7 +187,29 @@ export function setupAutoUpdater(
   let checking:Promise<UpdateInfo>|undefined
   let retryAt=0
   let lastAutoCheckAt=0
-  const releaseNotesCache = new Map<string, string>()
+  let lastProgressKey = ''
+  const releaseMetaCache = new Map<string, { releaseNotes: string; releaseDate: string }>()
+
+  function reportProgress(state: UpdateProgressState) {
+    const pct = state.active ? (state.installing ? 100 : Math.max(0, Math.min(100, Math.round(state.progress)))) : -1
+    const key = `${state.active ? 1 : 0}:${state.installing ? 1 : 0}:${pct}:${state.version || ''}`
+    if (key === lastProgressKey) return
+    lastProgressKey = key
+    const allowTaskbar = onProgress?.({ ...state, progress: Math.max(0, pct) }) !== false
+    if (!allowTaskbar) return
+    const win = getMainWindow()
+    if (!win || win.isDestroyed() || typeof win.setProgressBar !== 'function') return
+    try {
+      if (!state.active) {
+        win.setProgressBar(-1)
+      } else if (state.installing || pct <= 0) {
+        win.setProgressBar(2, { mode: 'indeterminate' })
+      } else {
+        win.setProgressBar(Math.min(1, pct / 100), { mode: 'normal' })
+      }
+    } catch {}
+  }
+  cleanupProgress = () => reportProgress({ active: false, progress: 0 })
   let snapshot: UpdaterState = {
     status: 'idle',
     currentVersion,
@@ -213,22 +244,25 @@ export function setupAutoUpdater(
     return false
   }
 
-  async function fetchOptionalReleaseNotes(version: string): Promise<string> {
-    const cached = releaseNotesCache.get(version)
+  async function fetchOptionalReleaseMeta(version: string): Promise<{ releaseNotes: string; releaseDate: string }> {
+    const cached = releaseMetaCache.get(version)
     if (cached !== undefined) return cached
-    if (Date.now() < retryAt) return ''
+    if (Date.now() < retryAt) return { releaseNotes: '', releaseDate: '' }
     try {
       const res = await fetch(
         `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/tags/v${version}`,
         { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'ttmux-workbench' }, signal: AbortSignal.timeout(4000) },
       )
-      if (applyApiRateLimit(res) || !res.ok) return ''
-      const data = await res.json() as { body?: unknown }
-      const body = typeof data?.body === 'string' ? data.body : ''
-      releaseNotesCache.set(version, body)
-      return body
+      if (applyApiRateLimit(res) || !res.ok) return { releaseNotes: '', releaseDate: '' }
+      const data = await res.json() as { body?: unknown; published_at?: unknown }
+      const meta = {
+        releaseNotes: typeof data?.body === 'string' ? data.body : '',
+        releaseDate: typeof data?.published_at === 'string' ? data.published_at : '',
+      }
+      releaseMetaCache.set(version, meta)
+      return meta
     } catch {
-      return ''
+      return { releaseNotes: '', releaseDate: '' }
     }
   }
 
@@ -245,14 +279,14 @@ export function setupAutoUpdater(
       if (!isNewerVersion(parsed.version, currentVersion)) {
         return { version: parsed.version, url: '', hash: '', hashAlgorithm: 'sha512' }
       }
-      const releaseNotes = await fetchOptionalReleaseNotes(parsed.version)
+      const meta = await fetchOptionalReleaseMeta(parsed.version)
       return {
         version: parsed.version,
         url: `${RELEASES_DOWNLOAD_BASE}v${parsed.version}/${parsed.path}`,
         hash: parsed.sha512,
         hashAlgorithm: 'sha512',
-        releaseNotes,
-        releaseDate: parsed.releaseDate,
+        releaseNotes: meta.releaseNotes,
+        releaseDate: parsed.releaseDate || meta.releaseDate,
       }
     } catch {
       return null
@@ -400,11 +434,13 @@ export function setupAutoUpdater(
     if(downloading||installing)return {success:false,error:'更新正在进行'}
     downloading=true
     setSnapshot({ status: 'downloading', version: info.version, progress: 0, error: undefined })
+    reportProgress({ active: true, progress: 0, version: info.version })
     const win=getMainWindow()
     const destPath=join(app.getPath('temp'),`Claude-Remote-setup-${info.version}-${randomUUID()}.exe`)
     try {
       await downloadFile(info,destPath,percent=>{
         snapshot = { ...snapshot, status: 'downloading', progress: percent }
+        reportProgress({ active: true, progress: percent, version: info.version })
         if(win&&!win.isDestroyed()){
           win.webContents.send('updater:progress',{percent})
           win.webContents.send('updater:state', { ...snapshot })
@@ -415,11 +451,13 @@ export function setupAutoUpdater(
       if(downloadedFilePath)await rm(downloadedFilePath,{force:true})
       downloadedFilePath=destPath
       setSnapshot({ status: 'downloaded', version: info.version, progress: 100, error: undefined })
+      reportProgress({ active: true, progress: 100, installing: true, version: info.version })
       if(win&&!win.isDestroyed())win.webContents.send('updater:downloaded',{path:destPath,version:info.version})
       return {success:true}
     } catch (e: any) {
       await rm(destPath,{force:true})
       setSnapshot({ status: 'error', error: e.message })
+      reportProgress({ active: false, progress: 0 })
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:error', { message: e.message })
       }
@@ -437,12 +475,19 @@ export function setupAutoUpdater(
     try {
       const info=latestUpdateInfo
       const expectedKey = digestKey(info)
-      if(!await canInstall(force))return 'busy'
+      if(!await canInstall(force)){
+        reportProgress({ active: false, progress: 0 })
+        return 'busy'
+      }
       if(!downloadedFilePath||!info?.hash||!info.hashAlgorithm||!await verifyFileHash(downloadedFilePath,info.hashAlgorithm,info.hash))
         throw Error('已下载的安装文件需要重新校验')
-      if(!await canInstall(force))return 'busy'
+      if(!await canInstall(force)){
+        reportProgress({ active: false, progress: 0 })
+        return 'busy'
+      }
       if(digestKey(latestUpdateInfo)!==expectedKey)throw Error('发布版本已变更，请重新下载')
       setSnapshot({ status: 'installing', version: info.version, error: undefined })
+      reportProgress({ active: true, progress: 100, installing: true, version: info.version })
       // /S 静默无弹窗；--updated 优雅等待当前进程退出并保留快捷方式；--force-run 安装完成后自动重新打开新版。
       const child = spawn(downloadedFilePath, ['/S', '--updated', '--force-run'], {
         windowsHide:true,
@@ -458,6 +503,7 @@ export function setupAutoUpdater(
       return 'installing'
     } catch (e: any) {
       setSnapshot({ status: 'error', error: e.message })
+      reportProgress({ active: false, progress: 0 })
       throw Error('安装程序启动失败：'+e.message)
     }finally{if(!launched)installing=false}
   })
@@ -493,4 +539,6 @@ export function stopAutoUpdater() {
   }
   cleanupFocusListener?.()
   cleanupFocusListener = undefined
+  cleanupProgress?.()
+  cleanupProgress = undefined
 }

@@ -4,7 +4,16 @@
 .desk-chrome,.terminal-shell{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;color:var(--desk-ink)}
 .desk-chrome{height:45px;flex:none;display:flex;align-items:center;gap:10px;padding:0 var(--desk-toolbar-inset) 0 15px;background:var(--desk-glass);border-bottom:1px solid var(--desk-line);-webkit-app-region:drag;user-select:none}
 .desk-chrome button{-webkit-app-region:no-drag}
-.desk-chrome strong{font-size:15px;letter-spacing:-.4px}.desk-mark{width:26px;height:26px;object-fit:contain}
+.desk-chrome strong{font-size:15px;letter-spacing:-.4px}
+.desk-mark-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px}
+.desk-mark-wrap[data-updating=true]{-webkit-app-region:no-drag}
+.desk-mark{width:100%;height:100%;object-fit:contain;display:block}
+.desk-mark-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+@keyframes desk-mark-wait-spin{from{transform:rotate(-90deg)}to{transform:rotate(270deg)}}
+@keyframes desk-mark-install-pulse{0%,100%{opacity:.95}50%{opacity:.45}}
+.desk-mark-wait-arc{transform-origin:50px 50px;animation:desk-mark-wait-spin .95s linear infinite}
+.desk-mark-overlay[data-installing=true] .desk-mark-ring{animation:desk-mark-install-pulse 1.1s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){.desk-mark-wait-arc,.desk-mark-overlay[data-installing=true] .desk-mark-ring{animation:none}}
 .desk-chrome-right{display:flex;align-items:center;gap:8px;margin-inline-start:auto}
 .desk-update-pill{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 10px;border-radius:999px;font-size:12px;font-weight:500;line-height:1;border:1px solid color-mix(in srgb,var(--desk-link) 32%,transparent);background:color-mix(in srgb,var(--desk-link) 10%,transparent);color:var(--desk-link);cursor:pointer;transition:background .15s,border-color .15s}
 .desk-update-pill:hover:not(:disabled){background:color-mix(in srgb,var(--desk-link) 18%,transparent)}
@@ -86,6 +95,19 @@
 .terminal-body:has(>.workspace-tools-page)>:not(.workspace-tools-page),.terminal-command[hidden],.terminal-status[hidden]{display:none!important}
 .workspace-tools-page{position:absolute;inset:0;z-index:3;overflow:auto;background:var(--desk-plane)}
 .workspace-tools-dialog{width:min(calc(100% - 32px),760px);max-height:min(80vh,790px)}
+.update-confirm-dialog{width:min(calc(100% - 32px),460px)}
+.update-confirm-body{display:grid;gap:14px;padding:22px}
+.update-confirm-head{display:flex;align-items:center;gap:12px}
+.update-confirm-icon{width:44px;height:44px;flex:none;object-fit:contain}
+.update-confirm-meta{min-width:0;display:grid;gap:2px}
+.update-confirm-meta h2{margin:0;font-size:18px;font-weight:650;line-height:1.3;color:var(--desk-ink)}
+.update-confirm-meta p{margin:0;font-size:12.5px;color:var(--desk-muted)}
+.update-confirm-notes{display:grid;gap:8px;padding:12px 14px;border-radius:11px;border:1px solid var(--desk-line);background:var(--desk-field);max-height:42vh;overflow-y:auto}
+.update-confirm-notes-label{font-size:12px;font-weight:600;color:var(--desk-muted)}
+.update-confirm-sections{display:grid;gap:10px}
+.update-confirm-section h3{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--desk-ink)}
+.update-confirm-section ul{margin:0;padding-left:18px;display:grid;gap:4px;font-size:13px;line-height:1.55;color:var(--desk-ink);list-style:disc}
+.update-confirm-fallback{margin:0;font-size:13px;line-height:1.6;color:var(--desk-muted)}
 .workspace-tools-inner{max-width:1000px;margin:0 auto;padding:clamp(16px,3vw,40px)}
 .workspace-tools-page .workspace-tools-inner{max-width:1150px;margin:0}
 .workspace-tools-inner>header{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -93,7 +115,7 @@
 .workspace-tools-close{display:grid;place-items:center;width:32px;height:32px;border-radius:6px;color:var(--desk-muted)}
 .workspace-tools-close:hover,.nav-tool[aria-pressed=true]{background:var(--desk-selected);color:var(--desk-ink)}
 .workspace-tools-inner>input{display:block;width:100%;margin:16px 0;padding:8px 10px;background:var(--desk-field);color:var(--desk-ink);border:1px solid var(--desk-line);border-radius:8px;font-size:14px}
-.workspace-tools-inner :focus-visible,.handoff-dialog :focus-visible{outline:2px solid var(--desk-link);outline-offset:2px}
+.workspace-tools-inner :focus-visible,.handoff-dialog :focus-visible,.update-confirm-dialog :focus-visible{outline:2px solid var(--desk-link);outline-offset:2px}
 .workspace-tools-card{display:flex;align-items:flex-start;flex-wrap:wrap;gap:12px;padding:14px 16px;margin-top:10px;border:1px solid var(--desk-line);border-radius:10px}
 .workspace-tools-label{display:flex;align-items:center;gap:10px;flex:none;width:min(100%,225px)}
 .workspace-tools-label>.wbicon{box-sizing:content-box;padding:7px;background:var(--desk-field);border-radius:9px;color:var(--desk-muted)}

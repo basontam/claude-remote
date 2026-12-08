@@ -11,7 +11,7 @@ import * as pty from 'node-pty'
 import { RemoteAttach, probe, sshExecutable, type FreshLaunchSpec } from './remoteAttach'
 import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved, onRemoteTurnEnded } from './conversation'
 import { discoverDirectory, setupRemoteFiles, warmFileWorker } from './remoteFiles'
-import { closeAllFileWorkers, closeFileWorkersByKey } from './remoteFileWorker'
+import { closeAllFileWorkers, closeFileWorkersByKey, closeIdleFileWorkers } from './remoteFileWorker'
 import { directoryReporter, managedDirectoryReporter, FileDirectories, manualOrigin, type FileOrigin } from './fileDiscovery'
 import { binding, type RemoteBinding } from '../shared/remoteWorkspace'
 import { saveSession, loadSession, setupSessionBufferIPC } from './session'
@@ -23,9 +23,9 @@ import { setupConfigIPC, loadConfig } from './config'
 import { startSocketServer, stopSocketServer, handleRendererResponse } from './socket'
 import { setupCustomCommandsIPC } from './customCommands'
 import { setupClaudeTeamsIPC } from './claudeTeams'
-import { createTray, destroyTray, revealWorkspaceWindow } from './tray'
+import { createTray, destroyTray, revealWorkspaceWindow, setTrayUpdateProgress } from './tray'
 import { forceDetachPeers, onControlIdleObserved, onVerifiedSessionContext, setupSessionControlsIPC, submitNativeSendNow } from './sessionControls'
-import { closeAllHostWorkers, closeControlWorker, probeHostCommands, probeHostConfirm, probeHostEnsure, probeHostInspect, probeHostVersion, warmupHostSession } from './sessionControlWorker'
+import { closeAllHostWorkers, closeControlWorker, closeIdleControlWorker, closeIdleHostWorkers, probeHostCommands, probeHostConfirm, probeHostEnsure, probeHostInspect, probeHostVersion, warmupHostSession } from './sessionControlWorker'
 import { bindManagedContext, receiveVerifiedContext, reconcileRemoteIdle, setupClaudeMonitorIPC, updateActiveSubagents } from './claudeMonitor'
 import { quotaSample } from '../shared/sessionControls'
 import { setupVaultIPC } from './vault'
@@ -495,7 +495,7 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
       probe,
       protocol: 'v1',
       hostVersion: signal => probeHostVersion(target.host, hostConfigDir, signal),
-      hostEnsure: (runtime, sid, dir, signal) => probeHostEnsure(target.host, runtime, sid, dir, signal),
+      hostEnsure: (runtime, sid, dir, signal, onDispatch) => probeHostEnsure(target.host, runtime, sid, dir, signal, onDispatch),
       hostInspect: (runtime, sid, signal) => probeHostInspect(target.host, runtime, sid, signal),
       hostConfirm: (runtime, sid, token, signal) => probeHostConfirm(target.host, runtime, sid, token, signal),
     }, data => { feed(data); send('pty:data',data,client.status.clientToken) }, status => {
@@ -780,11 +780,14 @@ function retryWaiting() {
   for (const c of remotes.values()) if (c.preferred && c.status.phase==='waiting') c.request(true)
   for (const client of remotes.values()) if (client.status.phase === 'waiting') client.request()
 }
+let lastWake = -Infinity
 function recycleWorkersAndWake() {
-  // 系统休眠唤醒或解锁后主动清理可能半开的常驻 SSH 控制/文件 Worker，避免请求长挂超时。
-  closeAllHostWorkers()
-  closeAllFileWorkers()
-  for (const client of remotes.values()) closeControlWorker(client)
+  const now = Date.now()
+  if (now >= lastWake && now - lastWake < 2000) return
+  lastWake = now
+  closeIdleHostWorkers()
+  closeIdleFileWorkers()
+  for (const client of remotes.values()) closeIdleControlWorker(client)
   retryWaiting()
 }
 ipcMain.handle('remote:wake', e=>{requireWorkspaceWindow(e); recycleWorkersAndWake()})
@@ -911,6 +914,10 @@ app.whenReady().then(() => {
       return !isQuitting && !savingBeforeQuit && (!!force || (!syncInProgress() && !uploadingAttachments()))
     },
     requireWorkspaceWindow,
+    state => {
+      setTrayUpdateProgress(state)
+      return !installInFlight
+    },
   )
 
   // 全局拦截 webview 内的 window.open / target=_blank — 阻止 Electron 弹出独立窗口，

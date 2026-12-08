@@ -1,21 +1,57 @@
 import {posix,win32} from 'node:path'
 
-export async function runBackgroundPairs<T extends {host:string}>(pairs:T[],stopped:()=>boolean,run:(pair:T)=>Promise<void>){
-  // 同一主机串行做后台校验，其他主机仍可使用第二个槽位。
-  const queue=pairs.slice()
-  const activeHosts=new Set<string>()
-  async function advance(){
-    while(!stopped()){
-      const index=queue.findIndex(pair=>!activeHosts.has(pair.host.toLowerCase()))
-      if(index<0)return
-      const [pair]=queue.splice(index,1)
-      const host=pair.host.toLowerCase()
-      activeHosts.add(host)
-      try{await run(pair)}finally{activeHosts.delete(host)}
+type SyncPair = {host:string;local:string;remote:string}
+type DuePair = {pair:SyncPair;host:string;due:number}
+
+export class BackgroundPairScheduler {
+  private pairs = new Map<string, DuePair>()
+  private activeHosts = new Set<string>()
+  private timer?: ReturnType<typeof setTimeout>
+  private stopped = false
+
+  constructor(private run:(pair:SyncPair)=>Promise<void>) {}
+
+  update(pairs:SyncPair[]) {
+    if (this.stopped) return
+    const next = new Map<string, DuePair>()
+    const now = Date.now()
+    for (const pair of pairs) {
+      const host = pair.host.toLowerCase()
+      const key = JSON.stringify([host,pair.local,pair.remote])
+      next.set(key,this.pairs.get(key) ?? {pair,host,due:now})
+    }
+    this.pairs = next
+    this.pump()
+  }
+
+  stop() {
+    this.stopped = true
+    this.pairs.clear()
+    clearTimeout(this.timer)
+  }
+
+  private pump() {
+    clearTimeout(this.timer)
+    while (!this.stopped && this.activeHosts.size < 2) {
+      let first:DuePair|undefined
+      for (const item of this.pairs.values()) {
+        if (!this.activeHosts.has(item.host) && (!first || item.due < first.due)) first = item
+      }
+      if (!first) return
+      const delay = first.due - Date.now()
+      if (delay > 0) {
+        this.timer = setTimeout(()=>this.pump(),delay)
+        return
+      }
+      const job = first
+      this.activeHosts.add(job.host)
+      void this.run(job.pair).catch(error=>console.warn('后台目录检查失败',String(error))).finally(()=>{
+        job.due = Date.now() + 15_000
+        this.activeHosts.delete(job.host)
+        this.pump()
+      })
     }
   }
-  const workers=await Promise.allSettled([advance(),advance()])
-  for(const result of workers)if(result.status==='rejected')throw result.reason
 }
 
 export class ActiveSyncTargets {

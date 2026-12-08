@@ -572,23 +572,37 @@
 .chat-copy.chat-copy-icon[data-copied=true]{color:#16a34a}
 [data-theme=dark] .chat-copy.chat-copy-icon[data-copied=true]{color:#4ade80}
 
-/* 官方风格三点旋转动效 + 单行可展开实时工作栏（与鸿蒙端对齐） */
+/* 官方风格三点旋转动效 + 统一底部实时活动胶囊（正文直出 + 后台动作/子智能体收敛于此） */
 .claude-orbit-spinner{display:inline-block;flex:none;vertical-align:middle}
+.chat-live-preview[data-continuation=true]{margin-top:-6px;padding-top:0;border-top:none}
 .chat-live-work-wrap{margin:10px 0 8px;max-width:min(100%,72ch);display:flex;flex-direction:column;gap:6px}
-.chat-live-work-bar{display:flex;align-items:center;gap:8px;padding:7px 11px;border-radius:11px;border:1px solid color-mix(in srgb,var(--desk-line) 85%,transparent);background:color-mix(in srgb,var(--desk-field) 72%,var(--desk-plane));font-size:13px;line-height:1.4;color:var(--desk-ink);transition:background .12s ease,border-color .12s ease}
+.chat-live-work-wrap[data-failed=true] .chat-live-work-bar{border-color:color-mix(in srgb,#d97706 42%,var(--desk-line))}
+.chat-live-work-bar{display:flex;align-items:center;gap:7px;padding:7px 11px;border-radius:11px;border:1px solid color-mix(in srgb,var(--desk-line) 85%,transparent);background:color-mix(in srgb,var(--desk-field) 72%,var(--desk-plane));font-size:13px;line-height:1.4;color:var(--desk-ink);transition:background .12s ease,border-color .12s ease}
 .chat-live-work-bar[data-expandable=true]{cursor:pointer}
 .chat-live-work-bar[data-expandable=true]:hover{background:var(--desk-field);border-color:var(--desk-line)}
 .chat-live-work-badge{flex:none;padding:1.5px 6px;border-radius:5px;font-size:11px;font-weight:600;background:var(--desk-plane);border:1px solid color-mix(in srgb,var(--desk-line) 75%,transparent)}
 .chat-live-work-text{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--desk-ink)}
 .chat-live-work-text.mono{font-family:var(--chat-mono);font-size:12.5px}
+.chat-live-work-agent-pill{flex:none;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;color:#D97757;background:color-mix(in srgb,#D97757 12%,var(--desk-plane));border:1px solid color-mix(in srgb,#D97757 32%,transparent)}
+[data-theme=dark] .chat-live-work-agent-pill{color:#e68b6b}
+.chat-live-work-metrics{flex:0 1 auto;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:999px;font-size:11px;color:var(--desk-muted);background:var(--desk-plane);border:1px solid color-mix(in srgb,var(--desk-line) 70%,transparent)}
+.chat-live-work-failed{flex:none;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;color:#b45309;background:color-mix(in srgb,#d97706 14%,var(--desk-plane))}
+[data-theme=dark] .chat-live-work-failed{color:#fcd34d}
+.chat-live-work-tokens{flex:none;font:11px/1 var(--chat-mono);font-variant-numeric:tabular-nums;color:var(--desk-muted)}
 .chat-live-work-clock{flex:none;font:12px/1 var(--chat-mono);font-weight:600;font-variant-numeric:tabular-nums;color:#D97757}
 [data-theme=dark] .chat-live-work-clock{color:#e68b6b}
 .chat-live-work-count{flex:none;padding:1px 6px;border-radius:999px;font-size:10.5px;color:var(--desk-muted);background:var(--desk-plane);border:1px solid color-mix(in srgb,var(--desk-line) 70%,transparent)}
 .chat-live-work-btn{flex:none;padding:2px 8px;border-radius:6px;border:1px solid var(--desk-line);background:var(--desk-plane);color:var(--desk-link);font-size:11.5px;cursor:pointer}
 .chat-live-work-chevron{flex:none;font-size:13px;color:var(--desk-muted);transition:transform .14s ease}
 .chat-live-work-chevron[data-open=true]{transform:rotate(90deg)}
-.chat-live-steps{margin-left:10px;padding-left:10px;border-left:2px solid color-mix(in srgb,var(--desk-line) 85%,transparent);display:flex;flex-direction:column;gap:4px}
+.chat-live-steps{margin-left:10px;padding-left:10px;border-left:2px solid color-mix(in srgb,var(--desk-line) 85%,transparent);display:flex;flex-direction:column;gap:4px;max-height:320px;overflow-y:auto}
+.chat-live-step-group{display:flex;flex-direction:column;gap:4px}
 .chat-live-step{display:flex;align-items:center;gap:7px;padding:4px 9px;border-radius:8px;background:color-mix(in srgb,var(--desk-field) 58%,var(--desk-plane));font-size:12px;color:var(--desk-muted)}
+.chat-live-step-agent{width:100%;border:1px solid color-mix(in srgb,#D97757 26%,var(--desk-line));text-align:left;cursor:pointer;transition:background .12s ease,border-color .12s ease}
+.chat-live-step-agent:hover{background:color-mix(in srgb,#D97757 10%,var(--desk-field));border-color:color-mix(in srgb,#D97757 48%,var(--desk-line))}
+.chat-live-step-open{flex:none;font-size:11px;color:var(--desk-link);font-weight:500}
+.chat-live-step[data-clickable=true]{cursor:pointer}
+.chat-live-step[data-clickable=true]:hover{background:var(--desk-field);color:var(--desk-ink)}
 .chat-live-step[data-running=true]{color:var(--desk-ink)}
 .chat-live-step-dot{flex:none;width:12px;text-align:center;font-size:10px;color:#34986B}
 .chat-live-step[data-running=true] .chat-live-step-dot{color:#D97757}
@@ -597,6 +611,9 @@
 .chat-live-step-text{min-width:0;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--chat-mono);font-size:11.5px}
 .chat-live-step-time{flex:none;font:11px/1 var(--chat-mono);font-variant-numeric:tabular-nums;color:var(--desk-muted)}
 .chat-live-step[data-running=true] .chat-live-step-time{color:#D97757;font-weight:600}
+.chat-live-step-detail{margin:0 0 2px 18px;padding:6px 9px;border-radius:7px;background:var(--desk-plane);border:1px solid color-mix(in srgb,var(--desk-line) 80%,transparent);font:11.5px/1.45 var(--chat-mono);color:var(--desk-muted);white-space:pre-wrap;word-break:break-word;max-height:150px;overflow-y:auto}
+.chat-live-step-detail[data-failed=true]{border-color:color-mix(in srgb,#d9534f 40%,var(--desk-line));color:#b91c1c}
+[data-theme=dark] .chat-live-step-detail[data-failed=true]{color:#fca5a5}
 
 /* 卡片单选/多选小圆点、三等宽确认行与多题翻页器 */
 .terminal-prompt-dot{flex:none;width:14px;height:14px;margin-top:2px;border-radius:50%;border:1.6px solid color-mix(in srgb,var(--desk-muted) 65%,var(--desk-line));background:transparent;position:relative;transition:border-color .12s ease,background .12s ease}

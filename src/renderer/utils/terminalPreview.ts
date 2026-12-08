@@ -23,6 +23,21 @@ const stickyNotice=/^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|e
 const thinking=/^(?:[∴💭]|(?:thinking|reasoning)(?:\b|…))/iu
 const approval=/^(?:do you want to proceed\b|allow this tool\b|permission required\b)|(?:^|·\s*|\s{2,})(?:esc to deny|tab to amend|esc to close|esc to cancel)(?:\s*·|$)/i
 const tools=/^(Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|WebFetch|WebSearch|Agent|Task(?:Create|Update|List|Get|Output|Stop)?|TodoWrite|Skill|EnterPlanMode|ExitPlanMode|AskUserQuestion|ToolSearch|LSP)(?=\(|\s*$)/i
+// Claude Code 新版折叠工具汇总行（如 "Running 1 shell command..."、"Searched for 1 pattern, ran 5 shell commands"）
+// 在终端中常以 2 空格缩进或 ● 紧跟在正文段落后，不带 ⎿；必须识别为工具阶段而非助手正文。
+const collapsedToolSummary=/^(?:Running\s+\d+\s+(?:(?:shell|bash|local|background)\s+)?(?:commands?|tasks?|tools?|agents?|searches?|reads?|edits?|processes?)|(?:Read|Searched(?:\s+for)?|Listed|Ran|Edited|Wrote|Called|Updated|Created|Deleted|Checked|Fetched|Web\s+searched)\s+\d+\s+(?:files?|patterns?|shell\s+commands?|bash\s+commands?|commands?|directories|matches|lines?|results?|tools?|agents?|edits?|writes?|pages?|queries)(?:\s*,\s*(?:read|searched(?:\s+for)?|listed|ran|edited|wrote|called|updated|created|deleted|checked|fetched)\s+\d+\s+[\p{L}\w\s-]{1,32})*)(?:\s*(?:\.\.\.|…|\(ctrl\+o\s+to\s+expand\)))?$/iu
+
+function inferCollapsedToolName(text:string):string|undefined {
+  if(text.includes(','))return undefined
+  if(/\b(?:shell|bash)\s+commands?\b|\bran\s+\d+\s+(?:shell\s+|bash\s+)?commands?\b|\bcommands?\b/i.test(text))return 'Bash'
+  if(/\b(?:local\s+)?agents?\b|\bbackground\s+tasks?\b/i.test(text))return 'Agent'
+  if(/^Searched\b/i.test(text))return 'Grep'
+  if(/^Read\b/i.test(text))return 'Read'
+  if(/^(?:Edited|Updated)\b/i.test(text))return 'Edit'
+  if(/^(?:Wrote|Created)\b/i.test(text))return 'Write'
+  if(/^(?:Fetched|Web\s+searched)\b/i.test(text))return 'WebSearch'
+  return undefined
+}
 
 function lastIndex<T>(items:readonly T[],matches:(item:T,index:number)=>boolean){
   for(let i=items.length-1;i>=0;i--)if(matches(items[i],i))return i
@@ -134,6 +149,13 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         inThinking=false
         continue
       }
+      if(collapsedToolSummary.test(line.trim())){
+        reply=undefined
+        inThinking=false
+        gap=false
+        parts.push({kind:'tool',name:inferCollapsedToolName(line.trim())})
+        continue
+      }
       const match=bullet.exec(line)
       if(match){
         reply=undefined
@@ -149,10 +171,11 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         if(approval.test(text))continue
         const name=tools.exec(text)?.[1]
         // 工具参数、折叠结果和非正文标记只作阶段证据。
-        const tool=name||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
+        const collapsed=collapsedToolSummary.test(text.trim())
+        const tool=name||collapsed||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
           /^\s*⎿/u.test(rows[index+1]?.text??'')
         if(tool){
-          parts.push({kind:'tool',name})
+          parts.push({kind:'tool',name:name||inferCollapsedToolName(text.trim())})
           continue
         }
         if(!row.neutral)continue
@@ -330,8 +353,11 @@ export function reconcileTerminalPreview(preview:TerminalPreview,records:readonl
           size+=normalize(char).length
           if(size>=written.length)break
         }
-        parts[i]={kind:'assistant',text:part.text.slice(offset).trimStart()}
-        continue
+        const tail=part.text.slice(offset).trimStart()
+        if(tail){
+          parts[i]={kind:'assistant',text:tail}
+          continue
+        }
       }
     }
     parts.splice(i,1)

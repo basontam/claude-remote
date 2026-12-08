@@ -131,6 +131,53 @@ export function optimisticConversationMessages(
   return result
 }
 
+const LOCAL_ONLY_SLASH_CMD = /^\/(?:clear|compact|model|effort|status|exit|quit|help|cost|context|resume|login|logout|doctor|config|permissions|vim|fast|theme|memory|mcp|hooks|agents|tasks|bashes|export|rename|bug|feedback|release-notes|terminal-setup|upgrade|install-github-app|init|add-dir|ide|plugin|reload-plugins|skills|stats|usage|copy|diff|rewind|undo|fork|branch)(?:\s|$)/i
+
+const normalizePromptText = (text: string) => text.replace(/[\s\u00a0\u200b]+/gu, '').normalize()
+const comparablePromptText = (a: string, b: string) =>
+  !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 6 && (a.startsWith(b) || b.startsWith(a))))
+
+/**
+ * 终端直输乐观用户气泡：用户在终端模式按回车发消息后，若该条提示词尚未落盘同步进 .jsonl
+ * 且不在会话发件箱乐观队列中，则立即在 Claude 实时输出与底部状态胶囊之前展示，
+ * 避免「Claude 动作比用户文字先出现」。
+ */
+export function terminalOptimisticPrompt(
+  preview: { prompt?: string; active?: boolean; status?: string; thinking?: string; parts?: readonly unknown[] } | undefined,
+  records: readonly ConversationEvent[],
+  after: ConversationEvent | undefined,
+  optimisticMessages: readonly OutgoingMessage[],
+  externalActive = false,
+): string | undefined {
+  const raw = preview?.prompt?.trim()
+  if (!raw || LOCAL_ONLY_SLASH_CMD.test(raw)) return undefined
+  const active = externalActive || Boolean(preview?.active || preview?.status || preview?.thinking || preview?.parts?.length)
+  if (!active) return undefined
+  const target = normalizePromptText(raw)
+  if (!target) return undefined
+  for (const item of optimisticMessages) {
+    if (comparablePromptText(normalizePromptText(item.text), target)) return undefined
+  }
+  const anchorIdx = after ? records.findIndex(r => r.id === after.id) : -1
+  if (anchorIdx >= 0) {
+    for (let i = anchorIdx + 1; i < records.length; i++) {
+      const ev = records[i]
+      if (ev.kind === 'user' && comparablePromptText(normalizePromptText(ev.historyText ?? ev.text), target)) {
+        return undefined
+      }
+    }
+    return raw
+  }
+  for (let i = records.length - 1; i >= Math.max(0, records.length - 20); i--) {
+    const ev = records[i]
+    if (ev.kind === 'user') {
+      if (comparablePromptText(normalizePromptText(ev.historyText ?? ev.text), target)) return undefined
+      break
+    }
+  }
+  return raw
+}
+
 export interface ConversationBookmark {id?:string;relativeTop:number;scrollTop:number;scrollHeight:number}
 
 export function captureBookmark(scroller:HTMLElement):ConversationBookmark{

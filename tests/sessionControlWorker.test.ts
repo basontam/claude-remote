@@ -14,12 +14,13 @@ interface MockWorkerChild {
   requests: Array<{ id: number; req: Record<string, unknown> }>
   kill: ReturnType<typeof vi.fn>
   crash: () => void
+  reply: (id: number, data: Record<string, unknown>) => void
 }
 
 const harness = vi.hoisted(() => {
   const handle = vi.fn()
   const children: MockWorkerChild[] = []
-  let responder: (id: number, req: Record<string, unknown>) => Record<string, unknown> = (id) => ({
+  let responder: (id: number, req: Record<string, unknown>) => Record<string, unknown> | undefined = (id) => ({
     id,
     ok: true,
     data: { view: { phase: 'idle', generation: '1:1' }, exclusive: true },
@@ -45,6 +46,7 @@ const harness = vi.hoisted(() => {
       requests: [],
       kill: child.kill,
       crash: () => child.emit('close', 1),
+      reply: (id, data) => { child.stdout.write(JSON.stringify({ id, ok: true, data }) + '\n') },
     }
     child.stdin = new Writable({
       write(chunk, _enc, done) {
@@ -96,11 +98,13 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn(),
 }))
 
-import { closeControlWorker, runPersistentControl } from '../src/main/sessionControlWorker'
+import { closeAllHostWorkers, closeControlWorker, closeIdleControlWorker, closeIdleHostWorkers, probeHostConfirm, probeHostEnsure,
+  probeHostInspect, probeHostVersion, runPersistentControl, warmupHostSession } from '../src/main/sessionControlWorker'
 import { setupSessionControlsIPC, submitNativeSendNow } from '../src/main/sessionControls'
 
 const tempDirs: string[] = []
 afterEach(async () => {
+  closeAllHostWorkers()
   harness.spawn.mockClear()
   harness.handle.mockClear()
   harness.children.length = 0
@@ -118,7 +122,127 @@ function makeClient(sid: string, token: string, identity: string): RemoteAttach 
   } as unknown as RemoteAttach
 }
 
+describe('宿主机请求的派发、回执与复用', () => {
+  const host = 'demo'
+  const sid = '01234567-89ab-4cde-8fab-0123456789ab'
+
+  it('撤销未派发的恢复操作，不影响前后请求或其他窗格', async () => {
+    harness.setResponder((id, req) => req.op === 'host-version' ? undefined : { id, data: { returncode: 0, stdout: 'ok' } })
+    const first = probeHostVersion(host)
+    const abort = new AbortController(), dispatched = vi.fn()
+    const cancelled = probeHostEnsure(host, 'managed', sid, '/root', abort.signal, dispatched)
+    const next = probeHostInspect(host, 'managed', sid)
+    const child = harness.children[0]
+    abort.abort()
+    await expect(cancelled).rejects.toThrow('已取消')
+    closeIdleHostWorkers()
+    expect(child.kill).not.toHaveBeenCalled()
+    child.reply(1, { version: '1' })
+    await first
+    await expect(next).resolves.toBe('ok')
+    expect(child.requests.map(r => r.req.op)).toEqual(['host-version', 'host-inspect'])
+    expect(dispatched).not.toHaveBeenCalled()
+    closeIdleHostWorkers()
+    expect(child.kill).toHaveBeenCalledOnce()
+  })
+
+  it('取消已发送的恢复操作保留未知状态，收到原回执后继续后续请求', async () => {
+    harness.setResponder((id, req) => req.op === 'host-ensure' ? undefined : { id, data: { version: '1' } })
+    const abort = new AbortController(), dispatched = vi.fn()
+    const active = probeHostEnsure(host, 'managed', sid, '/root', abort.signal, dispatched)
+    const next = probeHostVersion(host)
+    abort.abort()
+    await expect(active).rejects.toMatchObject({ deliveryUnknown: true })
+    expect(dispatched).toHaveBeenCalledOnce()
+    const child = harness.children[0]
+    closeIdleHostWorkers()
+    expect(child.kill).not.toHaveBeenCalled()
+    expect(child.requests).toHaveLength(1)
+    child.reply(1, { returncode: 0, stdout: 'old' })
+    await expect(next).resolves.toMatchObject({ version: '1' })
+    expect(harness.children).toHaveLength(1)
+  })
+
+  it.each(['host-confirm', 'host-ensure'])('失去 %s 回执不重放操作', async op => {
+    harness.setResponder((id, req) => req.op === 'host-version' ? { id, data: { version: '1' } } : undefined)
+    await probeHostVersion(host)
+    const request = op === 'host-confirm' ? probeHostConfirm(host, 'managed', sid, sid) : probeHostEnsure(host, 'managed', sid, '/root')
+    harness.children[0].crash()
+    await expect(request).rejects.toMatchObject({ deliveryUnknown: true })
+    expect(harness.children).toHaveLength(1)
+  })
+
+  it('保留 ensure 的远端错误，不将其误报为回执丢失', async () => {
+    harness.setResponder(id => ({ id, data: { returncode: 4, stdout: 'out', stderr: 'conflict' } }))
+    await expect(probeHostEnsure(host, 'managed', sid, '/root')).rejects.toMatchObject({ protocolError: true, code: 4, stderr: 'conflict' })
+    harness.setResponder(id => ({ id, ok: false, data: { reason: '被拒绝' } }))
+    await expect(probeHostEnsure(host, 'managed', sid, '/root')).rejects.toMatchObject({ protocolError: true, message: '被拒绝' })
+  })
+
+  it('同一次失败的多个宿主机读请求共享一次重建', async () => {
+    harness.setResponder(id => ({ id, data: { version: '1' } }))
+    await probeHostVersion(host)
+    harness.setResponder(() => undefined)
+    const a = probeHostInspect(host, 'managed', 'a'), b = probeHostInspect(host, 'managed', 'b')
+    harness.setResponder((id, req) => ({ id, data: { returncode: 0, stdout: req.sid } }))
+    harness.children[0].crash()
+    await expect(Promise.all([a, b])).resolves.toEqual(['a', 'b'])
+    expect(harness.children).toHaveLength(2)
+  })
+
+  it('同一主机不同配置单独预热与缓存，仍复用一个探测通道', async () => {
+    harness.setResponder((id, req) => ({ id, data: { version: '1', defaults: { mode: req.config === '/a' ? 'plan' : 'manual' } } }))
+    const a = warmupHostSession(host, '/a'), b = warmupHostSession(host, '/b')
+    expect(warmupHostSession(host, '/a')).toBe(a)
+    expect((await a)?.defaults?.mode).toBe('plan')
+    expect((await b)?.defaults?.mode).toBe('manual')
+    expect((await probeHostVersion(host, '/a')).defaults?.mode).toBe('plan')
+    expect((await probeHostVersion(host, '/b')).defaults?.mode).toBe('manual')
+    expect(harness.children.flatMap(w => w.requests.map(r => r.req.config))).toEqual(['/a', '/b'])
+  })
+
+  it('接管须显式确认完成，不能从计数推定', async () => {
+    for (const flag of [undefined, false, true, 'true']) {
+      harness.setResponder(id => ({ id, data: { confirmed: true, detachedPeers: 0, peersDetachComplete: flag } }))
+      expect((await probeHostConfirm(host, 'managed', sid, sid)).peersDetachComplete).toBe(flag === true)
+    }
+  })
+})
+
 describe('常驻出向 SSH Control Worker 与 sessionControls IPC', () => {
+  it('连续唤醒不切断或重放等待回执的 send-now', async () => {
+    const client = makeClient('a', 'b', 'c')
+    try {
+      harness.setResponder(() => undefined)
+      const sending = runPersistentControl(client, { op: 'send-now', text: 'test' })
+      for (let i = 0; i < 3; i++) { closeIdleHostWorkers(); closeIdleControlWorker(client) }
+      const [worker] = harness.children
+      expect(worker.kill).not.toHaveBeenCalled()
+      worker.reply(1, { submission:'written' })
+      expect(JSON.parse((await sending).stdout)).toEqual({submission:'written'})
+      expect(worker.requests.map(r=>r.req.op)).toEqual(['send-now'])
+      expect(harness.children).toHaveLength(1)
+    } finally { closeControlWorker(client) }
+  })
+
+  it('控制读在唤醒时不被打断，断开时所有在途读共用一个替代通道', async () => {
+    const client = makeClient('a', 'b', 'c')
+    try {
+      harness.setResponder(id => ({ id, data: {} }))
+      await runPersistentControl(client, { op: 'read' })
+      harness.setResponder(() => undefined)
+      const requests = ['read', 'approval-read'].map(op => runPersistentControl(client, { op }))
+      closeIdleControlWorker(client)
+      expect(harness.children[0].kill).not.toHaveBeenCalled()
+      harness.setResponder((id, req) => ({ id, data: { op: req.op } }))
+      harness.children[0].crash()
+      expect((await Promise.all(requests)).map(r => JSON.parse(r.stdout).op)).toEqual(['read', 'approval-read'])
+      expect(harness.children).toHaveLength(2)
+      closeIdleControlWorker(client)
+      expect(harness.children[1].kill).toHaveBeenCalledOnce()
+    } finally { closeControlWorker(client) }
+  })
+
   it('多次控制请求复用同一条单向出向 SSH 长连接，保留强安全参数并在断线后自动重建', async () => {
     const sid = '01234567-89ab-4cde-8fab-0123456789ab'
     const client = makeClient(sid, 'ab'.repeat(16), '9:$1:99')

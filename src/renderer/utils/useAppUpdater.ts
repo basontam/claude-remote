@@ -15,6 +15,7 @@ export interface AppUpdaterSnapshot {
   justUpdated: boolean
   waitingIdle: boolean
   dismissed: boolean
+  confirmOpen: boolean
 }
 
 const initialSnapshot: AppUpdaterSnapshot = {
@@ -25,6 +26,7 @@ const initialSnapshot: AppUpdaterSnapshot = {
   justUpdated: false,
   waitingIdle: false,
   dismissed: false,
+  confirmOpen: false,
 }
 
 let current: AppUpdaterSnapshot = initialSnapshot
@@ -57,6 +59,7 @@ function applyRemoteState(remote: Partial<AppUpdaterSnapshot> & { status?: Updat
     justUpdated: remote.justUpdated ?? current.justUpdated,
     waitingIdle: status === 'downloaded' ? current.waitingIdle : false,
     dismissed: versionChanged || status === 'downloading' || status === 'installing' ? false : current.dismissed,
+    confirmOpen: status === 'downloading' || status === 'installing' || status === 'idle' ? false : current.confirmOpen,
   })
   if (remote.justUpdated) {
     clearTimeout(justUpdatedTimer)
@@ -134,8 +137,28 @@ export async function startOneClickUpdate() {
   }
 }
 
+export function openUpdateConfirm() {
+  if (current.status === 'downloading' || current.status === 'installing') return
+  if (current.status === 'downloaded') {
+    void installUpdateNow(true)
+    return
+  }
+  if (current.version) {
+    setState({ confirmOpen: true, dismissed: false })
+  }
+}
+
+export function closeUpdateConfirm() {
+  if (current.confirmOpen) setState({ confirmOpen: false })
+}
+
+export async function confirmAndStartUpdate() {
+  setState({ confirmOpen: false })
+  await startOneClickUpdate()
+}
+
 export function dismissUpdatePrompt() {
-  setState({ dismissed: true })
+  setState({ dismissed: true, confirmOpen: false })
 }
 
 export async function dismissJustUpdated() {
@@ -159,6 +182,9 @@ export function useAppUpdater() {
   }, [])
   return {
     ...snap,
+    requestUpdate: openUpdateConfirm,
+    closeConfirm: closeUpdateConfirm,
+    confirmUpdate: confirmAndStartUpdate,
     startUpdate: startOneClickUpdate,
     installNow: installUpdateNow,
     dismiss: dismissUpdatePrompt,

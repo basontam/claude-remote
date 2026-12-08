@@ -30,6 +30,8 @@ interface QueuedFileRequest {
 
 interface FileWorker {
   readonly closed: boolean
+  readonly idle: boolean
+  readonly lifetime: AbortSignal
   readonly connectionKey: string
   send: (req: Record<string, unknown>, signal?: AbortSignal, timeoutMs?: number) => Promise<any>
   close: (error?: Error) => void
@@ -79,6 +81,7 @@ function openWorker(client: FileClient, mapKey: string): FileWorker {
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let requestTimer: ReturnType<typeof setTimeout> | undefined
   let closed = false
+  let ready = false
   let pendingChunks: Buffer[] = []
   let pendingBytes = 0
 
@@ -133,7 +136,7 @@ function openWorker(client: FileClient, mapKey: string): FileWorker {
       return
     }
     active = item
-    requestTimer = setTimeout(() => close(Error('远端文件读取超时')), item.timeoutMs)
+    requestTimer = setTimeout(() => close(Error('远端文件读取超时')), ready ? item.timeoutMs : REQUEST_TIMEOUT_MS)
     try {
       child.stdin.write(item.payload)
     } catch (error) {
@@ -157,6 +160,11 @@ function openWorker(client: FileClient, mapKey: string): FileWorker {
       close(Error('远端文件响应序号不匹配'))
       return
     }
+    if (typeof parsed.ok !== 'boolean') {
+      close(Error('远端文件响应格式无效'))
+      return
+    }
+    ready = true
     const current = active
     active = undefined
     clearTimeout(requestTimer)
@@ -213,6 +221,10 @@ function openWorker(client: FileClient, mapKey: string): FileWorker {
     get closed() {
       return closed
     },
+    get idle() {
+      return !active && queue.length === 0
+    },
+    lifetime: client.lifetime.signal,
     connectionKey: client.target.key,
     close,
     send(req: Record<string, unknown>, signal?: AbortSignal, timeoutMs = REQUEST_TIMEOUT_MS) {
@@ -249,18 +261,24 @@ function openWorker(client: FileClient, mapKey: string): FileWorker {
   } catch (error) {
     close(error instanceof Error ? error : Error('远端文件初始化失败'))
   }
-  armIdle()
+  if (!closed) armIdle()
   return handle
+}
+
+function workerFor(client: FileClient, key: string): FileWorker {
+  if (client.lifetime.signal.aborted) throw Error('已取消')
+  const current = workers.get(key)
+  if (current && !current.closed && current.lifetime === client.lifetime.signal) return current
+  current?.close()
+  const worker = openWorker(client, key)
+  if (!worker.closed) workers.set(key, worker)
+  return worker
 }
 
 export function warmFileWorker(client: FileClient): void {
   if (!canUsePersistentFileWorker() || client.lifetime.signal.aborted) return
-  const mapKey = workerMapKey(client.target)
-  const existing = workers.get(mapKey)
-  if (existing && !existing.closed) return
   try {
-    const worker = openWorker(client, mapKey)
-    workers.set(mapKey, worker)
+    workerFor(client, workerMapKey(client.target))
   } catch {
     /* 静默预热失败不影响后续按需建连 */
   }
@@ -273,25 +291,18 @@ export async function runPersistentFileOp(
 ): Promise<any> {
   if (signal?.aborted) throw Error('已取消')
   const mapKey = workerMapKey(client.target)
-  let worker = workers.get(mapKey)
-  const reused = Boolean(worker && !worker.closed)
-  if (!reused) {
-    worker?.close()
-    worker = openWorker(client, mapKey)
-    workers.set(mapKey, worker)
-  }
+  const previous = workers.get(mapKey)
+  const worker = workerFor(client, mapKey)
   const fastOp = req.op === 'open-preview' || req.op === 'inspect' || req.op === 'stat' || req.op === 'list'
   try {
-    return await worker!.send(req, signal, reused && fastOp ? REUSED_FAST_TIMEOUT_MS : REQUEST_TIMEOUT_MS)
+    return await worker.send(req, signal, fastOp ? REUSED_FAST_TIMEOUT_MS : REQUEST_TIMEOUT_MS)
   } catch (error) {
     if (error instanceof RemoteFileHelperError) throw error
     if (signal?.aborted || client.lifetime.signal.aborted) throw Error('已取消')
     // 复用的空闲长连接若因网络抖动断开，自动建新连接无缝重试一次（所有文件读操作幂等）
-    if (reused) {
-      worker?.close()
-      const fresh = openWorker(client, mapKey)
-      workers.set(mapKey, fresh)
-      return fresh.send(req, signal, REQUEST_TIMEOUT_MS)
+    const replacement = workers.get(mapKey)
+    if (previous === worker && worker.closed && (!replacement || replacement.lifetime === client.lifetime.signal)) {
+      return workerFor(client, mapKey).send(req, signal, REQUEST_TIMEOUT_MS)
     }
     throw error
   }
@@ -303,6 +314,12 @@ export function closeFileWorkersByKey(connectionKey: string): void {
       workers.delete(mapKey)
       worker.close()
     }
+  }
+}
+
+export function closeIdleFileWorkers(): void {
+  for (const worker of workers.values()) {
+    if (worker.idle) worker.close()
   }
 }
 

@@ -299,6 +299,53 @@ const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const COMMAND_TOOLS = new Set(['Bash'])
 const AGENT_TOOLS = new Set(['Agent', 'Task'])
 
+export interface ParsedLiveStatus {
+  label: string
+  tokens?: string
+  thought?: string
+}
+
+/**
+ * 清洗 Claude Code 终端原生活动状态文案（如 `· Germinating... (14m 57s · ↓ 46.6k tokens · thought for 1s)`）：
+ * 去掉前导符号（UI 已有三点动效）和括号内重复耗时，提取可复用的 token 指标，避免同屏出现多重计时器。
+ */
+export function parseLiveStatusText(raw?: string): ParsedLiveStatus {
+  const cleaned = (raw || '').trim().replace(/^[✻✽✢✶✳∗·∴]+\s*/u, '').trim()
+  if (!cleaned) return { label: '' }
+  let label = cleaned
+  let tokens: string | undefined
+  let thought: string | undefined
+  const parenMatch = /\s*\(([^()]*)\)\s*$/.exec(cleaned)
+  if (parenMatch) {
+    const inside = parenMatch[1]
+    const segments = inside.split(/\s*[·•]\s*/).map(s => s.trim()).filter(Boolean)
+    const kept: string[] = []
+    for (const seg of segments) {
+      const tok = /(?:[↓↑]\s*)?\d+(?:\.\d+)?\s*[kKmM]?\s*tokens?\b/i.exec(seg)
+      if (tok) {
+        tokens = tok[0].replace(/\s*tokens?\b/i, '').replace(/\s+/g, ' ').trim()
+        continue
+      }
+      if (/^thought\s+for\s+/i.test(seg)) {
+        thought = seg
+        continue
+      }
+      // 跳过纯耗时片段（例如 14m 57s / 8m 2s / 12s… / 1h 2m）
+      if (/^(?:\d+\s*h\s*)?(?:\d+\s*m\s*)?\d+(?:\.\d+)?\s*s(?:\.\.\.|…)?$/i.test(seg) || /^\d+\s*[hm](?:\.\.\.|…)?$/i.test(seg)) {
+        continue
+      }
+      kept.push(seg)
+    }
+    const base = cleaned.slice(0, parenMatch.index).trim()
+    label = kept.length > 0 ? `${base} (${kept.join(' · ')})` : base
+  }
+  return {
+    label: label || cleaned,
+    ...(tokens ? { tokens } : {}),
+    ...(thought ? { thought } : {}),
+  }
+}
+
 export function formatWorkDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 500) return ''
   const totalSec = ms / 1000

@@ -44,8 +44,13 @@ export default function ClientUpdateCard() {
       <div className="settings-control client-update-actions">
         <button type="button" disabled={checking || busy || ready} onClick={check}>{checking ? '检查中…' : '检查更新'}</button>
         {hasAction && <button type="button" className="update-primary" disabled={checking}
-          onClick={() => { setFeedback(''); if (ready) void updater.installNow(true); else void updater.startUpdate() }}>
-          {ready ? '立即重启更新' : '下载并更新'}
+          onClick={() => {
+            setFeedback('')
+            if (ready) void updater.installNow(true)
+            else if (status === 'available') updater.requestUpdate()
+            else void updater.startUpdate()
+          }}>
+          {ready ? '立即重启更新' : status === 'available' ? '更新客户端' : '重试更新'}
         </button>}
       </div>
     </div>

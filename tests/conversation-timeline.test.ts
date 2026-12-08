@@ -1,5 +1,5 @@
 import {describe,expect,it} from 'vitest'
-import {advanceHistory,applyTail,collectHistoryEvents,emptyTimeline,optimisticConversationMessages,pendingConversationMessage,prependHistory,restoreBookmark} from '../src/renderer/components/ConversationTimeline'
+import {advanceHistory,applyTail,collectHistoryEvents,emptyTimeline,optimisticConversationMessages,pendingConversationMessage,prependHistory,restoreBookmark,terminalOptimisticPrompt} from '../src/renderer/components/ConversationTimeline'
 import type {ConversationEvent,TranscriptPage} from '../src/shared/conversation'
 
 const event=(id:string,kind:ConversationEvent['kind']='assistant'):ConversationEvent=>({id,kind,time:'',cwd:'',text:id})
@@ -174,4 +174,23 @@ it('异步乐观消息列表包含等待/离线/投递中条目，正式消息�
   expect(optimisticConversationMessages(items,history,'sid').map(i=>i.id)).toEqual([1,2])
   const arrived=applyTail(history,page([user],{offset:210}))
   expect(optimisticConversationMessages(items,arrived,'sid').map(i=>i.id)).toEqual([2])
+})
+
+it('终端直输乐观用户气泡优先显示在 Claude 动作之前，落盘或重复短消息可精准去重',()=>{
+  const prevUser={...event('u1','user'),text:'继续'}
+  const prevEnd={...event('e1','end'),history:'end_turn' as const}
+  const records=[prevUser,prevEnd]
+  // 终端再次发出相同的“继续”，因为锚点 after=prevEnd 之后尚未出现新 user，立即显示
+  expect(terminalOptimisticPrompt({prompt:'继续',active:true,parts:[]},records,prevEnd,[])).toBe('继续')
+  // 新 user 落盘到锚点之后，立刻自动去重
+  const nextUser={...event('u2','user'),text:'继续'}
+  expect(terminalOptimisticPrompt({prompt:'继续',active:true,parts:[]},[...records,nextUser],prevEnd,[])).toBeUndefined()
+  // 已由会话输入框乐观队列渲染时去重；本地斜杠控制命令不作为用户气泡
+  expect(terminalOptimisticPrompt({prompt:'新指令',active:true,parts:[]},records,prevEnd,[
+    {id:1,text:'新指令',identity:'tmux',queued:false,state:'waiting',after:0},
+  ])).toBeUndefined()
+  expect(terminalOptimisticPrompt({prompt:'/compact',active:true,parts:[]},records,prevEnd,[])).toBeUndefined()
+  // 未活动态且无外部活跃信号时不残留
+  expect(terminalOptimisticPrompt({prompt:'旧草稿',active:false,parts:[]},records,prevEnd,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt({prompt:'刚回车',active:false,parts:[]},records,prevEnd,[],true)).toBe('刚回车')
 })

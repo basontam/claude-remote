@@ -134,6 +134,23 @@ export function createTray(getMainWindow: () => BrowserWindow | null) {
   tray.on('double-click', revealMainWindow)
 }
 
+export function setTrayUpdateProgress(state: { active: boolean; progress: number; installing?: boolean; version?: string }) {
+  if (!tray) return
+  try {
+    if (!state.active) {
+      tray.setToolTip(app.getName())
+      return
+    }
+    const ver = state.version ? ` v${state.version}` : ''
+    if (state.installing) {
+      tray.setToolTip(`${app.getName()} — 正在静默更新${ver}…`)
+    } else {
+      const pct = Math.max(0, Math.min(100, Math.round(state.progress)))
+      tray.setToolTip(`${app.getName()} — 正在下载更新${ver}（${pct}%）`)
+    }
+  } catch {}
+}
+
 export function destroyTray() {
   tray?.destroy()
   tray = null

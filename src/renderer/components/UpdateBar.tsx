@@ -15,16 +15,18 @@ export default function UpdateBar() {
     status: state,
     version,
     releaseNotes,
-    progress,
     error,
     waitingIdle,
     dismissed,
+    requestUpdate,
     startUpdate,
     installNow,
     dismiss,
   } = useAppUpdater()
 
   if (state === 'idle' || dismissed) return null
+  // 更新中由标题栏图标顺时针扇形动效与任务栏进度条承载，不再重复占侧栏卡片。
+  if (state === 'downloading' || state === 'installing') return null
 
   const summary = summaryLine(releaseNotes)
 
@@ -41,16 +43,10 @@ export default function UpdateBar() {
           {state === 'available' && (
             <span className="text-text-primary truncate" title={`Claude Remote v${version} 可用`}>发现新版本 v{version}</span>
           )}
-          {state === 'downloading' && (
-            <span className="text-text-primary truncate">后台下载中 {progress}%</span>
-          )}
           {state === 'downloaded' && (
             <span className="text-text-primary truncate">
               {waitingIdle ? '已下载，空闲后将自动重启更新' : `v${version} 已就绪`}
             </span>
-          )}
-          {state === 'installing' && (
-            <span className="text-text-primary truncate">正在静默更新，即将自动重启…</span>
           )}
           {state === 'error' && (
             <span className="text-red-400 truncate" title={error}>更新失败 · {error}</span>
@@ -65,13 +61,6 @@ export default function UpdateBar() {
         )}
       </div>
 
-      {/* 进度条 */}
-      {state === 'downloading' && (
-        <div className="mt-1.5 h-1 bg-surface-hover rounded-full overflow-hidden" role="progressbar" aria-label="安装包下载进度" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
-          <div className="h-full bg-accent rounded-full transition-all duration-300" style={{ width: `${progress}%` }} />
-        </div>
-      )}
-
       {/* 更新说明 */}
       {state === 'available' && summary && (
         <div className="mt-1 text-[10px] text-text-placeholder truncate" title={summary}>{summary}</div>
@@ -81,10 +70,10 @@ export default function UpdateBar() {
       <div className="mt-1.5">
         {state === 'available' && (
           <button
-            onClick={() => void startUpdate()}
+            onClick={() => requestUpdate()}
             className="w-full py-1 text-[11px] font-medium bg-accent text-white rounded hover:bg-accent/80 transition-colors"
           >
-            更新并自动重启
+            查看更新并升级
           </button>
         )}
         {state === 'downloaded' && (

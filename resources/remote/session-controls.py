@@ -3608,6 +3608,25 @@ def list_sessions_on_host(config_dir=None, known=None, cache=None):
     return {"sessions": result}
 
 
+def _host_clients():
+    try:
+        listed = subprocess.run(
+            ["tmux", "-L", "default", "list-clients", "-F", "#{client_pid}\t#{pid}:#{session_id}:#{session_created}\t#{session_name}\t#{client_tty}"],
+            text=True, capture_output=True, timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    clients = []
+    for row in listed.stdout.splitlines():
+        parts = row.split("\t")
+        if len(parts) != 4 or not parts[0].isdigit() or not re.fullmatch(r"\d+:\$\d+:\d+", parts[1]) or not parts[2]:
+            return None
+        clients.append(tuple(parts))
+    return clients
+
+
 def host_probe(req, cache=None):
     """常驻宿主机控制通道的轻量探测：合并 version / confirm / ensure / inspect / list-commands / list-sessions，消除重复冷 SSH 握手。"""
     op = req.get("op")
@@ -3660,59 +3679,53 @@ def host_probe(req, cache=None):
         r = subprocess.run([SESSION_ENTRY_BIN, "confirmed", runtime, sid, token], text=True, capture_output=True, timeout=4)
         if r.returncode != 0:
             return {"confirmed": False}
-        identity = None
-        session = None
-        self_tty = ""
-        parsed_clients = []
-        listed = subprocess.run(
-            ["tmux", "-L", "default", "list-clients", "-F", "#{client_pid}\t#{pid}:#{session_id}:#{session_created}\t#{session_name}\t#{client_tty}"],
-            text=True, capture_output=True, timeout=4,
-        )
-        if listed.returncode == 0:
-            for row in listed.stdout.splitlines():
-                parts = row.split("\t", 3)
-                if len(parts) < 3:
-                    continue
-                pid, ident_val, name_val = parts[0], parts[1], parts[2]
-                tty_val = parts[3] if len(parts) >= 4 else ""
-                parsed_clients.append((pid, ident_val, name_val, tty_val))
-                if identity is not None:
-                    continue
-                try:
-                    ppid = (Path("/proc") / pid / "stat").read_text().rsplit(") ", 1)[1].split()[1]
-                    pargs = (Path("/proc") / ppid / "cmdline").read_bytes().decode("utf-8", "replace").strip("\0").split("\0")
-                    idx = next((i for i, a in enumerate(pargs) if os.path.basename(a) == "serversync-session"), -1)
-                    tail = pargs[idx + 1:] if idx >= 0 else []
-                    if (len(tail) == 4 and tail == ["attach", runtime, sid, token]) or (
-                        len(tail) in (5, 6) and tail[:4] == ["launch", runtime, sid, token]
-                    ):
-                        identity = ident_val
-                        session = name_val
-                        self_tty = tty_val
-                except OSError:
-                    continue
-        detached_peers = 0
-        if req.get("detachPeers") is True and identity and session and self_tty:
-            for _, ident_val, name_val, tty_val in parsed_clients:
-                if ident_val != identity or name_val != session:
-                    continue
-                if not tty_val or tty_val == self_tty or not re.fullmatch(r"/dev/(?:pts/\d+|tty[\w/-]+)", tty_val):
-                    continue
-                try:
-                    dr = subprocess.run(
-                        ["tmux", "-L", "default", "detach-client", "-t", tty_val],
-                        text=True, capture_output=True, timeout=4,
-                    )
-                    if dr.returncode == 0:
-                        detached_peers += 1
-                except (OSError, subprocess.SubprocessError):
-                    continue
         reply = {"confirmed": True}
-        if identity and session:
-            reply["identity"] = identity
-            reply["session"] = session
-        if req.get("detachPeers") is True:
-            reply["detachedPeers"] = detached_peers
+        detach = req.get("detachPeers") is True
+        if detach:
+            reply.update(detachedPeers=0, peersDetachComplete=False)
+        clients = _host_clients()
+        if not clients:
+            return reply
+        own = []
+        entry = os.path.realpath(SESSION_ENTRY_BIN)
+        for client in clients:
+            try:
+                parent = (Path("/proc") / client[0] / "stat").read_text().rsplit(") ", 1)[1].split()[1]
+                args = arguments(parent)
+            except (OSError, IndexError):
+                continue
+            if entry not in args:
+                continue
+            tail = args[args.index(entry) + 1:]
+            if tail == ["attach", runtime, sid, token] or (len(tail) in (5, 6) and tail[:4] == ["launch", runtime, sid, token]):
+                own.append(client)
+        if len(own) != 1:
+            return reply
+        me = own[0]
+        reply.update(identity=me[1], session=me[2])
+        if not detach:
+            return reply
+        same = [c for c in clients if c[1] == me[1]]
+        ttys = {c[3] for c in same}
+        if (any(c[2] != me[2] for c in same) or len(ttys) != len(same)
+                or not all(re.fullmatch(r"/dev/(?:pts/\d+|tty[\w/-]+)", tty) for tty in ttys)):
+            return reply
+        peers = [c for c in same if c != me]
+        for peer in peers:
+            try:
+                result = subprocess.run(["tmux", "-L", "default", "detach-client", "-t", peer[3]],
+                                        text=True, capture_output=True, timeout=4)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if result.returncode == 0:
+                reply["detachedPeers"] += 1
+        if reply["detachedPeers"] == len(peers):
+            if peers:
+                # A successful detach command is not proof that the same client is now alone.
+                after = _host_clients()
+                reply["peersDetachComplete"] = after is not None and [c for c in after if c[1] == me[1]] == [me]
+            else:
+                reply["peersDetachComplete"] = True
         return reply
     raise NativeOnly("未知的宿主机探测请求")
 

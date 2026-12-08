@@ -11,6 +11,7 @@ import {
   formatWorkDuration,
   groupConversationRecords,
   isTurnCompleted,
+  parseLiveStatusText,
   partitionTurnBlocks,
   summarizeWorkProcess,
   type TurnBlock,
@@ -184,6 +185,32 @@ describe('ConversationTurn 折叠渲染行为', () => {
     expect(html).toContain('这是最终结论内容')
     expect(html).not.toContain('中间过渡说明ABC')
     expect(html).not.toContain('内部思考细节XYZ')
+  })
+
+  it('运行中由底部统一胶囊接管时直出中间正文、隐藏重复执行过程框和提前页脚；完成后按方案 B 一并折叠', () => {
+    const liveHandled = renderToStaticMarkup(createElement(ConversationTurn, {
+      ...baseProps,
+      completed: false,
+      liveHandledByBar: true,
+      autoCollapse: true,
+    }))
+    expect(liveHandled).toContain('中间过渡说明ABC')
+    expect(liveHandled).toContain('这是最终结论内容')
+    expect(liveHandled).not.toContain('chat-work-summary')
+    expect(liveHandled).not.toContain('执行过程')
+    expect(liveHandled).not.toContain('chat-turn-stats')
+    expect(liveHandled).not.toContain('chat-deliveries')
+
+    const parsed = parseLiveStatusText('· Germinating... (14m 57s · ↓ 46.6k tokens · thought for 1s)')
+    expect(parsed).toEqual({
+      label: 'Germinating...',
+      tokens: '↓ 46.6k',
+      thought: 'thought for 1s',
+    })
+    expect(parseLiveStatusText('✳ Working… (8m 2s · ↓ 25.9k tokens)')).toEqual({
+      label: 'Working…',
+      tokens: '↓ 25.9k',
+    })
   })
 
   it('运行中轮次、搜索命中折叠内部、以及关闭自动折叠时均保持展开', () => {

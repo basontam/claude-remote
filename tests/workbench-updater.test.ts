@@ -351,3 +351,70 @@ test('Windows 自动检测失败后 60 秒重试，成功更新 autoCheck 且手
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('Windows 更新同步驱动任务栏进度条并在 latest.yml 缺发布日期时回退 GitHub published_at', async () => {
+  const dir = h.directory = mkdtempSync(join(tmpdir(), 'win-taskbar-progress-'))
+  const version = '2.2.0'
+  const payload = Buffer.from('win-installer-payload')
+  const sha512 = createHash('sha512').update(payload).digest('base64')
+  const yml = [
+    `version: ${version}`,
+    'files:',
+    `  - url: Claude-Remote-${version}-x64-setup.exe`,
+    `    sha512: ${sha512}`,
+    `    size: ${payload.byteLength}`,
+    `path: Claude-Remote-${version}-x64-setup.exe`,
+    `sha512: ${sha512}`,
+  ].join('\n')
+  const publishedAt = '2026-12-08T05:10:05Z'
+  const fetch = vi.fn(async (input: string) => {
+    if (input.endsWith('/latest.yml')) return new Response(yml)
+    if (input.startsWith('https://api.github.com/')) {
+      return Response.json({ body: '### 新功能\n- 任务栏进度', published_at: publishedAt })
+    }
+    return new Response(payload, { headers: { 'content-length': String(payload.byteLength) } })
+  })
+  vi.stubGlobal('fetch', fetch)
+  h.spawn.mockReset()
+  h.spawn.mockImplementation(() => {
+    const child = Object.assign(new EventEmitter(), { unref: () => {} })
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  })
+  const progressCalls: Array<[number, any]> = []
+  const fakeWin = {
+    isDestroyed: () => false,
+    webContents: { send: vi.fn() },
+    on: vi.fn(),
+    removeListener: vi.fn(),
+    setProgressBar: (value: number, opts?: any) => progressCalls.push([value, opts]),
+  } as any
+  try {
+    setupAutoUpdater(() => fakeWin, async (force?: boolean) => Boolean(force))
+    const invoke = (op: string, ...args: any[]) => h.handlers.get('updater:' + op)!(undefined, ...args)
+    expect(await invoke('check')).toEqual({ status: 'available', version })
+    expect(await invoke('state')).toMatchObject({
+      status: 'available',
+      version,
+      releaseNotes: '### 新功能\n- 任务栏进度',
+      releaseDate: publishedAt,
+    })
+    expect(await invoke('download')).toEqual({ success: true })
+    expect(progressCalls[0]).toEqual([2, { mode: 'indeterminate' }])
+    expect(progressCalls.some(([v, o]) => v === 1 && o?.mode === 'normal')).toBe(true)
+    expect(progressCalls.at(-1)).toEqual([2, { mode: 'indeterminate' }])
+
+    expect(await invoke('install')).toBe('busy')
+    expect(progressCalls.at(-1)).toEqual([-1, undefined])
+
+    expect(await invoke('install', true)).toBe('installing')
+    expect(progressCalls.at(-1)).toEqual([2, { mode: 'indeterminate' }])
+
+    stopAutoUpdater()
+    expect(progressCalls.at(-1)).toEqual([-1, undefined])
+  } finally {
+    stopAutoUpdater()
+    vi.unstubAllGlobals()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

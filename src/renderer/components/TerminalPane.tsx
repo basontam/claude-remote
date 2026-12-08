@@ -63,7 +63,7 @@ import {ConversationOutbox} from './ConversationOutbox'
 import {savedSessionPair} from '../utils/sessionPair'
 import {terminalReady} from '../../shared/remoteWorkspace'
 import RemoteComposer,{type TerminalPaste} from './RemoteComposer'
-import {outputDrewMode,readTerminalInputState,readTerminalQuota,sessionFooter,type LocalTerminalInput,type ScreenMode} from '../utils/sessionFooter'
+import {outputDrewMode,readTerminalInputState,readTerminalQuota,readTerminalRuntimeState,sessionFooter,type LocalTerminalInput,type ScreenMode,type TerminalRuntimeState} from '../utils/sessionFooter'
 import {readTerminalPreviewScreen,TerminalPreviewTracker,type TerminalPreview} from '../utils/terminalPreview'
 import {readTerminalPrompt,type TerminalInteractivePrompt} from '../utils/terminalPrompt'
 import {useRemoteApprovals} from './useRemoteApprovals'
@@ -113,6 +113,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
   previewSource.current={connection,tracker:previewTracker}
   const [preview,setPreview]=useState<{tracker:TerminalPreviewTracker;value:TerminalPreview}>()
   const [terminalPrompt,setTerminalPrompt]=useState<TerminalInteractivePrompt>()
+  const [terminalRuntime,setTerminalRuntime]=useState<TerminalRuntimeState>()
   const [approvalActivity,setApprovalActivity]=useState(false)
   const syncPromptRef=useRef<(reset?:boolean)=>void>()
   const approvalTarget:ControlTarget|undefined=React.useMemo(()=>
@@ -180,8 +181,14 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
   }
 
   function selectView(nextRaw: boolean) {
-    if (raw === nextRaw) focusPaneInput()
-    else setRaw(nextRaw)
+    if (raw === nextRaw) {
+      focusPaneInput()
+    } else {
+      setRaw(nextRaw)
+      if (!nextRaw) {
+        window.dispatchEvent(new CustomEvent('ttmux:conversation-wake', { detail: { paneId: pane.id } }))
+      }
+    }
   }
 
   useLayoutEffect(() => {
@@ -379,9 +386,17 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         sampledAt:at,
       }).catch(()=>{})
     }
+    const publishRuntime=(next:TerminalRuntimeState|undefined)=>{
+      setTerminalRuntime(prev=>{
+        if(!next)return prev?undefined:prev
+        if(prev&&prev.phase===next.phase&&prev.screenBusy===next.screenBusy&&prev.backgroundRunning===next.backgroundRunning&&prev.statusText===next.statusText)return prev
+        return next
+      })
+    }
     syncPromptRef.current=(reset=false)=>{
       if(reset){
         publishPrompt(undefined)
+        publishRuntime(undefined)
         return
       }
       const current=activePane.current
@@ -391,6 +406,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       if(liveOutputToken && current.remoteStatus.clientToken===liveOutputToken){
         const at=Date.now()
         const footer=sessionFooter(term)
+        publishRuntime(readTerminalRuntimeState(term,footer,inputState))
         reportScreenQuota(current.id,liveOutputToken,at)
         window.dispatchEvent(new CustomEvent('ttmux:session-footer',{detail:{paneId:current.id,token:liveOutputToken,footer,input:inputState,at}}))
       }
@@ -405,6 +421,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       const inputState=readTerminalInputState(term)
       const connectedMatch=current.remoteStatus?.phase==='connected' && current.remoteStatus.clientToken===token
       publishPrompt(connectedMatch ? readTerminalPrompt(term,inputState) : undefined)
+      publishRuntime(connectedMatch ? readTerminalRuntimeState(term,footer,inputState) : undefined)
       if(connectedMatch)reportScreenQuota(current.id,token,Date.now())
       if(!footer){
         if(connectedMatch){
@@ -497,11 +514,14 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       if(control.activityKind==='stop'||control.phase==='idle'){
         setApprovalActivity(false)
         publishPreview(tracker,tracker.stop())
+        if(!footerTimer)footerTimer=setTimeout(readFooter,60)
       } else if(control.phase==='approval'||control.activityKind==='approval'){
         setApprovalActivity(true)
+        if(!footerTimer)footerTimer=setTimeout(readFooter,60)
       } else {
         setApprovalActivity(false)
         publishPreview(tracker,tracker.arm(true))
+        if(!footerTimer)footerTimer=setTimeout(readFooter,60)
       }
     })
     let stopWaiting!: () => void
@@ -904,7 +924,18 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
           }
         })
         t.onData((data) => {
-          if(nativeInput.current&&data==='\r')previewInput.current?.(readCurrentInput(t))
+          if(nativeInput.current&&data==='\r'){
+            const inputState=readTerminalInputState(t)
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+              ?undefined
+              :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
+            if(submitted){
+              previewInput.current?.(submitted)
+              const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
+              setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
+            }
+          }
           window.ttmux.pty.write(existingPtyId, data)
         })
         t.onResize(({ cols, rows }) => { window.ttmux.pty.resize(existingPtyId, cols, rows) })
@@ -966,7 +997,18 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         })
 
         t.onData((data) => {
-          if(nativeInput.current&&data==='\r')previewInput.current?.(readCurrentInput(t))
+          if(nativeInput.current&&data==='\r'){
+            const inputState=readTerminalInputState(t)
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+              ?undefined
+              :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
+            if(submitted){
+              previewInput.current?.(submitted)
+              const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
+              setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
+            }
+          }
           window.ttmux.pty.write(id, data)
         })
 
@@ -1293,7 +1335,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
           e.preventDefault();e.stopPropagation()
           nativePaste.current?.({source:'clipboard'})
         }} style={{visibility:conversation?'hidden':'visible'}}/>
-        {managed&&<div className="absolute inset-0" hidden={raw}><ConversationPane terminalBusy={controlBusy} hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
+        {managed&&<div className="absolute inset-0" hidden={raw}><ConversationPane terminalBusy={controlBusy} terminalRuntime={ready?terminalRuntime:undefined} hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} syncActive={visible} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
       </div>
       {(managed||pane.ptyId!=null) && <RemoteComposer key={[pane.remote?.host,pane.remote?.claudeSessionId||pane.id].join('|')}
         inputRef={composerInput} pasteHandler={nativePaste} pasteTerminal={text=>{if(nativeInput.current)xtermRef.current?.paste(text)}} raw={managed && raw} visible={selected} status={pane.remoteStatus} openTerminal={()=>selectView(true)}
