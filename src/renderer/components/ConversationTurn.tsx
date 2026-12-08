@@ -74,7 +74,7 @@ interface Props {
   root:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
   open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
   canLink?:(ref:Reference)=>boolean;linkVersion?:number
-  completed?:boolean;liveHandledByBar?:boolean;endTime?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
+  completed?:boolean;liveHandledByBar?:boolean;endTime?:string;finalPhaseStartId?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
   onBeforeAutoCollapse?:()=>void;onAfterAutoCollapse?:()=>void
 }
 
@@ -136,6 +136,12 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
       pendingGroup.push(e)
     }else{
       flush()
+      // 防止 .jsonl 重试或流式重发产生两条完全相同的相邻正文气泡
+      const prevBlock=blocks.at(-1)
+      if(e.kind==='assistant'&&prevBlock?.type==='event'&&prevBlock.event.kind==='assistant'&&
+        prevBlock.event.text.trim()&&prevBlock.event.text.trim()===e.text.trim()){
+        continue
+      }
       blocks.push({type:'event',event:e})
     }
   }
@@ -143,9 +149,85 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
   return blocks
 }
 
+function InlineWorkCluster({
+  clusterKey,
+  blocks,
+  results,
+  defaultOpen,
+  renderBlock,
+}: {
+  clusterKey: string
+  blocks: TurnBlock[]
+  results: Map<string, Event>
+  defaultOpen: boolean
+  renderBlock: (block: TurnBlock, suppressAuthor?: boolean) => React.ReactNode
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  useEffect(() => {
+    if (defaultOpen) setOpen(true)
+  }, [defaultOpen])
+  const summary = useMemo(() => summarizeWorkProcess(blocks, results), [blocks, results])
+  const runningCount = useMemo(() => {
+    let n = 0
+    for (const block of blocks) {
+      if (block.type === 'tool-group') {
+        for (const item of block.items) {
+          if (item.kind === 'start' && (!item.tool || !results.has(item.tool))) n++
+        }
+      } else if (block.type === 'event' && block.event.kind === 'start') {
+        if (!block.event.tool || !results.has(block.event.tool)) n++
+      }
+    }
+    return n
+  }, [blocks, results])
+  const bgShellLabels = useMemo(() => {
+    const labels: string[] = []
+    for (const block of blocks) {
+      if (block.type === 'event' && block.event.kind === 'start' && block.event.background) {
+        labels.push((block.event.description || block.event.text || '后台终端').replace(/\s+/g, ' ').trim())
+      }
+    }
+    return labels
+  }, [blocks])
+  const label = bgShellLabels.length > 0 && summary.totalTools === bgShellLabels.length
+    ? `后台终端 · ${bgShellLabels[0].slice(0, 48)}${bgShellLabels[0].length > 48 ? '…' : ''}`
+    : summary.headline
+  return (
+    <div
+      key={clusterKey}
+      className="chat-inline-work"
+      data-open={open ? 'true' : 'false'}
+      data-running={runningCount > 0 ? 'true' : undefined}
+      data-failed={summary.failedCount > 0 ? 'true' : undefined}
+    >
+      <button
+        type="button"
+        className="chat-inline-work-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+      >
+        <span className="chat-inline-work-dot" aria-hidden="true">{runningCount > 0 ? '●' : summary.failedCount > 0 ? '✕' : '·'}</span>
+        <span className="chat-inline-work-label">{label}</span>
+        {summary.durationLabel && runningCount === 0 && (
+          <span className="chat-inline-work-meta">{summary.durationLabel}</span>
+        )}
+        {summary.failedCount > 0 && (
+          <span className="chat-inline-work-failed">{summary.failedCount} 项失败</span>
+        )}
+        <span className="chat-inline-work-chevron" aria-hidden="true">{open ? '⌄' : '›'}</span>
+      </button>
+      {open && (
+        <div className="chat-inline-work-body">
+          {blocks.map(block => renderBlock(block, true))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default memo(function ConversationTurn({
   turn,next,a,b,live,results,root,connected,ptyId,directoryKey,activeMatch,messageFor,open,openTerminal,nodes,canLink,linkVersion,
-  completed=false,liveHandledByBar=false,endTime,turnStats,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
+  completed=false,liveHandledByBar=false,endTime,finalPhaseStartId,turnStats,autoCollapse=true,globalExpandSignal,onBeforeAutoCollapse,onAfterAutoCollapse,
 }:Props){
   const assets=new Map<string,{ref:DeliveryReference;source:string;badge?:string}>()
   const editTools=new Set(['Write','Edit','MultiEdit','NotebookEdit'])
@@ -179,7 +261,7 @@ export default memo(function ConversationTurn({
   const first=turn.find(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
   const reply=turn.filter(e=>e.kind==='assistant').map(e=>e.text).join('\n\n')
   const blocks=useMemo(()=>groupTurnBlocks(turn,activeMatch),[turn,activeMatch])
-  const partition=useMemo(()=>partitionTurnBlocks(blocks,results),[blocks,results])
+  const partition=useMemo(()=>partitionTurnBlocks(blocks,results,finalPhaseStartId),[blocks,results,finalPhaseStartId])
   const workSummary=useMemo(
     ()=>partition.collapsible?summarizeWorkProcess(partition.process,results,endTime):undefined,
     [partition.collapsible,partition.process,results,endTime],
@@ -277,14 +359,45 @@ export default memo(function ConversationTurn({
     b=>b.type==='tool-group'||(b.type==='event'&&(b.event.kind==='assistant'||b.event.kind==='thinking'||b.event.kind==='start')),
   ),[blocks])
 
+  const liveSegments=useMemo(()=>{
+    if(!activeLiveInline || firstClaudeIdx<0)return []
+    const out:Array<{kind:'direct';block:TurnBlock}|{kind:'work';key:string;blocks:TurnBlock[]}>=[]
+    let bucket:TurnBlock[]=[]
+    const flush=()=>{
+      if(!bucket.length)return
+      const firstBlock=bucket[0]
+      const key=firstBlock.type==='event'?firstBlock.event.id:firstBlock.key
+      out.push({kind:'work',key:'inline:'+key,blocks:bucket})
+      bucket=[]
+    }
+    for(const block of blocks.slice(firstClaudeIdx)){
+      const isProcess=block.type==='tool-group'||(block.type==='event'&&(block.event.kind==='thinking'||block.event.kind==='start'))
+      if(isProcess){
+        bucket.push(block)
+      }else{
+        flush()
+        out.push({kind:'direct',block})
+      }
+    }
+    flush()
+    return out
+  },[activeLiveInline,blocks,firstClaudeIdx])
+
   return <section className="chat-turn" data-command-turn={commandOnlyTurn?'true':undefined} data-live-turn={activeLiveInline?'true':undefined}>
     {activeLiveInline ? <>
       {(firstClaudeIdx>=0?blocks.slice(0,firstClaudeIdx):blocks).map(block=>renderBlock(block,false))}
       {first&&<div className="chat-author"><ClaudeMark/>Claude{first.time&&<time>{new Date(first.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
-      {firstClaudeIdx>=0&&blocks.slice(firstClaudeIdx).map(block=>{
-        const isProcessBlock=block.type==='tool-group'||(block.type==='event'&&(block.event.kind==='thinking'||block.event.kind==='start'))
-        if(isProcessBlock && override!=='open' && !blocksContainEvent([block],activeMatch))return null
-        return renderBlock(block,true)
+      {liveSegments.map(seg=>{
+        if(seg.kind==='direct')return renderBlock(seg.block,true)
+        const forceOpen=override==='open'||blocksContainEvent(seg.blocks,activeMatch)
+        return <InlineWorkCluster
+          key={seg.key}
+          clusterKey={seg.key}
+          blocks={seg.blocks}
+          results={results}
+          defaultOpen={forceOpen}
+          renderBlock={renderBlock}
+        />
       })}
     </> : partition.collapsible && workSummary ? <>
       {partition.leading.map(block=>renderBlock(block,false))}
@@ -323,7 +436,7 @@ export default memo(function ConversationTurn({
   // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
   return before.root===after.root&&before.connected===after.connected&&before.ptyId===after.ptyId&&before.directoryKey===after.directoryKey&&before.activeMatch===after.activeMatch&&
     before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
-    before.completed===after.completed&&before.liveHandledByBar===after.liveHandledByBar&&before.endTime===after.endTime&&before.autoCollapse===after.autoCollapse&&
+    before.completed===after.completed&&before.liveHandledByBar===after.liveHandledByBar&&before.endTime===after.endTime&&before.finalPhaseStartId===after.finalPhaseStartId&&before.autoCollapse===after.autoCollapse&&
     before.turnStats?.finishedAt===after.turnStats?.finishedAt&&before.turnStats?.totalTokens===after.turnStats?.totalTokens&&
     before.globalExpandSignal===after.globalExpandSignal&&
     before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&

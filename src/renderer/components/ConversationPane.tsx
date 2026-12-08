@@ -12,7 +12,7 @@ import ConversationSelection from './ConversationSelection'
 import ConversationThinking from './ConversationThinking'
 import ConversationTurn,{type WorkExpandSignal} from './ConversationTurn'
 import {closeStreamingMarkdown} from '../utils/streamingMarkdown'
-import {computeTurnStats,formatTurnStats,groupConversationRecords,isTurnCompleted,parseLiveStatusText,summarizeWorkProcess,type TurnBlock} from '../utils/conversationWork'
+import {collectBackgroundShells,computeTurnStats,formatTurnStats,groupConversationRecords,isTurnCompleted,mergeContinuationTurns,parseLiveStatusText,summarizeWorkProcess,type BackgroundShellItem,type TurnBlock} from '../utils/conversationWork'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
 import type {ConversationOutbox} from './ConversationOutbox'
 import type {ConversationBinding} from './ConversationPolling'
@@ -25,7 +25,7 @@ import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
 import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
-import {reconcileTerminalPreview,type TerminalPreview} from '../utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,reconcileTerminalPreview,type TerminalPreview} from '../utils/terminalPreview'
 import type {TerminalRuntimeState} from '../utils/sessionFooter'
 import type {NotchSessionStatus,NotchWorkPhase} from '../../shared/notchStatus'
 import './ConversationPane.css'
@@ -127,6 +127,9 @@ function describeNotchTool(name?: string, rawSummary?: string): { shortTitle: st
 function LiveWorkBar({
   steps,
   activeAgents,
+  activeShells,
+  backgroundShellCount,
+  backgroundShellLabel,
   summaryHeadline,
   failedCount,
   liveTokens,
@@ -144,6 +147,9 @@ function LiveWorkBar({
 }: {
   steps: LiveStepItem[]
   activeAgents: LiveAgentItem[]
+  activeShells: BackgroundShellItem[]
+  backgroundShellCount: number
+  backgroundShellLabel?: string
   summaryHeadline?: string
   failedCount: number
   liveTokens?: string
@@ -187,9 +193,10 @@ function LiveWorkBar({
   }, [])
 
   const badge = liveToolBadge(activeToolName)
-  const canExpand = steps.length > 0 || activeAgents.length > 0 || activeSubagentCount > 0
+  const canExpand = steps.length > 0 || activeAgents.length > 0 || activeSubagentCount > 0 || activeShells.length > 0 || backgroundShellCount > 0
   const isMono = ['Bash', 'Read', 'Edit', 'Write', 'MultiEdit', 'Grep', 'Glob'].includes(activeToolName || '')
   const showSubagentPill = activeSubagentCount > 0 && activeToolName !== 'Agent'
+  const showShellPill = backgroundShellCount > 0
   const compactMetrics = summaryHeadline && (steps.length > 0 || thinkingCount > 0) ? summaryHeadline : undefined
 
   return (
@@ -205,6 +212,11 @@ function LiveWorkBar({
         {showSubagentPill && (
           <span className="chat-live-work-agent-pill" title={subagentLabel ? `子智能体：${subagentLabel}` : `${activeSubagentCount} 个子智能体运行中`}>
             {activeSubagentCount > 1 ? `${activeSubagentCount} 子智能体` : '子智能体'}
+          </span>
+        )}
+        {showShellPill && (
+          <span className="chat-live-work-shell-pill" title={backgroundShellLabel ? `后台终端：${backgroundShellLabel}` : `${backgroundShellCount} 个后台终端运行中`}>
+            {backgroundShellCount > 1 ? `${backgroundShellCount} 后台终端` : '后台终端'}
           </span>
         )}
         {compactMetrics ? (
@@ -262,6 +274,41 @@ function LiveWorkBar({
               </span>
               <span className="chat-live-step-time">{formatClockMMSS(subagentStartedAt || cmdBaseRef.current, nowMs)}</span>
             </div>
+          ) : null}
+          {activeShells.length > 0 ? (
+            activeShells.map(shell => (
+              <button
+                key={'shell:' + shell.key}
+                type="button"
+                className="chat-live-step chat-live-step-agent"
+                data-running="true"
+                onClick={onOpenTerminal}
+                title={shell.command || shell.label}
+              >
+                <span className="chat-live-step-dot" aria-hidden="true">●</span>
+                <span className="chat-live-step-badge" style={{ color: '#4B83E8' }}>后台终端</span>
+                <span className="chat-live-step-text">{shell.label} · 运行中</span>
+                <span className="chat-live-step-time">{formatClockMMSS(shell.startedAt || cmdBaseRef.current, nowMs)}</span>
+                <span className="chat-live-step-open" aria-hidden="true">终端查看 ›</span>
+              </button>
+            ))
+          ) : backgroundShellCount > 0 ? (
+            <button
+              type="button"
+              className="chat-live-step chat-live-step-agent"
+              data-running="true"
+              onClick={onOpenTerminal}
+              title="前往终端模式查看后台运行中的 Shell"
+            >
+              <span className="chat-live-step-dot" aria-hidden="true">●</span>
+              <span className="chat-live-step-badge" style={{ color: '#4B83E8' }}>后台终端</span>
+              <span className="chat-live-step-text">
+                {backgroundShellCount > 1 ? `${backgroundShellCount} 个后台终端` : '后台终端'}
+                {backgroundShellLabel ? ` · ${backgroundShellLabel}` : ' 运行中'}
+              </span>
+              <span className="chat-live-step-time">{formatClockMMSS(cmdBaseRef.current, nowMs)}</span>
+              <span className="chat-live-step-open" aria-hidden="true">终端查看 ›</span>
+            </button>
           ) : null}
           {steps.map(step => {
             const hasDetail = Boolean(step.detail)
@@ -670,17 +717,6 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       heldLive.current={epoch,round,parts:[]}
     }
   },[liveParts,livePreview?.active,livePreview?.parts.length,epoch,round])
-  const showLive=connected&&visible&&activity?.kind!=='approval'&&effectiveLiveParts!==undefined
-  const liveAssistantParts=useMemo(
-    ()=>showLive?effectiveLiveParts.filter((p):p is Extract<(typeof effectiveLiveParts)[number],{kind:'assistant'}>=>p.kind==='assistant'&&p.text.trim().length>0):[],
-    [showLive,effectiveLiveParts],
-  )
-  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||liveAssistantParts.length>0)?livePreview.thinking:undefined
-  const liveStatus=showLive?livePreview?.status:undefined
-  const parsedLiveStatus=useMemo(()=>parseLiveStatusText(liveStatus),[liveStatus])
-  const liveBody=showLive&&(liveAssistantParts.length>0||!!liveThinking)
-  const liveBusyFallback=showLive&&!!livePreview?.active&&!liveStatus&&!activity
-  const hasLivePreviewWork=showLive&&(liveBody||!!liveStatus||!!livePreview?.active)
   const pendingItems=useSyncExternalStore(outbox?.subscribe??noOutboxSubscription,outbox?.get??noOutbox)?.items
   const head=pendingItems?.find(item=>item.cursor)??pendingItems?.[0]
   const pending=pendingConversationMessage(head,timeline,source.session)
@@ -696,7 +732,25 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const hasEarlier=typeof before==='number'&&before>0
   const reader=useRef<HTMLDivElement>(null)
   const root=directory?.root || pane.remote?.attachmentRoot || pane.remote?.root || '', sessionCwd=directory?.cwd || root
-  const {turns,results,snapshots,net,endedTurns,endTimes,endDurations}=useMemo(()=>groupConversationRecords(records),[records])
+  const groupedRecords=useMemo(()=>groupConversationRecords(records),[records])
+  const {results,snapshots,net}=groupedRecords
+  const displayTurns=useMemo(()=>mergeContinuationTurns(groupedRecords),[groupedRecords])
+  const turns=useMemo(()=>displayTurns.map(d=>d.turn),[displayTurns])
+  const hasNewPendingUser=optimisticMessages.length>0||Boolean(terminalPromptBubble)
+  const lastDisplayTurn=displayTurns.at(-1)
+  const showLive=connected&&visible&&activity?.kind!=='approval'&&effectiveLiveParts!==undefined
+  const liveAssistantParts=useMemo(
+    ()=>showLive?filterDuplicateLiveAssistantParts(effectiveLiveParts,hasNewPendingUser?undefined:lastDisplayTurn?.turn):[],
+    [showLive,effectiveLiveParts,hasNewPendingUser,lastDisplayTurn],
+  )
+  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||liveAssistantParts.length>0)?livePreview.thinking:undefined
+  const liveStatus=showLive?livePreview?.status:undefined
+  const parsedLiveStatus=useMemo(()=>parseLiveStatusText(liveStatus),[liveStatus])
+  const liveBody=showLive&&(liveAssistantParts.length>0||!!liveThinking)
+  const liveBusyFallback=showLive&&!!livePreview?.active&&!liveStatus&&!activity
+  const hasLivePreviewWork=showLive&&(liveBody||!!liveStatus||!!livePreview?.active)
+  const backgroundShells=useMemo(()=>collectBackgroundShells(records),[records])
+  const activeBackgroundShells=useMemo(()=>backgroundShells.filter(s=>s.phase==='running'),[backgroundShells])
   const turnToolRefsByEvent=useMemo(()=>{
     const map=new WeakMap<Event,Reference[]>()
     if(!root)return map
@@ -773,7 +827,8 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const [searchOpen,setSearchOpen]=useState(false)
   const [query,search]=useState(''),[hit,setHit]=useState<string>(),[opened,setOpened]=useState<Opened|null>(null),[notice,setNotice]=useState('')
   const [unread,setUnread]=useState(0),[atBottom,setAtBottom]=useState(true),[searchingEarlier,setSearchingEarlier]=useState(false)
-  const scroller=useRef<HTMLDivElement>(null),follow=useRef(true),request=useRef('')
+  const scroller=useRef<HTMLDivElement>(null),innerRef=useRef<HTMLDivElement>(null),follow=useRef(true),request=useRef('')
+  const prevOptimisticIdsRef=useRef<Set<number>>(new Set())
   const suppressAutoLoadUntil=useRef(0)
   const observed=useRef({epoch,liveCount}),lastScroll=useRef(0),searchRun=useRef(0)
   const upwardWheel=useRef({at:-Infinity,paged:false})
@@ -806,13 +861,59 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     el.scrollTo({top:0,behavior:'smooth'})
     lastScroll.current=0
   },[])
+  const forceScrollToLatest=useCallback(()=>{
+    select(null)
+    anchor.current=undefined
+    parentScroll.current=null
+    follow.current=true
+    bottom()
+    requestAnimationFrame(()=>bottom())
+  },[bottom])
+  useEffect(()=>{
+    const onScrollLatest=(event:globalThis.Event)=>{
+      if((event as CustomEvent<{paneId?:number}>).detail?.paneId!==pane.id)return
+      forceScrollToLatest()
+    }
+    window.addEventListener('ttmux:conversation-scroll-bottom',onScrollLatest)
+    return ()=>window.removeEventListener('ttmux:conversation-scroll-bottom',onScrollLatest)
+  },[pane.id,forceScrollToLatest])
+  useLayoutEffect(()=>{
+    const el=scroller.current, inner=innerRef.current
+    if(!el||!inner)return
+    const snap=()=>{
+      if(follow.current && visible && !currentAgent){
+        el.scrollTop=el.scrollHeight
+        lastScroll.current=el.scrollTop
+      }
+    }
+    const ro=new ResizeObserver(snap)
+    ro.observe(inner)
+    ro.observe(el)
+    return ()=>ro.disconnect()
+  },[visible,currentAgent])
   useLayoutEffect(()=>{
     const prior=observed.current
     observed.current={epoch,liveCount}
     const el=scroller.current
     if(prior.epoch!==epoch){
       follow.current=true;anchor.current=undefined;parentScroll.current=null
+      prevOptimisticIdsRef.current=new Set()
       setUnread(0)
+    }
+    // 用户新发出消息时，无论此前停留在历史会话哪一处，都立即跳回最新对话流。
+    let hasBrandNewSend=false
+    const nextIds=new Set<number>()
+    for(const item of optimisticMessages){
+      nextIds.add(item.id)
+      if(!prevOptimisticIdsRef.current.has(item.id))hasBrandNewSend=true
+    }
+    prevOptimisticIdsRef.current=nextIds
+    if(hasBrandNewSend){
+      follow.current=true
+      anchor.current=undefined
+      parentScroll.current=null
+      setUnread(0)
+      if(currentAgent)select(null)
     }
     if(!el||!visible||currentAgent){
       if(liveCount>prior.liveCount&&prior.epoch===epoch&&!follow.current)setUnread(v=>v+liveCount-prior.liveCount)
@@ -836,7 +937,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     if(follow.current)bottom()
     else if(liveCount>prior.liveCount&&prior.epoch===epoch)setUnread(v=>v+liveCount-prior.liveCount)
     lastScroll.current=el.scrollTop
-  },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,activity,livePreview])
+  },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,optimisticMessages,activity,livePreview,terminalRuntime,terminalBusy,hasDockedPrompt])
   const fileScope=useRef<symbol|null>(null)
   useLayoutEffect(()=>{
     fileScope.current=Symbol()
@@ -1044,7 +1145,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       lastScroll.current=el.scrollTop
     }
   },[bottom])
-  // 终端权威实时态：直接来自 xterm 底部缓冲，不依赖是否停留在会话模式或 .jsonl 轮询延迟。
+  // 终端权威实时态：直接来自 xterm 底部缓冲，绝不被陈旧 .jsonl 缓存中的历史计数反向劫持。
   const terminalRuntimeStatus=useMemo(
     ()=>parseLiveStatusText(terminalRuntime?.statusText),
     [terminalRuntime?.statusText],
@@ -1054,15 +1155,16 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     terminalRuntime &&
     (terminalRuntime.phase==='idle'||terminalRuntime.phase==='draft') &&
     !terminalRuntime.screenBusy &&
-    !terminalRuntime.backgroundRunning,
+    !terminalRuntime.backgroundRunning &&
+    !(terminalRuntime.backgroundShellCount && terminalRuntime.backgroundShellCount>0),
   )
   const terminalAuthoritativeBusy=Boolean(
     connected &&
     terminalRuntime &&
-    (terminalRuntime.screenBusy||terminalRuntime.phase==='busy'||terminalRuntime.backgroundRunning),
+    (terminalRuntime.screenBusy||terminalRuntime.phase==='busy'||terminalRuntime.backgroundRunning||(terminalRuntime.backgroundShellCount??0)>0),
   )
   const terminalAuthoritativeApproval=Boolean(connected && terminalRuntime?.phase==='approval')
-  const terminalAuthoritativeQuestion=Boolean(connected && terminalRuntime?.phase==='menu')
+  const terminalAuthoritativeQuestion=Boolean(connected && hasQuestionPrompt && !terminalRuntime?.backgroundOverlay && terminalRuntime?.phase==='menu')
   const [terminalSettledIdle,setTerminalSettledIdle]=useState(false)
   useEffect(()=>{
     if(!terminalAuthoritativeIdle || optimisticMessages.length>0){
@@ -1072,6 +1174,12 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     const timer=setTimeout(()=>setTerminalSettledIdle(true),850)
     return ()=>clearTimeout(timer)
   },[terminalAuthoritativeIdle,optimisticMessages.length])
+  // 终端已稳定确认完全空闲（无活跃任务、无子代理提示、无后台 shell 运行提示）时，
+  // 归零所有陈旧后台计数，确保工作胶囊立刻收起、本轮正确进入完成折叠态。
+  const effectiveActiveBackgroundShells=terminalSettledIdle?[]:activeBackgroundShells
+  const activeBackgroundShellCount=terminalSettledIdle?0:Math.max(effectiveActiveBackgroundShells.length, terminalRuntime?.backgroundShellCount??0)
+  const effectiveActiveSubagentCount=terminalSettledIdle?0:activeSubagentCount
+  const backgroundShellLabel=effectiveActiveBackgroundShells[0]?.label || (terminalSettledIdle?undefined:terminalRuntime?.backgroundShellLabel)
   const prevTerminalBusyRef=useRef(false)
   useEffect(()=>{
     if(terminalAuthoritativeBusy){
@@ -1083,7 +1191,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:pane.id}}))
     }
   },[terminalAuthoritativeBusy,terminalAuthoritativeIdle,pane.id])
-  const hasLiveActivity=terminalAuthoritativeBusy||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||activeSubagentCount>0||(connected&&terminalBusy)))
+  const hasLiveActivity=terminalAuthoritativeBusy||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||effectiveActiveSubagentCount>0||activeBackgroundShellCount>0||(connected&&terminalBusy)))
   // 外部忙碌冲突时的只读旁观模式：持续只读拉取进度，并在对端空闲后自动接管
   const isBusyExternalSpectator=Boolean(
     !connected &&
@@ -1233,30 +1341,60 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     }
   },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,effectiveLiveParts,liveCount,hasLiveActivity])
   const canLinkRemoteFile=useCallback((ref:Reference)=>fileExistsCache.current.get((ref.root||root)+'\0'+ref.path)===true,[root])
+  const lastTurnAlreadyEnded=Boolean(
+    lastDisplayTurn &&
+    isTurnCompleted({
+      turn:lastDisplayTurn.turn,
+      turnIndex:displayTurns.length-1,
+      totalTurns:displayTurns.length,
+      ended:lastDisplayTurn.ended,
+      results,
+      hasLiveActivity:false,
+      activeSubagentCount:effectiveActiveSubagentCount,
+      activeBackgroundShellCount,
+    }),
+  )
+  // 历史会话重新接回并新发起对话时，新 user 记录尚未落盘前 turns.at(-1) 仍是旧历史轮次，
+  // 绝不能沿用旧历史轮次的时间戳，否则灵动岛与工作条会瞬间显示“已工作上万分钟”。
+  const liveSessionStartRef=useRef<number|undefined>(undefined)
+  const prevNewPendingRef=useRef(false)
+  if(hasNewPendingUser && !prevNewPendingRef.current){
+    liveSessionStartRef.current=Date.now()
+  }
+  prevNewPendingRef.current=hasNewPendingUser
+  if(hasLiveActivity || hasNewPendingUser){
+    if(liveSessionStartRef.current===undefined)liveSessionStartRef.current=Date.now()
+  }else if(terminalSettledIdle || !connected){
+    liveSessionStartRef.current=undefined
+  }
   const latestTurnStartTs=useMemo(()=>{
-    const last=turns.at(-1)
-    if(!last?.length)return undefined
+    if(hasNewPendingUser || !lastDisplayTurn?.turn.length || lastTurnAlreadyEnded){
+      return liveSessionStartRef.current
+    }
+    const last=lastDisplayTurn.turn
     const lastStart=last.filter(e=>e.kind==='start'&&(!e.tool||!results.has(e.tool))).at(-1)
     const candidate=lastStart?.time || last[0]?.time
     const ts=candidate?Date.parse(candidate):NaN
-    return Number.isFinite(ts)?ts:undefined
-  },[turns,results])
+    return Number.isFinite(ts)?ts:liveSessionStartRef.current
+  },[hasNewPendingUser,lastDisplayTurn,lastTurnAlreadyEnded,results])
   const latestCompletedStats=useMemo(()=>{
-    if(hasLiveActivity||pending||!turns.length)return undefined
-    const last=turns.at(-1)!
+    if(hasLiveActivity||pending||!lastDisplayTurn)return undefined
+    const last=lastDisplayTurn.turn
     const prompt=last[0]
     if(!prompt)return undefined
     const done=isTurnCompleted({
       turn:last,
-      turnIndex:turns.length-1,
-      totalTurns:turns.length,
-      ended:endedTurns.has(prompt.id),
+      turnIndex:displayTurns.length-1,
+      totalTurns:displayTurns.length,
+      ended:lastDisplayTurn.ended,
       results,
       hasLiveActivity,
+      activeSubagentCount:effectiveActiveSubagentCount,
+      activeBackgroundShellCount,
     })
     if(!done)return undefined
-    return computeTurnStats(last,results,endTimes.get(prompt.id),endDurations.get(prompt.id))
-  },[hasLiveActivity,pending,turns,endedTurns,results,endTimes,endDurations])
+    return computeTurnStats(last,results,lastDisplayTurn.endTime,lastDisplayTurn.endDurationMs)
+  },[hasLiveActivity,pending,lastDisplayTurn,displayTurns.length,results,effectiveActiveSubagentCount,activeBackgroundShellCount])
   // 与鸿蒙端对齐：基于 turnStats + 1.5s 空闲防抖的任务真正完成精准通知
   const wasWorkingNotifyRef=useRef(false)
   const lastNotifiedKeyRef=useRef('')
@@ -1297,18 +1435,19 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   // 构造单行可展开实时工作胶囊所需的步骤明细、子智能体列表、失败计数与当前运行动作
   const liveWorkModel=useMemo(()=>{
     if(terminalSettledIdle && !hasDockedPrompt)return undefined
-    const lastTurn=turns.at(-1)
-    const lastHead=lastTurn?.[0]
-    const lastCompleted=lastTurn&&lastHead?isTurnCompleted({
-      turn:lastTurn,
-      turnIndex:turns.length-1,
-      totalTurns:turns.length,
-      ended:endedTurns.has(lastHead.id),
+    const lastTurn=lastDisplayTurn?.turn
+    const lastCompleted=lastDisplayTurn?isTurnCompleted({
+      turn:lastDisplayTurn.turn,
+      turnIndex:displayTurns.length-1,
+      totalTurns:displayTurns.length,
+      ended:lastDisplayTurn.ended,
       results,
       hasLiveActivity:false,
+      activeSubagentCount,
+      activeBackgroundShellCount,
     }):true
     const hasPendingTurnWork=Boolean(lastTurn && !lastCompleted && (lastTurn.some(e=>e.kind==='start'&&(!e.tool||!results.has(e.tool))) || hasLiveActivity))
-    if(!connected||(!liveStatus&&!liveBusyFallback&&!activity&&activeSubagentCount===0&&!terminalBusy&&!terminalAuthoritativeBusy&&!hasPendingTurnWork))return undefined
+    if(!connected||(!liveStatus&&!liveBusyFallback&&!activity&&activeSubagentCount===0&&activeBackgroundShellCount===0&&!terminalBusy&&!terminalAuthoritativeBusy&&!hasPendingTurnWork))return undefined
     const steps:LiveStepItem[]=[]
     const processBlocks:TurnBlock[]=[]
     if(lastTurn && !lastCompleted && !optimisticMessages.length && !terminalPromptBubble){
@@ -1356,7 +1495,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     const activeToolFromPreview=effectiveLiveParts?.slice().reverse().find(p=>p.kind==='tool')
     const firstActiveAgent=activeAgents[0]
     const isApproval=activity?.kind==='approval'&&!hasDockedPrompt
-    const activeToolName=runningStep?.name || activity?.tool || activeToolFromPreview?.name || (activeSubagentCount>0&&!runningStep?'Agent':liveThinking?'thinking':undefined)
+    const activeToolName=runningStep?.name || activity?.tool || activeToolFromPreview?.name || (activeSubagentCount>0&&!runningStep?'Agent':activeBackgroundShellCount>0&&!runningStep?'Bash':liveThinking?'thinking':undefined)
     const cleanStatusLabel=parsedLiveStatus.label || terminalRuntimeStatus.label
     const activeSummary=isApproval
       ?'Claude 正在等待工具授权'
@@ -1370,14 +1509,20 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
               ?(activity.tool?`已收到 ${activity.tool} 结果，继续处理中…`:'已收到工具结果，继续处理中…')
               :activeSubagentCount>0
                 ?`${activeSubagentCount>1?`${activeSubagentCount} 个子智能体`:'子智能体'}${firstActiveAgent?.name?` · ${firstActiveAgent.name}`:' 运行中'}`
-                :terminalRuntime?.backgroundRunning
-                  ?'后台任务 / 子智能体运行中…'
-                  :'Claude 正在思考 / 处理中…'
+                :activeBackgroundShellCount>0
+                  ?`${activeBackgroundShellCount>1?`${activeBackgroundShellCount} 个后台终端`:'后台终端'}${backgroundShellLabel?` · ${backgroundShellLabel}`:' 运行中'}`
+                  :terminalRuntime?.backgroundRunning
+                    ?'后台任务 / 子智能体运行中…'
+                    :'Claude 正在思考 / 处理中…'
     const activeKey=`${runningStep?.id||activity?.kind||''}|${activeToolName||''}|${activeSummary}`
-    const activeStartedAt=runningStep?.startedAt || (activeSubagentCount>0&&!runningStep?activeSubagentInfo.earliest:latestTurnStartTs)
+    const firstShellStart=effectiveActiveBackgroundShells[0]?.startedAt
+    const activeStartedAt=runningStep?.startedAt || (effectiveActiveSubagentCount>0&&!runningStep?activeSubagentInfo.earliest:activeBackgroundShellCount>0&&!runningStep&&firstShellStart?firstShellStart:latestTurnStartTs)
     return {
       steps,
       activeAgents,
+      activeShells:effectiveActiveBackgroundShells,
+      backgroundShellCount:activeBackgroundShellCount,
+      backgroundShellLabel,
       summaryHeadline:workSummary&&workSummary.totalTools>0?workSummary.headline:undefined,
       failedCount:workSummary?.failedCount??0,
       thinkingCount:workSummary?.thinkingCount??0,
@@ -1389,7 +1534,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       subagentLabel:firstActiveAgent?.name,
       isApproval,
     }
-  },[connected,liveStatus,parsedLiveStatus,terminalRuntimeStatus,terminalRuntime?.backgroundRunning,terminalSettledIdle,terminalAuthoritativeBusy,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,terminalBusy,turns,endedTurns,results,effectiveLiveParts,agents,hasDockedPrompt,liveThinking,latestTurnStartTs,hasLiveActivity,optimisticMessages.length,terminalPromptBubble])
+  },[connected,liveStatus,parsedLiveStatus,terminalRuntimeStatus,terminalRuntime?.backgroundRunning,terminalSettledIdle,terminalAuthoritativeBusy,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,activeBackgroundShells,activeBackgroundShellCount,backgroundShellLabel,terminalBusy,lastDisplayTurn,displayTurns.length,results,effectiveLiveParts,agents,hasDockedPrompt,liveThinking,latestTurnStartTs,hasLiveActivity,optimisticMessages.length,terminalPromptBubble])
   const externalSpectatorBusy=Boolean(
     pane.remoteStatus?.phase==='paused' &&
     pane.remoteStatus.blockKind==='unmapped' &&
@@ -1456,6 +1601,15 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         toolTag='询问'
         detail=questionTitle?questionTitle:'Claude 正在等待你的选择'
         actionKey=`question:${questionTitle||''}`
+      }else if(activeBackgroundShellCount>0&&!liveWorkModel?.steps.some(s=>s.running)&&!terminalRuntime?.screenBusy&&activeSubagentCount===0){
+        phase='tool'
+        shortTitle=activeBackgroundShellCount>1?`${activeBackgroundShellCount}个终端`:'后台终端'
+        toolName='Bash'
+        toolTag='后台终端'
+        detail=backgroundShellLabel
+          ?`${activeBackgroundShellCount>1?`${activeBackgroundShellCount} 个后台终端 · `:''}${backgroundShellLabel}`
+          :(activeBackgroundShellCount>1?`${activeBackgroundShellCount} 个后台终端运行中`:'1 个后台终端运行中')
+        actionKey=`bg-shell:${activeBackgroundShellCount}:${backgroundShellLabel||''}`
       }else if((activeSubagentCount>0||terminalRuntime?.backgroundRunning)&&(!liveWorkModel?.steps.some(s=>s.running))&&(!terminalRuntime?.screenBusy||activeSubagentCount>0)){
         phase='agents'
         shortTitle=activeSubagentCount>1?`${activeSubagentCount}个代理`:'子代理'
@@ -1487,11 +1641,17 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         actionKey=`working:${detail.slice(0,40)}`
       }
       const now=Date.now()
-      const candidateStart=liveWorkModel?.activeStartedAt||latestTurnStartTs
-      if(notchActionRef.current.key!==actionKey){
+      const safeTurnStart=latestTurnStartTs&&latestTurnStartTs>0&&latestTurnStartTs<=now+5000?Math.min(latestTurnStartTs,now):now
+      const candidateStart=hasNewPendingUser
+        ? (liveSessionStartRef.current ?? now)
+        : (liveWorkModel?.activeStartedAt || safeTurnStart)
+      const validStart=candidateStart&&candidateStart>0&&candidateStart<=now+5000&&(!hasNewPendingUser||(now-candidateStart<30*60*1000))
+        ? Math.min(candidateStart,now)
+        : now
+      if(notchActionRef.current.key!==actionKey || (hasNewPendingUser && now-notchActionRef.current.startedAt>5*60*1000)){
         notchActionRef.current={
           key:actionKey,
-          startedAt:candidateStart&&candidateStart>0&&candidateStart<=now+5000?Math.min(candidateStart,now):now,
+          startedAt:validStart,
         }
       }
       const payload:Partial<NotchSessionStatus>={
@@ -1506,7 +1666,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         toolName,
         toolTag,
         startedAtMs:isApprovalState||isQuestionState?undefined:notchActionRef.current.startedAt,
-        turnStartedAtMs:latestTurnStartTs,
+        turnStartedAtMs:safeTurnStart,
         stepCount:liveWorkModel?.steps.length??0,
         activeSubagents:activeSubagentCount,
         isFocused:visible,
@@ -1563,7 +1723,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         }).catch(()=>{})
       },finishDelayMs)
     }
-  },[connected,pane.id,pane.remote?.claudeSessionId,pane.remote?.host,root,heading,visible,approvalTool,hasQuestionPrompt,questionTitle,activity,liveWorkModel,hasLiveActivity,pending,activeSubagentCount,liveThinking,liveStatus,parsedLiveStatus,terminalRuntime,terminalRuntimeStatus,terminalAuthoritativeApproval,terminalAuthoritativeQuestion,terminalAuthoritativeBusy,terminalSettledIdle,latestTurnStartTs,latestCompletedStats,turns])
+  },[connected,pane.id,pane.remote?.claudeSessionId,pane.remote?.host,root,heading,visible,approvalTool,hasQuestionPrompt,questionTitle,activity,liveWorkModel,hasLiveActivity,pending,activeSubagentCount,activeBackgroundShellCount,backgroundShellLabel,hasNewPendingUser,liveThinking,liveStatus,parsedLiveStatus,terminalRuntime,terminalRuntimeStatus,terminalAuthoritativeApproval,terminalAuthoritativeQuestion,terminalAuthoritativeBusy,terminalSettledIdle,latestTurnStartTs,latestCompletedStats,turns])
   useEffect(()=>()=>{
     if(notchFinishTimerRef.current)clearTimeout(notchFinishTimerRef.current)
     void window.ttmux?.notch?.clearPane?.(pane.id)?.catch?.(()=>{})
@@ -1580,41 +1740,45 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     [turns],
   )
   const showLiveWorkBar=Boolean(liveWorkModel&&!(liveWorkModel.isApproval&&hasDockedPrompt))
-  const lastTurnIdx=turns.length-1
+  const lastTurnIdx=displayTurns.length-1
   const lastTurnActive=lastTurnIdx>=0&&!isTurnCompleted({
-    turn:turns[lastTurnIdx],
+    turn:displayTurns[lastTurnIdx].turn,
     turnIndex:lastTurnIdx,
-    totalTurns:turns.length,
-    ended:endedTurns.has(turns[lastTurnIdx][0].id),
+    totalTurns:displayTurns.length,
+    ended:displayTurns[lastTurnIdx].ended,
     results,
     hasLiveActivity,
+    activeSubagentCount:effectiveActiveSubagentCount,
+    activeBackgroundShellCount,
   })
-  const hasNewPendingUser=optimisticMessages.length>0||Boolean(terminalPromptBubble)
   const lastTurnHandledByBar=showLiveWorkBar&&lastTurnActive&&!hasNewPendingUser
-  const activeTurnHasClaudeHeader=lastTurnActive&&!hasNewPendingUser&&turns[lastTurnIdx].some(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
+  const activeTurnHasClaudeHeader=lastTurnActive&&!hasNewPendingUser&&displayTurns[lastTurnIdx].turn.some(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
   // 子会话切换、未读状态和预览操作无需重新构建主会话历史。
-  const renderedTurns=useMemo(()=>turns.map((turn,index)=>{
-    const prompt=turn[0],next=turns[index+1]?.[0]
+  const renderedTurns=useMemo(()=>displayTurns.map((item,index)=>{
+    const {turn,head:prompt,ended,endTime,endDurationMs,finalPhaseStartId}=item
+    const next=displayTurns[index+1]?.head
     const completed=isTurnCompleted({
       turn,
       turnIndex:index,
-      totalTurns:turns.length,
-      ended:endedTurns.has(prompt.id),
+      totalTurns:displayTurns.length,
+      ended,
       results,
       hasLiveActivity,
+      activeSubagentCount:effectiveActiveSubagentCount,
+      activeBackgroundShellCount,
     })
-    const stats=completed?computeTurnStats(turn,results,endTimes.get(prompt.id),endDurations.get(prompt.id)):undefined
+    const stats=completed?computeTurnStats(turn,results,endTime,endDurationMs):undefined
     return <ConversationTurn key={prompt.id} turn={turn} next={next} root={root} connected={connected}
       ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key}
       a={snapshots.get(prompt.id.split(':')[0])} b={next&&snapshots.get(next.id.split(':')[0])} live={net.get(prompt.id)}
       activeMatch={activeMatch&&turn.some(e=>e.id===activeMatch)?activeMatch:undefined}
       completed={completed} liveHandledByBar={index===lastTurnIdx&&lastTurnHandledByBar}
-      endTime={endTimes.get(prompt.id)} turnStats={stats} autoCollapse={autoCollapse}
+      endTime={endTime} finalPhaseStartId={finalPhaseStartId} turnStats={stats} autoCollapse={autoCollapse}
       globalExpandSignal={globalExpandSignal}
       onBeforeAutoCollapse={beforeAutoCollapse} onAfterAutoCollapse={afterAutoCollapse}
       canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}
       results={results} messageFor={messageFor} open={open} openTerminal={openTerminal} nodes={nodes.current}/>
-  }),[turns,results,snapshots,net,endedTurns,endTimes,endDurations,hasLiveActivity,lastTurnIdx,lastTurnHandledByBar,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
+  }),[displayTurns,results,snapshots,net,hasLiveActivity,effectiveActiveSubagentCount,activeBackgroundShellCount,lastTurnIdx,lastTurnHandledByBar,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
   const preview=opened&&directory?.key===opened.directoryKey?opened:null
   const [assetFullscreen,setAssetFullscreen]=useState(false)
   useEffect(()=>{if(!preview||!visible)setAssetFullscreen(false)},[!!preview,visible])
@@ -1670,7 +1834,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       {connected&&fileChoices?.key===directory?.key&&fileChoices?.items.map(item=><button key={(item.root||'')+'\0'+item.path} className="chat-path" onClick={()=>void open({...(item.root?{root:item.root}:{}),path:item.path,line:fileChoices.line},fileChoices.source,false)}>{item.label}</button>)}
       <button onClick={terminal}>切换到终端模式</button></div>}
     <div className="chat-scroll" ref={scroller} onScroll={onScroll} onWheel={onWheel}>
-    <div className="chat-inner"><h1 className="chat-heading">{heading}</h1>
+    <div className="chat-inner" ref={innerRef}><h1 className="chat-heading">{heading}</h1>
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
     {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
@@ -1697,6 +1861,9 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     {showLiveWorkBar&&liveWorkModel&&<LiveWorkBar
       steps={liveWorkModel.steps}
       activeAgents={liveWorkModel.activeAgents}
+      activeShells={liveWorkModel.activeShells}
+      backgroundShellCount={liveWorkModel.backgroundShellCount}
+      backgroundShellLabel={liveWorkModel.backgroundShellLabel}
       summaryHeadline={liveWorkModel.summaryHeadline}
       failedCount={liveWorkModel.failedCount}
       liveTokens={liveWorkModel.liveTokens}

@@ -384,7 +384,18 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
     const publishRuntime=(next:TerminalRuntimeState|undefined)=>{
       setTerminalRuntime(prev=>{
         if(!next)return prev?undefined:prev
-        if(prev&&prev.phase===next.phase&&prev.screenBusy===next.screenBusy&&prev.backgroundRunning===next.backgroundRunning&&prev.statusText===next.statusText)return prev
+        if(
+          prev &&
+          prev.phase===next.phase &&
+          prev.screenBusy===next.screenBusy &&
+          prev.backgroundRunning===next.backgroundRunning &&
+          prev.backgroundShellCount===next.backgroundShellCount &&
+          prev.backgroundShellLabel===next.backgroundShellLabel &&
+          prev.backgroundOverlay?.kind===next.backgroundOverlay?.kind &&
+          prev.backgroundOverlay?.running===next.backgroundOverlay?.running &&
+          prev.backgroundOverlay?.title===next.backgroundOverlay?.title &&
+          prev.statusText===next.statusText
+        )return prev
         return next
       })
     }
@@ -928,12 +939,13 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         t.onData((data) => {
           if(nativeInput.current&&data==='\r'){
             const inputState=readTerminalInputState(t)
-            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'||inputState.slashCompletionOpen||inputState.backgroundOverlay
               ?undefined
               :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
-            if(submitted){
+            if(submitted && !/^\/[^\s]*$/.test(submitted)){
               previewInput.current?.(submitted)
               const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId:targetPaneId}}))
               window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
               setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
             }
@@ -1001,12 +1013,13 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         t.onData((data) => {
           if(nativeInput.current&&data==='\r'){
             const inputState=readTerminalInputState(t)
-            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'||inputState.slashCompletionOpen||inputState.backgroundOverlay
               ?undefined
               :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
-            if(submitted){
+            if(submitted && !/^\/[^\s]*$/.test(submitted)){
               previewInput.current?.(submitted)
               const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId:targetPaneId}}))
               window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
               setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
             }
@@ -1342,7 +1355,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       {(managed||pane.ptyId!=null) && <RemoteComposer key={[pane.remote?.host,pane.remote?.claudeSessionId||pane.id].join('|')}
         inputRef={composerInput} pasteHandler={nativePaste} pasteTerminal={text=>{if(nativeInput.current)xtermRef.current?.paste(text)}} raw={managed && raw} visible={selected} status={pane.remoteStatus} openTerminal={()=>selectView(true)}
         readLocalInput={readLocalInput} readTerminalLines={readTerminalLines} onExtendedKeys={handleExtendedKeys} onControlBusy={setControlBusy}
-        terminalPrompt={promptView} approvals={approvals} onRespondApproval={respondApproval}
+        terminalPrompt={promptView} approvals={approvals} onRespondApproval={respondApproval} terminalRuntime={ready?terminalRuntime:undefined}
         outbox={outbox} connected={ready} remote={pane.remote} paneId={pane.id} pty={pane.ptyId} screenMode={screenMode}
         send={text=>{previewInput.current?.(text);xtermRef.current?.paste(text);void window.ttmux.pty.write(pane.ptyId!,'\r')}}/>}
       {managed&&<div className="chat-inspector-slot" hidden={!conversation} ref={setInspector}/>}

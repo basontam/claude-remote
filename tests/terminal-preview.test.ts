@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
-import {readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
 import type {ConversationEvent} from '../src/shared/conversation'
 
 const esc='\x1b['
@@ -221,6 +221,74 @@ describe('终端对话预览',()=>{
         event('a2','assistant','正在重出分镜图并检查小字。'),
       ])
       expect(reconciled?.filter(p=>p.kind==='assistant')).toEqual([])
+    }finally{term.dispose()}
+  })
+
+  it('正文下接 Resuming agent 不误杀正文，续跑重锚与 Markdown 差异不会导致正文重复渲染',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      tracker.arm(false,'继续校验')
+      const preview=await draw(content([
+        '● 历史',
+        '❯ 继续校验',
+        '● Agent "Data review" finished · 2m 3s',
+        '● 第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。',
+        '  ⎿  Resuming agent a19491e',
+        '  ⎿  Resuming agent a60c7b8',
+        '● Regression passes. Merging into main.',
+        status('Working… (5s…)'),
+      ],'esc to interrupt'))
+      expect(preview?.parts).toEqual([
+        {kind:'tool',name:'Agent'},
+        {kind:'assistant',text:'第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。'},
+        {kind:'assistant',text:'Regression passes. Merging into main.'},
+      ])
+
+      // 模拟后台回归测试完毕后 preview.round 重建，after 落在上一句正文的 end_turn 处：
+      // 已落盘的上一句（即使带 Markdown 标记）也必须被精准去重，仅保留最新续跑正文！
+      const u1=event('u1','user','继续校验')
+      const a1=event('a1','assistant','第 1 页的四条说明现在都对准了各自那一行。请两位**复核人**确认最终版。')
+      const e1=event('e1','end')
+      const reconciledAfterResume=reconcileTerminalPreview(preview!,[u1,a1,e1],e1)
+      expect(reconciledAfterResume?.filter(p=>p.kind==='assistant')).toEqual([
+        {kind:'assistant',text:'Regression passes. Merging into main.'},
+      ])
+
+      // 中间 end_turn 后若已有续写正文，reconcile 不提前终止预览
+      const a2=event('a2','assistant','Regression passes. Merging into main.')
+      const continued=reconcileTerminalPreview(
+        {...preview!,parts:[{kind:'assistant',text:'Regression passes. Merging into main.'},{kind:'assistant',text:'正在打包发布。'}]},
+        [u1,a1,e1,a2],
+        e1,
+      )
+      expect(continued).toEqual([{kind:'assistant',text:'正在打包发布。'}])
+
+      // 渲染层最后防线：已出现在当前轮次中的正文和连续重复片段全部过滤
+      const filtered=filterDuplicateLiveAssistantParts(
+        [
+          {kind:'assistant',text:'第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。'},
+          {kind:'assistant',text:'Regression passes. Merging into main.'},
+          {kind:'assistant',text:'Regression passes. Merging into main.'},
+        ],
+        [u1,a1],
+      )
+      expect(filtered).toEqual([{kind:'assistant',text:'Regression passes. Merging into main.'}])
+
+      // 终端行尾附带 `· summary` 的摘要正文在预览中自动剥离标记，并与 .jsonl thinkingSummary 无缝去重
+      const summaryPreview=await draw(content([
+        '● 历史',
+        '❯ 继续校验',
+        '● 浅色改版效果符合预期，接下来跑回归。   · summary',
+        status('Working… (6s…)'),
+      ],'esc to interrupt'))
+      expect(summaryPreview?.parts).toEqual([
+        {kind:'assistant',text:'浅色改版效果符合预期，接下来跑回归。'},
+      ])
+      expect(reconcileTerminalPreview(summaryPreview!,[
+        u1,
+        {...event('s1','assistant','浅色改版效果符合预期，接下来跑回归。'),thinkingSummary:true},
+      ])).toEqual([])
     }finally{term.dispose()}
   })
 })

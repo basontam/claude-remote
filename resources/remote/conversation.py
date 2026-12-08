@@ -541,7 +541,12 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
         elif role == "assistant" and kind == "thinking":
             thought = bounded(b.get("thinking") or b.get("text"), 24000)
             if thought.strip():
-                result.append(dict(common, kind="thinking", text=thought))
+                # Claude Code 新版 thinkingDisplay="updates" / staysIfReplyIsCut=True 在终端直接展示为
+                # `● ... · summary`（包括主会话对子智能体结果的评价与阶段推进），必须作为可见正文输出而非隐藏进思考折叠。
+                if row.get("thinkingDisplay") == "updates" or row.get("staysIfReplyIsCut") is True:
+                    result.append(dict(common, kind="assistant", text=thought.strip(), thinkingSummary=True))
+                else:
+                    result.append(dict(common, kind="thinking", text=thought))
         elif role == "assistant" and kind == "redacted_thinking":
             result.append(dict(common, kind="thinking", text="", redacted=True))
         elif role == "assistant" and kind == "tool_use":
@@ -563,10 +568,14 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                 ]
                 if parsed_todos:
                     todos = parsed_todos
+            is_bg_shell = name == "Bash" and inp.get("run_in_background") is True
+            bg_desc = bounded(inp.get("description"), 200) if is_bg_shell else ""
             result.append(dict(common, kind="start", tool=b.get("id"), name=name, path=path,
                                text=bounded(inp.get("command") or path or inp.get("description") or name),
                                before=bounded(inp.get("old_string")), after=bounded(inp.get("new_string")),
-                               **({"todos": todos} if todos else {})))
+                               **({"todos": todos} if todos else {}),
+                               **({"background": True} if is_bg_shell else {}),
+                               **({"description": bg_desc} if bg_desc else {})))
         elif role == "user" and kind == "tool_result":
             payload = row.get("toolUseResult")
             meta = payload if isinstance(payload, dict) else {}
@@ -575,6 +584,7 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                 content = "\n".join(bounded(i.get("text")) for i in content if isinstance(i, dict) and i.get("type") == "text")
             content = bounded(content or "\n".join(filter(None, [bounded(meta.get("stdout")), bounded(meta.get("stderr"))])))
             child, tool = identifier(meta.get("agentId")), identifier(b.get("tool_use_id"))
+            resumed_child = identifier(meta.get("resumedAgentId")) or identifier(meta.get("revivedAgentId"))
             phase = agent_phase(meta.get("status"))
             if meta.get("interrupted") or phase == "stopped":
                 phase = "stopped"
@@ -587,7 +597,13 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                     agent["result"] = content
                 result.append(dict(common, kind="agent", agent=agent, text=""))
                 continue
+            if tool and resumed_child and meta.get("success") is not False and not b.get("is_error"):
+                resumed_name = bounded(meta.get("message") or ("恢复子任务 " + resumed_child[:7]), 180)
+                agent = dict(key=tool, childId=resumed_child, record="spawn", phase="running", name=resumed_name)
+                result.append(dict(common, id=common["id"] + ":agent", kind="agent", agent=agent, text=""))
             stopped_task = identifier(meta.get("task_id")) if meta.get("task_type") == "local_agent" and not b.get("is_error") else None
+            stopped_shell = identifier(meta.get("task_id")) if meta.get("task_type") in ("local_bash", "shell", "bash", "local_shell") and not b.get("is_error") else None
+            bg_task_id = identifier(meta.get("backgroundTaskId")) if not b.get("is_error") else None
             code = meta.get("exitCode", meta.get("exit_code"))
             hunks = meta.get("structuredPatch") or []
             patch = "\n".join(str(line) for h in hunks if isinstance(h, dict) for line in
@@ -602,7 +618,9 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
             result.append(dict(common, kind="result", tool=b.get("tool_use_id"), text=content, patch=bounded(patch),
                                failed=bool(b.get("is_error") or meta.get("interrupted") or (type(code) is int and code != 0)),
                                code=code if type(code) is int else None, **({"agentPhase": phase} if phase else {}),
-                               **({"stoppedAgentTask": stopped_task} if stopped_task else {})))
+                               **({"stoppedAgentTask": stopped_task} if stopped_task else {}),
+                               **({"stoppedShellTask": stopped_shell} if stopped_shell else {}),
+                               **({"backgroundTaskId": bg_task_id} if bg_task_id else {})))
     if usage_info is not None and result:
         result[0]["usage"] = usage_info
     if role == "assistant" and msg_obj.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens") and not any(

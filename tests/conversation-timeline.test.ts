@@ -170,6 +170,7 @@ it('异步乐观消息列表包含等待/离线/投递中条目，正式消息�
     {id:2,text:'离线消息',identity:'',queued:true,state:'offline-waiting' as const,after:0},
     {id:3,text:'失败消息',identity:'tmux',queued:false,state:'refused' as const,after:0},
     {id:4,text:'已收到',identity:'tmux',queued:false,state:'received' as const,after:0},
+    {id:5,text:'忙碌时待发队列消息',identity:'tmux',queued:true,state:'waiting' as const,after:0},
   ]
   expect(optimisticConversationMessages(items,history,'sid').map(i=>i.id)).toEqual([1,2])
   const arrived=applyTail(history,page([user],{offset:210}))
@@ -190,6 +191,9 @@ it('终端直输乐观用户气泡优先显示在 Claude 动作之前，落盘�
     {id:1,text:'新指令',identity:'tmux',queued:false,state:'waiting',after:0},
   ])).toBeUndefined()
   expect(terminalOptimisticPrompt({prompt:'/compact',active:true,parts:[]},records,prevEnd,[])).toBeUndefined()
+  // 终端输入半截斜杠前缀（如 /us 选中 /usage）绝不产生残余乐观用户气泡
+  expect(terminalOptimisticPrompt({prompt:'/us',active:true,parts:[]},records,prevEnd,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt({prompt:'/mo',active:true,parts:[]},records,prevEnd,[])).toBeUndefined()
   // 未活动态且无外部活跃信号时不残留
   expect(terminalOptimisticPrompt({prompt:'旧草稿',active:false,parts:[]},records,prevEnd,[])).toBeUndefined()
   expect(terminalOptimisticPrompt({prompt:'刚回车',active:false,parts:[]},records,prevEnd,[],true)).toBe('刚回车')

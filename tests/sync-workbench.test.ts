@@ -20,6 +20,7 @@ describe('工作台预览确认',()=>{
     expect(previewGate(plan,true,false).canExecute).toBe(false)
     expect(previewGate(plan,true,true).canExecute).toBe(true)
     expect(previewGate({...plan,changes:[],needsOverwrite:[]},false,false).canExecute).toBe(true)
+    expect(previewGate({...plan,changes:[],needsOverwrite:[],skippedSymlinks:['ffmpeg_bin']},false,false).canExecute).toBe(true)
     expect(plannedBytes([...plan.changes,{kind:'Delete',path:'删除文件',sourceBytes:88}])).toBe(3200)
   })
 })

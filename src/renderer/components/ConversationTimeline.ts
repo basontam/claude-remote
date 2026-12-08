@@ -111,7 +111,9 @@ export function optimisticConversationMessages(
   if (!items?.length) return []
   const result: OutgoingMessage[] = []
   for (const item of items) {
+    // 忙碌时排队的待发消息展示在输入框上方待发队列栏中，待开始实际发送（writing/awaiting）后再进入对话流。
     if (item.state === 'received' || item.state === 'refused' || item.state === 'editing') continue
+    if (item.state === 'waiting' && item.queued) continue
     const cursor = item.cursor
     if (cursor && (cursor.identity === timeline.identity || cursor.identity === 'absent:' + session)) {
       const text = item.text.replace(/\r\n?/g, '\n')
@@ -150,7 +152,7 @@ export function terminalOptimisticPrompt(
   externalActive = false,
 ): string | undefined {
   const raw = preview?.prompt?.trim()
-  if (!raw || LOCAL_ONLY_SLASH_CMD.test(raw)) return undefined
+  if (!raw || LOCAL_ONLY_SLASH_CMD.test(raw) || /^\/[^\s]*$/.test(raw)) return undefined
   const active = externalActive || Boolean(preview?.active || preview?.status || preview?.thinking || preview?.parts?.length)
   if (!active) return undefined
   const target = normalizePromptText(raw)

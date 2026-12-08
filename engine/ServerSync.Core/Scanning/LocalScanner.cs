@@ -95,14 +95,15 @@ public sealed class LocalScanner
                     FileSystemInfo info = isDir
                         ? new DirectoryInfo(path)
                         : new FileInfo(path);
+                    var isSymlink = info.LinkTarget is not null;
 
                     entries[rel] = new Entry(
                         Path: rel,
                         IsDir: isDir,
-                        Size: isDir ? 0 : ((FileInfo)info).Length,
-                        MtimeMs: ToUnixMs(info.LastWriteTimeUtc),
-                        UnixMode: TryGetUnixMode(path),
-                        IsSymlink: info.LinkTarget is not null,
+                        Size: isDir || isSymlink ? 0 : ((FileInfo)info).Length,
+                        MtimeMs: isSymlink ? 0 : ToUnixMs(info.LastWriteTimeUtc),
+                        UnixMode: isSymlink ? null : TryGetUnixMode(path),
+                        IsSymlink: isSymlink,
                         LinkTarget: info.LinkTarget);
 
                     scanned++;

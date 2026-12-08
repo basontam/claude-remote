@@ -600,3 +600,35 @@ class TranscriptTests(unittest.TestCase):
         healed_notices = {e["agent"]["key"]: e["agent"]["phase"] for e in healed["events"] if e.get("agent", {}).get("record") == "notice"}
         self.assertEqual(healed_notices.get("toolu_agent_a"), "completed")
         self.assertEqual(healed_notices.get("toolu_agent_b"), "completed")
+
+    def test_thinking_summary_updates_emit_assistant_and_resumed_agent_emits_spawn(self):
+        summary_row = json.loads(self.line(
+            "",
+            message=dict(content=[dict(type="thinking", thinking="复核结论已通过，接下来开始打包。")]),
+            thinkingDisplay="updates",
+            staysIfReplyIsCut=True,
+        ))
+        private_thinking_row = json.loads(self.line(
+            "",
+            message=dict(content=[dict(type="thinking", thinking="内部私密推理细节")]),
+        ))
+        resumed_row = dict(
+            sessionId=self.sid, type="user", uuid="u-res", timestamp="2026-01-01T00:00:05Z", cwd="/workspace/a",
+            message=dict(content=[dict(type="tool_result", tool_use_id="toolu_sm_1", content="ok")]),
+            toolUseResult=dict(success=True, message="Resuming agent a19491e", resumedAgentId="a19491e2a3404c8e4"),
+        )
+        summary_evts = history.events(summary_row, self.sid, 10)
+        self.assertEqual(len(summary_evts), 1)
+        self.assertEqual(summary_evts[0]["kind"], "assistant")
+        self.assertTrue(summary_evts[0].get("thinkingSummary"))
+        self.assertEqual(summary_evts[0]["text"], "复核结论已通过，接下来开始打包。")
+
+        priv_evts = history.events(private_thinking_row, self.sid, 20)
+        self.assertEqual(priv_evts[0]["kind"], "thinking")
+        self.assertNotIn("thinkingSummary", priv_evts[0])
+
+        res_evts = history.events(resumed_row, self.sid, 30)
+        self.assertEqual([e["kind"] for e in res_evts], ["agent", "result"])
+        self.assertEqual(res_evts[0]["agent"]["record"], "spawn")
+        self.assertEqual(res_evts[0]["agent"]["childId"], "a19491e2a3404c8e4")
+        self.assertEqual(res_evts[0]["agent"]["phase"], "running")

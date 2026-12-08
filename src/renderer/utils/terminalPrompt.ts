@@ -760,7 +760,7 @@ export function readTerminalPrompt(
   inputState?: LocalTerminalInput,
 ): TerminalInteractivePrompt | undefined {
   const state = inputState ?? readTerminalInputState(term)
-  if (state.phase === 'idle' || state.phase === 'draft' || state.phase === 'busy') return undefined
+  if (state.backgroundOverlay || state.phase === 'idle' || state.phase === 'draft' || state.phase === 'busy') return undefined
   const buf = term.buffer.active
 
   const logicalLines: string[] = []

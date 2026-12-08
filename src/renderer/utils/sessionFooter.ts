@@ -2,6 +2,12 @@ import type { IBufferCell, Terminal } from '@xterm/xterm'
 import type { ControlPhase, ControlView } from '../../shared/sessionControls'
 
 export type SendNowKeyHint = 'ctrl+x ctrl+s' | 'ctrl+enter' | 'alt+enter' | 'ctrl+s'
+export interface BackgroundTaskOverlay {
+  kind: 'shell' | 'agent' | 'task'
+  running: boolean
+  title?: string
+  runtime?: string
+}
 export interface LocalTerminalInput {
   phase: 'idle' | 'draft' | 'busy' | 'approval' | 'menu' | 'unknown'
   emptyPrompt: boolean
@@ -11,6 +17,8 @@ export interface LocalTerminalInput {
   draftLines?: number
   suggestionText?: string
   sendNowHint?: SendNowKeyHint
+  slashCompletionOpen?: boolean
+  backgroundOverlay?: BackgroundTaskOverlay
 }
 
 export interface TerminalPhaseReading { phase:ControlPhase; at:number }
@@ -385,7 +393,7 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
 
   let box = findBoxContaining(anchorY)
   if (!box) {
-    // Ink 隐藏硬件光标时，外层终端光标可能停在底栏任意列（不仅是 cols - 1），从视口底部向上查找唯一提示框。
+    // Ink 隐藏硬件光标时，外层终端光标可能停在底栏任意列（不仅是 cols - 1），先从视口底部向上查找，再从光标上方兜底（兼容清屏后顶部渲染）。
     const startScan = buf.cursorX === term.cols - 1 ? anchorY - 2 : term.rows - 1
     for (let y = startScan; y >= Math.max(1, startScan - 14); y--) {
       box = findBoxContaining(y)
@@ -395,12 +403,32 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
         break
       }
     }
+    if (!box && anchorY > 1 && anchorY < startScan - 12) {
+      for (let y = anchorY - 1; y >= Math.max(1, anchorY - 14); y--) {
+        box = findBoxContaining(y)
+        if (box) {
+          parked = true
+          anchorY = y
+          break
+        }
+      }
+    }
   }
 
   if (!box) {
-    // 未找到标准提示框时，扫描底部 8 行识别审批/菜单
-    const tail: string[] = []
-    for (let i = Math.max(0, term.rows - 8); i < term.rows; i++) tail.push(row(i))
+    // 未找到标准提示框时，扫描底部视口先识别后台任务/shell 详情浮层，避免误判为交互式 AskUserQuestion 菜单
+    const panelLines: string[] = []
+    for (let i = Math.max(0, term.rows - 28); i < term.rows; i++) panelLines.push(row(i))
+    const tail = panelLines.slice(-8)
+    const overlay = parseBackgroundTaskOverlay(panelLines)
+    if (overlay) {
+      return {
+        phase: 'unknown',
+        emptyPrompt: false,
+        queuedOnScreen: tail.some(l => queuedScreenPattern.test(l)),
+        backgroundOverlay: overlay,
+      }
+    }
     const hasApproval = tail.some(l => /(?:^|·\s*|\s{2,})(?:esc to deny|tab to amend)(?:$|\s*·)|^\s*(?:do you want to proceed|allow this tool)\b/i.test(l))
     const hasMenu = tail.some(l => /(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)|\b(?:Esc to |Enter to )/i.test(l))
     return {
@@ -529,6 +557,16 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
     }
   }
 
+  let slashCompletionOpen = false
+  if (draftText && /^\/[^\s]*$/.test(draftText)) {
+    for (let i = bottom + 1; i < Math.min(term.rows, bottom + 10); i++) {
+      if (/^\s*(?:[❯›▸]\s*)?\/[a-z][a-z0-9:_-]*(?:\s{2,}|\s+\S)/i.test(row(i))) {
+        slashCompletionOpen = true
+        break
+      }
+    }
+  }
+
   return {
     phase,
     emptyPrompt: phase === 'unknown' ? false : emptyPrompt,
@@ -537,6 +575,7 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
     ...(draftText ? { draftText, draftLines } : {}),
     ...(suggestionText && phase !== 'unknown' && !approval && !menu ? { suggestionText } : {}),
     ...(sendNowHint ? { sendNowHint } : {}),
+    ...(slashCompletionOpen ? { slashCompletionOpen: true } : {}),
   }
 }
 
@@ -544,18 +583,70 @@ export interface TerminalRuntimeState {
   phase: 'idle' | 'draft' | 'busy' | 'approval' | 'menu' | 'unknown'
   screenBusy: boolean
   backgroundRunning: boolean
+  backgroundShellCount?: number
+  backgroundShellLabel?: string
+  backgroundOverlay?: BackgroundTaskOverlay
   statusText?: string
+}
+
+const bgOverlayHintPattern = /(?:←\s*to go back|x\s+to\s+(?:stop|kill)|enter\/space\s+to\s+close|↑\/↓\s*to\s+select.*(?:x\s+to\s+(?:stop|kill)|enter\s+to\s+view))/i
+const bgShellRunningPattern = /\b(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s+(?:still\s+)?running\b|\b(\d+)\s+background\s+(?:shells?|commands?)\b|(?:^|[·,]\s*|\s{2,})(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s*(?:·|,)?\s*↓\s*to\s+(?:view|manage)\b/i
+const footerBgShellPattern = /(?:^|[·,]\s*|\s{2,})(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)(?:\s+(?:still\s+)?running)?(?=\s*(?:$|·|,|↓|\(|to\s+(?:view|manage)))/i
+const footerBgTaskPattern = /(?:^|[·,]\s*|\s{2,})\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?|agents?|tasks?|commands?)(?=\s*(?:$|·|,|↓|\(|to\s+(?:view|manage)))|\b↓\s*to\s+(?:view|manage)\b/i
+
+function parseBackgroundTaskOverlay(lines: string[]): BackgroundTaskOverlay | undefined {
+  const nonEmpty = lines.map(l => l.trim()).filter(Boolean)
+  if (nonEmpty.length < 2) return undefined
+  const tail = nonEmpty.slice(-6)
+  const hasOverlayFooter = tail.some(l => bgOverlayHintPattern.test(l))
+  const statusLine = nonEmpty.find(l => /^Status:\s*(running|pending|queued|completed|failed|stopped|killed|done)\b/i.test(l))
+  const hasDetailMeta = Boolean(statusLine) && nonEmpty.some(l => /^(?:Runtime|Command|Output):/i.test(l))
+  const hasTaskListHeader = nonEmpty.some(l => /^Background tasks?\b/i.test(l))
+  if (!hasOverlayFooter && !hasDetailMeta) return undefined
+  if (!hasDetailMeta && !hasTaskListHeader && !nonEmpty.some(l => /^(?:shell|local_bash|bash|local_agent|agent)$/i.test(l))) {
+    return undefined
+  }
+  const statusMatch = statusLine ? /^Status:\s*([a-z]+)/i.exec(statusLine) : null
+  const statusVal = statusMatch?.[1]?.toLowerCase()
+  const running = statusVal
+    ? (statusVal === 'running' || statusVal === 'pending' || statusVal === 'queued')
+    : nonEmpty.some(l => /\b(?:running|still running)\b/i.test(l) || /\bx\s+to\s+(?:stop|kill)\b/i.test(l))
+  const isShell = nonEmpty.some(l => /^(?:shell|local_bash|bash)$/i.test(l) || /^Command:/i.test(l))
+  const isAgent = !isShell && nonEmpty.some(l => /^(?:local_agent|agent)$/i.test(l))
+  const kind: BackgroundTaskOverlay['kind'] = isShell ? 'shell' : isAgent ? 'agent' : 'task'
+  let title: string | undefined
+  const kindIdx = nonEmpty.findIndex(l => /^(?:shell|local_bash|bash|local_agent|agent)$/i.test(l))
+  if (kindIdx > 0) {
+    const candidate = nonEmpty[kindIdx - 1]
+    if (candidate && !/^─{4,}$/.test(candidate) && !/^[✻✽✢✶✳∗·●]/.test(candidate)) {
+      title = candidate.slice(0, 120)
+    }
+  }
+  const runtimeMatch = nonEmpty.map(l => /^Runtime:\s*(.+)$/i.exec(l)).find(Boolean)
+  return {
+    kind,
+    running,
+    ...(title ? { title } : {}),
+    ...(runtimeMatch?.[1]?.trim() ? { runtime: runtimeMatch[1].trim() } : {}),
+  }
+}
+
+function extractBackgroundShellCount(text: string, inFooter = false): number {
+  const m = bgShellRunningPattern.exec(text) ?? (inFooter ? footerBgShellPattern.exec(text) : null)
+  if (!m) return 0
+  const n = Number(m[1] ?? m[2] ?? m[3] ?? 0)
+  return Number.isFinite(n) && n > 0 ? n : 0
 }
 
 const runtimeSpinnerPattern = /^[✻✽✢✶✳∗·∴]\s+\S.*(?:…|\.\.\.)(?:\s|$)/u
 const runtimeSpinnerDetailPattern = /^\s+⎿\s+\S/u
-const runtimeStickyNoticePattern = /^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|error\b)|new task\?\s*\/clear\b|context\s+(?:left|low)\b|auto-compact(?:ing)?\b|auto-updat(?:e|ing)\b|update (?:available|installed)\b|press (?:ctrl-c|esc) again\b|\d+\s+(?:local\s+)?agents?\b|\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|running\s+\d+\s+(?:local\s+)?agents?\b|.*↓\s*to\s+(?:view|manage)\b)/iu
-const runtimeBgPattern = /\besc to cancel\b[^·]*\brunning\b|\b\d+\s+(?:local\s+)?agents?\b|\b\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|\brunning\s+\d+\s+(?:local\s+)?agents?\b/i
+const runtimeStickyNoticePattern = /^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|error\b)|new task\?\s*\/clear\b|\d+%\s+until\s+auto-compact\b|.*until\s+auto-compact\b|context\s+(?:left|low)\b|auto-compact(?:ing)?\b|compacting\s+conversation\b|auto-updat(?:e|ing)\b|update (?:available|installed)\b|press (?:ctrl-c|esc) again\b|\d+\s+(?:local\s+)?agents?\b|\d+\s+(?:(?:background|local)\s+)?(?:tasks?|agents?|shells?|bashes?|commands?)(?:\s+(?:still\s+)?running)?\b|running\s+\d+\s+(?:local\s+)?(?:agents?|shells?)\b|.*↓\s*to\s+(?:view|manage)\b)/iu
+const runtimeBgPattern = /\besc to cancel\b[^·]*\brunning\b|\b\d+\s+(?:local\s+)?agents?\b|\b\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s+(?:still\s+)?running\b|\b\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|\brunning\s+\d+\s+(?:local\s+)?(?:agents?|shells?)\b|\bwaiting\s+for\s+\d+\s+background\b|(?:^|[·,]\s*|\s{2,})\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?|agents?|tasks?)\s*(?:·|,)?\s*↓\s*to\s+(?:view|manage)\b/i
 
 /**
  * 终端实时权威状态采样器：
  * 直接基于 xterm 底部缓冲（不依赖当前是否停留在会话模式，也不依赖 .jsonl 轮询延迟），
- * 判定终端当前真实处于「工作中 / 后台子代理运行 / 待审批 / 待选择 / 已空闲」，
+ * 判定终端当前真实处于「工作中 / 后台子代理或后台终端运行 / 待审批 / 待选择 / 已空闲」，
  * 用于第一时间驱动 macOS 灵动岛（Boring Notch）与侧栏动效，避免终端已结束但灵动岛仍卡在“工作中”。
  */
 export function readTerminalRuntimeState(
@@ -585,19 +676,45 @@ export function readTerminalRuntimeState(
   }
 
   let backgroundRunning = false
+  let backgroundShellCount = 0
+  let backgroundShellLabel: string | undefined
   let statusText: string | undefined
+
+  if (inp.backgroundOverlay) {
+    if (inp.backgroundOverlay.running) backgroundRunning = true
+    if (inp.backgroundOverlay.kind === 'shell' && inp.backgroundOverlay.running) {
+      backgroundShellCount = Math.max(backgroundShellCount, 1)
+      backgroundShellLabel = inp.backgroundOverlay.title
+    }
+    if (inp.backgroundOverlay.running || inp.backgroundOverlay.kind === 'task') {
+      for (let i = Math.max(0, term.rows - 28); i < term.rows; i++) {
+        const text = row(i)
+        const shells = extractBackgroundShellCount(text)
+        if (shells > 0) {
+          backgroundRunning = true
+          backgroundShellCount = Math.max(backgroundShellCount, shells)
+        }
+      }
+    }
+  }
 
   if (bottom >= 0) {
     for (let i = bottom + 1; i < Math.min(term.rows, bottom + 12); i++) {
-      if (runtimeBgPattern.test(row(i))) {
+      const text = row(i)
+      if (/^\[ttmux-/.test(text.trim())) break
+      if (runtimeBgPattern.test(text) || footerBgTaskPattern.test(text)) {
         backgroundRunning = true
-        break
+      }
+      const shells = extractBackgroundShellCount(text, true)
+      if (shells > 0) {
+        backgroundRunning = true
+        backgroundShellCount = Math.max(backgroundShellCount, shells)
       }
     }
   }
 
   if (top > 0) {
-    // 扫描提示框上边框紧邻上方区域，同时检查后台任务提示与原生 spinner 行
+    // 扫描提示框上边框紧邻上方区域，同时检查后台任务/shell 提示与原生 spinner 行
     let idx = top - 1
     let checked = 0
     while (idx >= 0 && checked < 8) {
@@ -606,6 +723,11 @@ export function readTerminalRuntimeState(
       if (!text.trim()) { idx--; continue }
       checked++
       if (runtimeBgPattern.test(text)) backgroundRunning = true
+      const shells = extractBackgroundShellCount(text)
+      if (shells > 0) {
+        backgroundRunning = true
+        backgroundShellCount = Math.max(backgroundShellCount, shells)
+      }
       if (runtimeStickyNoticePattern.test(text) || runtimeSpinnerDetailPattern.test(text)) {
         idx--
         continue
@@ -633,7 +755,7 @@ export function readTerminalRuntimeState(
     inp.phase === 'busy' ||
     inp.nativeInput === 'busy',
   )
-  const menu = !approval && !backgroundRunning && !screenBusy && (f?.phase === 'menu' || inp.phase === 'menu')
+  const menu = !approval && !inp.backgroundOverlay && !backgroundRunning && !screenBusy && (f?.phase === 'menu' || inp.phase === 'menu')
 
   let phase: TerminalRuntimeState['phase']
   if (approval) phase = 'approval'
@@ -647,6 +769,9 @@ export function readTerminalRuntimeState(
     phase,
     screenBusy,
     backgroundRunning,
+    ...(backgroundShellCount > 0 ? { backgroundShellCount } : {}),
+    ...(backgroundShellLabel ? { backgroundShellLabel } : {}),
+    ...(inp.backgroundOverlay ? { backgroundOverlay: inp.backgroundOverlay } : {}),
     ...(statusText && !approval ? { statusText } : {}),
   }
 }

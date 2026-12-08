@@ -7,14 +7,43 @@ export interface AgentHistory {
   agentStops: Set<string>
 }
 
+const shellRegistry = new WeakMap<AgentHistory, { tools: Set<string>; tasks: Set<string>; regularTools: Set<string> }>()
+
+function getShells(state: AgentHistory) {
+  let entry = shellRegistry.get(state)
+  if (!entry) {
+    entry = { tools: new Set(), tasks: new Set(), regularTools: new Set() }
+    shellRegistry.set(state, entry)
+  }
+  return entry
+}
+
+export function seedKnownShell(state: AgentHistory, key: string, taskId?: string) {
+  const shells = getShells(state)
+  if (key) shells.tools.add(key)
+  if (taskId) shells.tasks.add(taskId)
+}
+
 export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]): ConversationEvent[] {
   const { agents, pendingAgentNotices, pendingAgentUpdates, agentStops } = state
+  const shells = getShells(state)
   const otherTools = new Set<string>()
-  for (const { agent, kind, name, tool } of events) {
-    if (agent?.record === 'spawn' && !agents.has(agent.key)) agents.set(agent.key, '')
+  for (const { id, agent, kind, name, tool, backgroundTaskId } of events) {
+    if (agent?.record === 'spawn') {
+      if (!agents.has(agent.key)) agents.set(agent.key, agent.childId || '')
+      // SendMessage 恢复子智能体会由 tool_result 同行派生 id 结尾为 `:agent` 的 spawn，
+      // 跨页/重连未看到原始 start 时仍应将其标记为常规工具，避免吞掉同名 result。
+      if (id.endsWith(':agent')) shells.regularTools.add(agent.key)
+    }
     if (kind === 'start' && tool) {
       otherTools.add(tool)
+      shells.regularTools.add(tool)
       if (name === 'TaskStop') agentStops.add(tool)
+      if (name === 'Bash') shells.tools.add(tool)
+    }
+    if (kind === 'result' && backgroundTaskId) {
+      shells.tasks.add(backgroundTaskId)
+      if (tool) shells.tools.add(tool)
     }
   }
 
@@ -48,7 +77,29 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
   function appendNotice(event: ConversationEvent) {
     const linked = resolveNotice(event)
     if (linked) { output.push(linked); return }
-    const { key, taskId, phase } = event.agent!
+    const { key, taskId, phase, activity } = event.agent!
+    // 后台 Bash shell 的 <task-notification> 不属于 Agent spawn，不得被吞进 pendingAgentNotices，
+    // 须转为独立 shell-notice 透传到渲染层，避免已结束的后台终端在会话模式永久卡在运行态。
+    const isShellNotice =
+      (!!key && shells.tools.has(key)) ||
+      (!!taskId && shells.tasks.has(taskId)) ||
+      /^Background command\b/i.test(activity || '')
+    if (isShellNotice) {
+      output.push({
+        id: `shell-notice:${event.id}`,
+        kind: 'shell-notice',
+        time: event.time,
+        cwd: event.cwd,
+        text: '',
+        shellNotice: {
+          ...(key ? { key } : {}),
+          ...(taskId ? { taskId } : {}),
+          phase,
+          ...(activity ? { summary: activity } : {}),
+        },
+      })
+      return
+    }
     if ((taskId || key) && !agents.has(key)) {
       // 前翻晚到的旧通知不能替掉已读到的同状态新通知。
       const slot = JSON.stringify([key, taskId, phase])
@@ -73,6 +124,12 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
       } else output.push(event)
     } else if (event.kind === 'result' && tool) {
       if (agents.has(tool)) {
+        // SendMessage 恢复子智能体同时产生 start(SendMessage) 与 agent(spawn)，
+        // 必须保留其原始 result 事件给工具行与 isTurnCompleted 配对，不能覆盖成 agent update。
+        if (shells.regularTools.has(tool)) {
+          if (!replay) output.push(event)
+          return
+        }
         // 原始工具结果可能已经由尾页交付，补关联使用独立且稳定的 ID。
         output.push({ ...event, id: `agent-result:${event.id}`, kind: 'agent', agent: { key: tool, record: 'update',
           phase: event.agentPhase ?? (event.failed ? 'failed' : 'unknown'), result: event.text } })
