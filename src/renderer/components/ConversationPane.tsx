@@ -25,7 +25,7 @@ import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
 import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
-import {filterDuplicateLiveAssistantParts,reconcileTerminalPreview,type TerminalPreview} from '../utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,reconcileTerminalPreview,splitLiveAssistantParts,type TerminalPreview} from '../utils/terminalPreview'
 import type {TerminalRuntimeState} from '../utils/sessionFooter'
 import type {NotchSessionStatus,NotchWorkPhase} from '../../shared/notchStatus'
 import './ConversationPane.css'
@@ -743,12 +743,26 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     ()=>showLive?filterDuplicateLiveAssistantParts(effectiveLiveParts,hasNewPendingUser?undefined:lastDisplayTurn?.turn):[],
     [showLive,effectiveLiveParts,hasNewPendingUser,lastDisplayTurn],
   )
-  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||liveAssistantParts.length>0)?livePreview.thinking:undefined
+  const {prose:liveProseParts,focus:previewFocusPhrase}=useMemo(
+    ()=>splitLiveAssistantParts(liveAssistantParts),
+    [liveAssistantParts],
+  )
+  const turnFocusPhrase=useMemo(()=>{
+    if(!connected||hasNewPendingUser||!lastDisplayTurn||lastDisplayTurn.ended)return undefined
+    for(let i=lastDisplayTurn.turn.length-1;i>=0;i--){
+      const ev=lastDisplayTurn.turn[i]
+      if(ev.kind==='assistant'&&ev.thinkingSummary&&isTransientFocusPhrase(ev.text))return ev.text.trim()
+      if(ev.kind==='assistant'&&!ev.thinkingSummary&&ev.text.trim())break
+    }
+    return undefined
+  },[connected,hasNewPendingUser,lastDisplayTurn])
+  const rawLiveFocus=previewFocusPhrase||turnFocusPhrase
+  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||liveProseParts.length>0||!!rawLiveFocus)?livePreview.thinking:undefined
   const liveStatus=showLive?livePreview?.status:undefined
   const parsedLiveStatus=useMemo(()=>parseLiveStatusText(liveStatus),[liveStatus])
-  const liveBody=showLive&&(liveAssistantParts.length>0||!!liveThinking)
+  const liveBody=showLive&&(liveProseParts.length>0||!!liveThinking)
   const liveBusyFallback=showLive&&!!livePreview?.active&&!liveStatus&&!activity
-  const hasLivePreviewWork=showLive&&(liveBody||!!liveStatus||!!livePreview?.active)
+  const hasLivePreviewWork=showLive&&(liveBody||!!rawLiveFocus||!!liveStatus||!!livePreview?.active)
   const backgroundShells=useMemo(()=>collectBackgroundShells(records),[records])
   const activeBackgroundShells=useMemo(()=>backgroundShells.filter(s=>s.phase==='running'),[backgroundShells])
   const turnToolRefsByEvent=useMemo(()=>{
@@ -1192,6 +1206,43 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     }
   },[terminalAuthoritativeBusy,terminalAuthoritativeIdle,pane.id])
   const hasLiveActivity=terminalAuthoritativeBusy||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||effectiveActiveSubagentCount>0||activeBackgroundShellCount>0||(connected&&terminalBusy)))
+  // Antigravity 风格原位聚焦状态：在单行胶囊内平滑更新短语，并在终端重绘间隙短暂保活，彻底消除上下跳动。
+  const [stickyLiveFocus,setStickyLiveFocus]=useState<string|undefined>(undefined)
+  const focusClearTimerRef=useRef<ReturnType<typeof setTimeout>>()
+  const prevLiveProseCountRef=useRef(0)
+  const prevFocusEpochRef=useRef(epoch)
+  useEffect(()=>{
+    const clearTimer=()=>{
+      if(focusClearTimerRef.current){clearTimeout(focusClearTimerRef.current);focusClearTimerRef.current=undefined}
+    }
+    const epochChanged=epoch!==prevFocusEpochRef.current
+    prevFocusEpochRef.current=epoch
+    const proseIncreased=!epochChanged&&liveProseParts.length>prevLiveProseCountRef.current
+    prevLiveProseCountRef.current=liveProseParts.length
+    if(epochChanged||!connected||terminalSettledIdle||!hasLiveActivity||hasNewPendingUser){
+      clearTimer()
+      setStickyLiveFocus(rawLiveFocus&&connected&&!terminalSettledIdle&&hasLiveActivity&&!hasNewPendingUser?rawLiveFocus:undefined)
+      return
+    }
+    if(rawLiveFocus){
+      clearTimer()
+      setStickyLiveFocus(rawLiveFocus)
+      return
+    }
+    if(proseIncreased){
+      clearTimer()
+      setStickyLiveFocus(undefined)
+      return
+    }
+    if(stickyLiveFocus && !focusClearTimerRef.current){
+      focusClearTimerRef.current=setTimeout(()=>{
+        focusClearTimerRef.current=undefined
+        setStickyLiveFocus(undefined)
+      },1400)
+    }
+    return clearTimer
+  },[epoch,connected,terminalSettledIdle,hasLiveActivity,hasNewPendingUser,rawLiveFocus,liveProseParts.length,stickyLiveFocus])
+  const activeLiveFocus=connected&&!terminalSettledIdle&&hasLiveActivity&&!hasNewPendingUser?(rawLiveFocus||stickyLiveFocus):undefined
   // 外部忙碌冲突时的只读旁观模式：持续只读拉取进度，并在对端空闲后自动接管
   const isBusyExternalSpectator=Boolean(
     !connected &&
@@ -1838,7 +1889,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
     {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
-    {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
+    {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!activeLiveFocus&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
     {optimisticMessages.map(item=><section className="chat-turn" key={'opt-'+item.id}>
       <article className="chat-message user" data-pending-message={item.id}>{linkedText(item.text)}</article>
@@ -1851,13 +1902,16 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     {liveBody&&<section className="chat-turn chat-live-preview" data-continuation={activeTurnHasClaudeHeader?'true':undefined} aria-label="Claude 实时正文">
       {!activeTurnHasClaudeHeader&&<div className="chat-author"><ClaudeMark/>Claude</div>}
       {liveThinking&&<ConversationThinking text={liveThinking} streaming/>}
-      {liveAssistantParts.map((part,i)=>{
+      {liveProseParts.map((part,i)=>{
         const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)
         return <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
           <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+i} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
         </article>
       })}
     </section>}
+    {activeLiveFocus&&<div className="chat-live-focus-bar" role="status" aria-live="polite" title={activeLiveFocus}>
+      <span key={activeLiveFocus} className="chat-live-focus-text">{activeLiveFocus}</span>
+    </div>}
     {showLiveWorkBar&&liveWorkModel&&<LiveWorkBar
       steps={liveWorkModel.steps}
       activeAgents={liveWorkModel.activeAgents}

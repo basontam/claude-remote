@@ -468,3 +468,37 @@ export function filterDuplicateLiveAssistantParts(
   }
   return out
 }
+
+// 识别 Claude Code 终端运行中不断原位改写的瞬时英文进度短语（如 "Locating MR path and imports"、
+// "Inspecting fullscreen bridge and CSS"），将其收敛到 Antigravity 风格的单行原位聚焦胶囊，避免正文跳动或增行。
+const transientFocusGerund = /^[A-Z][a-z]{2,}ing\b/
+const nonActionFocusWord = /^(?:Everything|Something|Nothing|Anything|During|Morning|Evening|According|Regarding|Warning)\b/
+const transientFocusNonProse = /[\r\n]|```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|[。！？；：!?]|\|.*\|/
+const cjkFocusChar = /[\u3400-\u9fff\uf900-\ufaff]/
+
+export function isTransientFocusPhrase(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 140) return false
+  if (transientFocusNonProse.test(trimmed) || cjkFocusChar.test(trimmed)) return false
+  const endsWithEllipsis = /(?:\.\.\.|…)$/.test(trimmed)
+  if (!endsWithEllipsis && /\.\s*$/.test(trimmed)) return false
+  if (nonActionFocusWord.test(trimmed)) return false
+  const words = trimmed.replace(/(?:\.\.\.|…)$/, '').trim().split(/\s+/)
+  if (words.length < 2 || words.length > 18) return false
+  return transientFocusGerund.test(trimmed)
+}
+
+export function splitLiveAssistantParts(
+  parts: readonly Extract<PreviewPart, { kind: 'assistant' }>[],
+): { prose: Array<Extract<PreviewPart, { kind: 'assistant' }>>; focus?: string } {
+  const prose: Array<Extract<PreviewPart, { kind: 'assistant' }>> = []
+  let focus: string | undefined
+  for (const part of parts) {
+    if (isTransientFocusPhrase(part.text)) {
+      focus = part.text.trim()
+    } else {
+      prose.push(part)
+    }
+  }
+  return { prose, ...(focus ? { focus } : {}) }
+}

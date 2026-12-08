@@ -11,6 +11,7 @@ import ConversationWorkSummary from './ConversationWorkSummary'
 import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
 import {deliveryReference,referenceKey,type deliveryMessage,type DeliveryReference} from './fileReference'
 import {blocksContainEvent,formatTurnStats,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock,type TurnStats} from '../utils/conversationWork'
+import {isTransientFocusPhrase} from '../utils/terminalPreview'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
 import {parseUserAttachments,type UserAttachment} from '../utils/userAttachments'
 
@@ -371,6 +372,9 @@ export default memo(function ConversationTurn({
       bucket=[]
     }
     for(const block of blocks.slice(firstClaudeIdx)){
+      if(block.type==='event'&&block.event.kind==='assistant'&&block.event.thinkingSummary&&isTransientFocusPhrase(block.event.text)){
+        continue
+      }
       const isProcess=block.type==='tool-group'||(block.type==='event'&&(block.event.kind==='thinking'||block.event.kind==='start'))
       if(isProcess){
         bucket.push(block)

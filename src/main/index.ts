@@ -367,11 +367,22 @@ function createWindow(): BrowserWindow {
   attachBrowserGuests(win.webContents)
   if (process.platform === 'darwin') {
     win.setWindowButtonVisibility(true)
+    const kickMacRepaint = () => {
+      if (win.isDestroyed()) return
+      try { win.webContents.invalidate() } catch {}
+      setTimeout(() => {
+        if (!win.isDestroyed()) {
+          try { win.webContents.invalidate() } catch {}
+        }
+      }, 140)
+    }
     const syncFullScreen = (full: boolean) => {
       if (!win.isDestroyed()) win.webContents.send('window:fullscreen', full)
+      kickMacRepaint()
     }
     win.on('enter-full-screen', () => syncFullScreen(true))
     win.on('leave-full-screen', () => syncFullScreen(false))
+    win.on('show', kickMacRepaint)
     win.webContents.on('did-finish-load', () => syncFullScreen(win.isFullScreen()))
     try {
       const resources = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist')
@@ -424,12 +435,20 @@ function createWindow(): BrowserWindow {
 
   win.once('ready-to-show', () => win.show())
 
-  // Windows 主窗最小化后继续保留任务栏入口。
+  // Windows 主窗最小化后继续保留任务栏入口；macOS 全屏态先退出全屏再隐藏，避免残留空白全屏空间。
   win.on('close', (e) => {
     if (!isQuitting) {
       e.preventDefault()
-      if (process.platform==='win32') win.minimize()
-      else win.hide()
+      if (process.platform==='win32') {
+        win.minimize()
+      } else if (win.isFullScreen()) {
+        win.once('leave-full-screen', () => {
+          if (!win.isDestroyed() && !isQuitting) win.hide()
+        })
+        win.setFullScreen(false)
+      } else {
+        win.hide()
+      }
     }
   })
 
@@ -893,22 +912,9 @@ ipcMain.handle('window:maximize', () => {
 ipcMain.handle('window:close', e => {
   BrowserWindow.fromWebContents(e.sender)?.close()
 })
-// Socket API 被外部程序调用后把主窗带到前台。
-// 用与托盘一致的 setAlwaysOnTop 序列 —— Windows 会阻止后台进程直接抢焦点，
-// 单纯 show + focus 往往只让任务栏闪烁。
+// Socket API 被外部程序调用后把主窗带到前台（复用平台感知的 revealWorkspaceWindow）。
 ipcMain.handle('window:focus', () => {
-  const win = getMainWindowSafe()
-  if (!win || win.isDestroyed()) return
-  try {
-    if (win.isMinimized()) win.restore()
-    win.setAlwaysOnTop(true)
-    win.show()
-    win.focus()
-    win.setAlwaysOnTop(false)
-    win.moveTop()
-  } catch (e: any) {
-    console.warn('[Window] focus failed:', e?.message)
-  }
+  revealWorkspaceWindow(getMainWindowSafe())
 })
 
 // ─── 通知 ───

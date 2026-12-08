@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
-import {filterDuplicateLiveAssistantParts,readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,readTerminalPreviewScreen,reconcileTerminalPreview,splitLiveAssistantParts,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
 import type {ConversationEvent} from '../src/shared/conversation'
 
 const esc='\x1b['
@@ -290,5 +290,29 @@ describe('终端对话预览',()=>{
         {...event('s1','assistant','浅色改版效果符合预期，接下来跑回归。'),thinkingSummary:true},
       ])).toEqual([])
     }finally{term.dispose()}
+  })
+
+  it('识别瞬时英文进度短语并收敛到单行原位聚焦胶囊，不误伤正式中英文回复',()=>{
+    expect(isTransientFocusPhrase('Locating MR path and imports')).toBe(true)
+    expect(isTransientFocusPhrase('Inspecting macOS fullscreen glass bridge, CSS, and git history')).toBe(true)
+    expect(isTransientFocusPhrase('Reading src/main/index.ts and macos/Glass.swift...')).toBe(true)
+    expect(isTransientFocusPhrase('Checking existing tests…')).toBe(true)
+
+    expect(isTransientFocusPhrase('Everything looks good')).toBe(false)
+    expect(isTransientFocusPhrase('Testing is complete.')).toBe(false)
+    expect(isTransientFocusPhrase('Regression passes. Merging into main.')).toBe(false)
+    expect(isTransientFocusPhrase('浅色改版效果符合预期，接下来跑回归。')).toBe(false)
+    expect(isTransientFocusPhrase('Locating MR path\nChecking next line')).toBe(false)
+    expect(isTransientFocusPhrase('Debugging')).toBe(false)
+
+    const split=splitLiveAssistantParts([
+      {kind:'assistant',text:'我先定位一下相关实现。'},
+      {kind:'assistant',text:'Locating MR path and imports'},
+      {kind:'assistant',text:'Inspecting route imports and exports'},
+    ])
+    expect(split).toEqual({
+      prose:[{kind:'assistant',text:'我先定位一下相关实现。'}],
+      focus:'Inspecting route imports and exports',
+    })
   })
 })

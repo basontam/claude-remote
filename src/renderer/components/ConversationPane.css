@@ -602,6 +602,12 @@
 /* 官方风格三点旋转动效 + 统一底部实时活动胶囊（正文直出 + 后台动作/子智能体收敛于此） */
 .claude-orbit-spinner{display:inline-block;flex:none;vertical-align:middle}
 .chat-live-preview[data-continuation=true]{margin-top:-6px;padding-top:0;border-top:none}
+/* Antigravity 风格原位聚焦胶囊：瞬时英文进度短语固定单行占位，文本原位平滑替换，不增行也不跳动 */
+@keyframes chat-focus-fade{from{opacity:.42}to{opacity:1}}
+.chat-live-focus-bar{margin:8px 0 4px;max-width:min(100%,72ch);min-height:34px;box-sizing:border-box;display:flex;align-items:center;padding:6px 14px;border-radius:10px;background:color-mix(in srgb,var(--desk-field) 88%,var(--desk-plane));color:var(--desk-muted);font-size:13.5px;line-height:1.45;font-weight:450;overflow:hidden}
+[data-theme=dark] .chat-live-focus-bar{background:color-mix(in srgb,var(--desk-field) 94%,var(--desk-plane))}
+.chat-live-focus-text{min-width:0;flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;animation:chat-focus-fade .18s ease}
+@media (prefers-reduced-motion: reduce){.chat-live-focus-text{animation:none}}
 .chat-live-work-wrap{margin:10px 0 8px;max-width:min(100%,72ch);display:flex;flex-direction:column;gap:6px}
 .chat-live-work-wrap[data-failed=true] .chat-live-work-bar{border-color:color-mix(in srgb,#d97706 42%,var(--desk-line))}
 .chat-live-work-bar{display:flex;align-items:center;gap:7px;padding:7px 11px;border-radius:11px;border:1px solid color-mix(in srgb,var(--desk-line) 85%,transparent);background:color-mix(in srgb,var(--desk-field) 72%,var(--desk-plane));font-size:13px;line-height:1.4;color:var(--desk-ink);transition:background .12s ease,border-color .12s ease}

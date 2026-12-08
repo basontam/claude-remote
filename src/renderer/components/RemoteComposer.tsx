@@ -320,9 +320,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(paths.length)await addFiles(paths)
     }catch(e){setNotice(String(e))}
   }
-  const history=useRef<string[]>([])
-  const position=useRef(0)
-  const savedDraft=useRef('')
   function attach(path:string,label:Attachment['label']){
     if(!ready.current)return
     setAttachments(list=>list.some(item=>item.path===path)?list:[...list,{path,label}])
@@ -523,8 +520,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     }
     const beforeLines=behavior==='receipt'?(readTerminalLines?.()??[]):[]
     const epoch=commandEpoch.current
-    history.current.push(text)
-    position.current=history.current.length;savedDraft.current=''
     setDraft('');setAttachments([]);setSelectedSkills([]);setPendingGuard(null)
     draftOccupied.current=false
     window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
@@ -615,8 +610,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         const query=btwMatch[1].trim()
         if(query){
           const epoch=commandEpoch.current
-          history.current.push(text)
-          position.current=history.current.length;savedDraft.current=''
           setDraft('');setAttachments([]);setSelectedSkills([])
           window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
           setNotice('正在发送旁问（/btw）…')
@@ -670,19 +663,11 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(!ready.current||pty==null)return
       send(text)
     }
-    if(text)history.current.push(text)
-    position.current=history.current.length;savedDraft.current=''
     setDraft('');setAttachments([]);setSelectedSkills([])
     window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
     clearTimeout(stopGuardTimer.current)
     setStopGuard(true)
     stopGuardTimer.current=setTimeout(()=>setStopGuard(false),400)
-  }
-  function browse(step:number){
-    const list=history.current
-    if(position.current===list.length)savedDraft.current=draft
-    position.current=Math.max(0,Math.min(list.length,position.current+step))
-    setDraft(list[position.current]??savedDraft.current)
   }
   const transferBox=showTransfers?(<section role="dialog" aria-label="上传附件" className="transfer-pop">
         <header><b>{busy?'正在上传附件':'附件传输记录'}</b><button aria-label="关闭传输记录" onClick={()=>setShowTransfers(false)}>×</button></header>
@@ -937,7 +922,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
             e.preventDefault();acceptGhostSuggestion();return
           }
           if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!e.repeat)submit(managed&&(e.ctrlKey||e.metaKey))}
-          if(!e.shiftKey&&history.current.length&&!draft.includes('\n')&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();browse(e.key==='ArrowUp'?-1:1)}
         }}/></div>
       <div ref={toolbar} className={'composer-tools'+(managed?' session-control-tools':'')}>
         {managed ? <>

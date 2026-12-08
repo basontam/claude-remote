@@ -31,11 +31,15 @@ private final class WorkbenchBackdropView: NSView {
 }
 
 private final class GlassFullScreenObserver: NSObject {
+    private weak var window: NSWindow?
+    private weak var root: NSView?
     private weak var glass: NSView?
     private weak var backdrop: NSView?
     private var tokens: [NSObjectProtocol] = []
 
-    init(window: NSWindow, glass: NSView, backdrop: NSView) {
+    init(window: NSWindow, root: NSView, glass: NSView, backdrop: NSView) {
+        self.window = window
+        self.root = root
         self.glass = glass
         self.backdrop = backdrop
         super.init()
@@ -47,6 +51,9 @@ private final class GlassFullScreenObserver: NSObject {
         tokens.append(nc.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
             self?.setFullScreen(true)
         })
+        tokens.append(nc.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+            self?.setFullScreen(false)
+        })
         tokens.append(nc.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
             self?.setFullScreen(false)
         })
@@ -54,8 +61,23 @@ private final class GlassFullScreenObserver: NSObject {
     }
 
     private func setFullScreen(_ fullScreen: Bool) {
+        if let root, let backdrop, let glass {
+            backdrop.frame = root.bounds
+            glass.frame = root.bounds
+            // 始终确保背景与玻璃层位于 Electron WebContentsView 之下，绝不因全屏或视图重排盖住页面内容。
+            if root.subviews.first !== backdrop {
+                backdrop.removeFromSuperviewWithoutNeedingDisplay()
+                root.addSubview(backdrop, positioned: .below, relativeTo: nil)
+            }
+            if root.subviews.count > 1 && root.subviews[1] !== glass {
+                glass.removeFromSuperviewWithoutNeedingDisplay()
+                root.addSubview(glass, positioned: .above, relativeTo: backdrop)
+            }
+        }
         backdrop?.isHidden = !fullScreen
         glass?.isHidden = fullScreen
+        backdrop?.needsDisplay = true
+        window?.invalidateShadow()
     }
 
     deinit {
@@ -84,7 +106,7 @@ public func installWorkbenchGlass(_ handle: UnsafeRawPointer) -> Bool {
     root.addSubview(glass, positioned: .below, relativeTo: nil)
     root.addSubview(backdrop, positioned: .below, relativeTo: glass)
 
-    let observer = GlassFullScreenObserver(window: window, glass: glass, backdrop: backdrop)
+    let observer = GlassFullScreenObserver(window: window, root: root, glass: glass, backdrop: backdrop)
     objc_setAssociatedObject(window, &glassObserverKey, observer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
     window.isOpaque = false
