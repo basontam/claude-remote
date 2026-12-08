@@ -64,26 +64,28 @@ export default function UpdateConfirmDialog({
           </div>
         </header>
 
-        <div className="update-confirm-notes" role="region" aria-label="主要更新内容">
-          <div className="update-confirm-notes-label">主要更新内容</div>
-          {sections.length > 0 ? (
-            <div className="update-confirm-sections">
-              {sections.map((section, idx) => (
-                <section key={idx} className="update-confirm-section">
-                  {section.heading && <h3>{section.heading}</h3>}
-                  <ul>
-                    {section.items.map((item, itemIdx) => (
-                      <li key={itemIdx}>{item}</li>
-                    ))}
-                  </ul>
-                </section>
-              ))}
-            </div>
-          ) : (
-            <p className="update-confirm-fallback">
-              本次更新包含体验优化与稳定性修复。点击确定后将在后台静默下载，并在图标上以扇形进度提示更新状态。
-            </p>
-          )}
+        <div className="update-confirm-notes-frame">
+          <div className="update-confirm-notes" role="region" aria-label="主要更新内容">
+            <div className="update-confirm-notes-label">主要更新内容</div>
+            {sections.length > 0 ? (
+              <div className="update-confirm-sections">
+                {sections.map((section, idx) => (
+                  <section key={idx} className="update-confirm-section">
+                    {section.heading && <h3>{section.heading}</h3>}
+                    <ul>
+                      {section.items.map((item, itemIdx) => (
+                        <li key={itemIdx}>{item}</li>
+                      ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
+            ) : (
+              <p className="update-confirm-fallback">
+                本次更新包含体验优化与稳定性修复。点击「确定更新」后将在后台下载。
+              </p>
+            )}
+          </div>
         </div>
 
         <footer className="handoff-actions handoff-dialog-actions">

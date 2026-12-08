@@ -166,6 +166,10 @@
       "artifactName": "Claude-Remote-${version}-macOS-${arch}.${ext}",
       "extraResources": [
         {
+          "from": "resources/icon-1024.png",
+          "to": "icon-1024.png"
+        },
+        {
           "from": "dist/macos/glass.node",
           "to": "macos/glass.node"
         },

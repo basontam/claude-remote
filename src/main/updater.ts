@@ -230,7 +230,7 @@ const FOCUS_CHECK_COOLDOWN_MS = 15 * 60 * 1000
 export function setupAutoUpdater(
   getMainWindow: () => BrowserWindow | null,
   canInstall: (force?: boolean) => Promise<boolean>,
-  mac?: { arch: string; quit: () => void; onProgressIcon?: (state: { active: boolean; progress: number; installing?: boolean }) => void },
+  mac?: { arch: string; quit: () => void; onProgressIcon?: (progress: number | 'complete' | null) => void },
   authorize?: (event: Electron.IpcMainInvokeEvent) => void,
 ) {
   const currentVersion = app.getVersion()
@@ -248,7 +248,7 @@ export function setupAutoUpdater(
   )).catch(error => { if (error.code !== 'ENOENT') mlog('Updater', '清理旧下载失败：'+error.message) }) : undefined
   let partialMacFile: string | undefined
   if (mac) cleanupMacDownload = () => {
-    mac.onProgressIcon?.({ active: false, progress: 0 })
+    mac.onProgressIcon?.(null)
     for (const file of [partialMacFile, downloadedFilePath]) {
       if (file) try { rmSync(file, {force:true}) } catch (error) { mlog('Updater', '清理下载失败：'+String(error)) }
     }
@@ -527,7 +527,7 @@ export function setupAutoUpdater(
     if(downloading||installing)return {success:false,error:'更新正在进行'}
     downloading=true
     setSnapshot({ status: 'downloading', version: info.version, progress: 0, error: undefined })
-    mac?.onProgressIcon?.({ active: true, progress: 0 })
+    mac?.onProgressIcon?.(0)
     const win=getMainWindow()
     const destPath=join(macCache ?? app.getPath('temp'),`Claude-Remote-setup-${info.version}-${randomUUID()}.${mac?'dmg':'exe'}`)
     try {
@@ -538,7 +538,7 @@ export function setupAutoUpdater(
       }
       await downloadFile(info,destPath,percent=>{
         snapshot = { ...snapshot, status: 'downloading', progress: percent }
-        mac?.onProgressIcon?.({ active: true, progress: percent })
+        mac?.onProgressIcon?.(percent)
         if(win&&!win.isDestroyed()){
           win.webContents.send('updater:progress',{percent})
           win.webContents.send('updater:state', { ...snapshot })
@@ -549,13 +549,13 @@ export function setupAutoUpdater(
       if(downloadedFilePath)await rm(downloadedFilePath,{force:true})
       downloadedFilePath=destPath
       setSnapshot({ status: 'downloaded', version: info.version, progress: 100, error: undefined })
-      mac?.onProgressIcon?.({ active: true, progress: 100, installing: true })
+      mac?.onProgressIcon?.('complete')
       if(win&&!win.isDestroyed())win.webContents.send('updater:downloaded',{path:destPath,version:info.version})
       return {success:true}
     } catch (e: any) {
       await rm(destPath,{force:true})
       setSnapshot({ status: 'error', error: e.message })
-      mac?.onProgressIcon?.({ active: false, progress: 0 })
+      mac?.onProgressIcon?.(null)
       if (win && !win.isDestroyed()) {
         win.webContents.send('updater:error', { message: e.message })
       }
@@ -571,20 +571,13 @@ export function setupAutoUpdater(
     try {
       const info=latestUpdateInfo
       const expectedKey = digestKey(info)
-      if(!await canInstall(force)){
-        mac?.onProgressIcon?.({ active: false, progress: 0 })
-        return 'busy'
-      }
+      if(!await canInstall(force))return 'busy'
       if(!downloadedFilePath||!info?.hash||!info.hashAlgorithm||!await verifyFileHash(downloadedFilePath,info.hashAlgorithm,info.hash))
         throw Error('已下载的安装文件需要重新校验')
       if(mac) {
-        mac.onProgressIcon?.({ active: true, progress: 100, installing: true })
         prepared = await prepareMacUpdate({dmgPath:downloadedFilePath, version:info.version})
       }
-      if(!await canInstall(force)){
-        mac?.onProgressIcon?.({ active: false, progress: 0 })
-        return 'busy'
-      }
+      if(!await canInstall(force))return 'busy'
       if(digestKey(latestUpdateInfo)!==expectedKey)throw Error('发布版本已变更，请重新下载')
       setSnapshot({ status: 'installing', version: info.version, error: undefined })
       if (mac && prepared) {
@@ -608,7 +601,7 @@ export function setupAutoUpdater(
       return 'installing'
     } catch (e: any) {
       setSnapshot({ status: 'error', error: e.message })
-      mac?.onProgressIcon?.({ active: false, progress: 0 })
+      mac?.onProgressIcon?.(null)
       throw Error('安装程序启动失败：'+e.message)
     }finally{
       if(!launched){

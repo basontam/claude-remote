@@ -14,14 +14,7 @@
 @container (max-width:719px){.workspace-browser-dock{position:absolute;inset:0;z-index:5;border:0}}
 .desk-chrome strong{font-size:15px;letter-spacing:-.4px}
 .desk-mark-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px}
-.desk-mark-wrap[data-updating=true]{-webkit-app-region:no-drag}
 .desk-mark{width:100%;height:100%;object-fit:contain;display:block}
-.desk-mark-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
-@keyframes desk-mark-wait-spin{from{transform:rotate(-90deg)}to{transform:rotate(270deg)}}
-@keyframes desk-mark-install-pulse{0%,100%{opacity:.95}50%{opacity:.45}}
-.desk-mark-wait-arc{transform-origin:50px 50px;animation:desk-mark-wait-spin .95s linear infinite}
-.desk-mark-overlay[data-installing=true] .desk-mark-ring{animation:desk-mark-install-pulse 1.1s ease-in-out infinite}
-@media (prefers-reduced-motion: reduce){.desk-mark-wait-arc,.desk-mark-overlay[data-installing=true] .desk-mark-ring{animation:none}}
 .update-confirm-dialog{width:min(calc(100% - 32px),460px)}
 .update-confirm-body{display:grid;gap:14px;padding:22px}
 .update-confirm-head{display:flex;align-items:center;gap:12px}
@@ -29,7 +22,9 @@
 .update-confirm-meta{min-width:0;display:grid;gap:2px}
 .update-confirm-meta h2{margin:0;font-size:18px;font-weight:650;line-height:1.3;color:var(--desk-ink)}
 .update-confirm-meta p{margin:0;font-size:12.5px;color:var(--desk-muted)}
-.update-confirm-notes{display:grid;gap:8px;padding:12px 14px;border-radius:11px;border:1px solid var(--desk-line);background:var(--desk-field);max-height:42vh;overflow-y:auto}
+.update-confirm-notes-frame{min-width:0;border:1px solid var(--desk-line);border-radius:11px;background:var(--desk-field);padding:5px;overflow:clip}
+.update-confirm-notes{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr);gap:8px;padding:7px 9px;max-height:calc(42vh - 12px);overflow:auto;scrollbar-gutter:auto}
+.update-confirm-notes::-webkit-scrollbar-corner{background:transparent}
 .update-confirm-notes-label{font-size:12px;font-weight:600;color:var(--desk-muted)}
 .update-confirm-sections{display:grid;gap:10px}
 .update-confirm-section h3{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--desk-ink)}

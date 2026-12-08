@@ -1,5 +1,6 @@
 import React from 'react'
 import { useAppUpdater } from '../utils/useAppUpdater'
+import brandMark from '../../../resources/icon-64.png?url'
 
 function summaryLine(notes?: string): string {
   if (!notes) return ''
@@ -27,8 +28,23 @@ export default function UpdateBar() {
   } = useAppUpdater()
 
   if (state === 'idle' || dismissed) return null
-  // Mac 端更新中由标题栏与 Dock 图标顺时针扇形动效承载进度，不再重复占侧栏卡片。
-  if (mac && (state === 'downloading' || state === 'installing')) return null
+  if (mac) {
+    const ready = state === 'downloaded', downloading = state === 'downloading'
+    const label = state === 'available' ? `新版本 v${version}` : downloading ? '更新中' : ready ? '重启以更新' : state === 'error' ? '更新失败' : '正在重启'
+    const meta = state === 'available' ? '更新' : downloading ? `${progress}%` : ready ? '↻' : state === 'error' ? '重试' : '…'
+    const hint = ready && waitingIdle ? '任务结束后自动更新；点击立即重启' : state === 'error' ? error : undefined
+    return <div className="mac-update-slot">
+      <button type="button" className="mac-update-pill" data-state={state} disabled={downloading || state === 'installing'}
+        title={hint} aria-label={[label, downloading || state === 'error' ? meta : '', hint].filter(Boolean).join('，')}
+        style={{'--progress': `${downloading ? progress : ready ? 100 : 0}%`} as React.CSSProperties}
+        onClick={() => { if (ready) void installNow(true); else if (state === 'available') requestUpdate(); else if (state === 'error') void startUpdate() }}>
+        {downloading && <span className="mac-update-wash" aria-hidden="true"/>}
+        <img src={brandMark} alt="" width="18" height="18" draggable={false}/>
+        <span className="mac-update-label">{label}</span><span className="mac-update-meta">{meta}</span>
+        {(downloading || ready) && <span className="mac-update-track" aria-hidden="true"><span/></span>}
+      </button>
+    </div>
+  }
 
   const summary = summaryLine(releaseNotes)
 
