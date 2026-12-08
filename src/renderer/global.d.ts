@@ -167,7 +167,10 @@ declare global {
         openExternal: (url: string) => Promise<void>
       }
       browser: {
-        onOpenTab: (cb: (url: string) => void) => () => void
+        previewRemote(ptyId: number, key: string, path: string, projectRoot?: string): Promise<{id: string; url: string; partition: string}>
+        previewLocal(path: string): Promise<{id: string; url: string; partition: string}>
+        releasePreview(id: string): Promise<void>
+        onOpenTab: (cb: (request: {guestId: number; url: string}) => void) => () => void
       }
       completion: {
         getCommands: () => Promise<string[]>

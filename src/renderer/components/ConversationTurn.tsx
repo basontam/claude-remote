@@ -1,6 +1,6 @@
 import {memo,useEffect,useLayoutEffect,useMemo,useRef,useState} from 'react'
 import {compareFiles,resolveReference,type ConversationEvent as Event,type Reference} from '../../shared/conversation'
-import {CopyText} from './ChatMarkdown'
+import {CopyText,linkedText} from './ChatMarkdown'
 import {loadRemotePreviewImageUrl} from './InlineChatImage'
 import ConversationCommandDivider from './ConversationCommandDivider'
 import ConversationMarkdown from './ConversationMarkdown'
@@ -58,9 +58,9 @@ function UserMessageContent({event,root,ptyId,directoryKey,connected,open}:{
   event:Event;root:string;ptyId?:number;directoryKey?:string;connected:boolean;open:(ref:DeliveryReference,source:string)=>void
 }){
   const parsed = useMemo(()=>parseUserAttachments(event.text,event.cwd,root),[event.text,event.cwd,root])
-  if(!parsed.files.length) return <>{event.text}</>
+  if(!parsed.files.length) return <>{linkedText(event.text)}</>
   return <>
-    {parsed.body && <div className="user-msg-body">{parsed.body}</div>}
+    {parsed.body && <div className="user-msg-body">{linkedText(parsed.body)}</div>}
     <div className={parsed.body ? 'user-attachments' : 'user-attachments only'}>
       {parsed.files.map((item,idx)=><UserAttachmentThumb key={`${item.path}:${idx}`} item={item} ptyId={ptyId} directoryKey={directoryKey} root={root} connected={connected} onOpen={()=>{if(item.ref)open(item.ref,event.id)}}/>)}
     </div>

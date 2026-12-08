@@ -7,11 +7,13 @@ import { configureAppIdentity, WINDOWS_APP_ID } from './appIdentity'
 import { offerFirstRunInstall } from './firstRunInstall'
 import { findOwnedLocalTask, hasLiveLocalRegistration } from './localTask'
 import { homedir } from 'os'
-import { isAbsolute, join, parse, resolve } from 'path'
+import { isAbsolute, join, parse, posix, resolve } from 'path'
 import * as pty from 'node-pty'
 import { RemoteAttach, probe, sshExecutable, type FreshLaunchSpec } from './remoteAttach'
 import { readTranscript, peekTranscript, readEarlierTranscript, readSubagentTranscript, onActiveSubagentsChanged, onSessionCwdObserved, onRemoteTurnEnded } from './conversation'
-import { discoverDirectory, setupRemoteFiles, warmFileWorker } from './remoteFiles'
+import { discoverDirectory, readRemoteHtmlResource, resolveClientForRoot, setupRemoteFiles, warmFileWorker } from './remoteFiles'
+import { attachBrowserGuests, createHtmlPreview, registerHtmlPreviewScheme, releaseHtmlPreview } from './htmlPreview'
+import { openLocalHtml } from './htmlPreviewLocal'
 import { closeAllFileWorkers, closeFileWorkersByKey, closeIdleFileWorkers } from './remoteFileWorker'
 import { directoryReporter, managedDirectoryReporter, FileDirectories, manualOrigin, type FileOrigin } from './fileDiscovery'
 import { binding, type RemoteBinding } from '../shared/remoteWorkspace'
@@ -42,6 +44,7 @@ import { buildInstallCommand } from './usageRelay'
 import relaySource from '../../resources/remote/ttmux-relay.py?raw'
 import { type ProcessRecord, isProcessRecordMatch, isAgentProcessRecord, isAgentPgrepLine, isRemoteLauncherRecord, isRemoteLauncherPgrepLine } from './agentProcess'
 
+registerHtmlPreviewScheme()
 configureAppIdentity()
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.exit(0)
@@ -361,6 +364,7 @@ function createWindow(): BrowserWindow {
     },
   })
 
+  attachBrowserGuests(win.webContents)
   if (process.platform === 'darwin') {
     win.setWindowButtonVisibility(true)
     const syncFullScreen = (full: boolean) => {
@@ -742,11 +746,25 @@ ipcMain.handle('remote:bindingRoot', (e,id:number,value:RemoteBinding) => {
     if (b.claudeSessionId) client.target.claudeSessionId = b.claudeSessionId
   }
 })
-setupRemoteFiles(async (id,key) => {
+async function clientForDirectory(id: number, key: string) {
   const view = await locateDirectory(id)
   if (!view || view.key !== key) throw Error('远端目录已切换或尚未接回')
   return directories.client(id,key)
-},requireWorkspaceWindow,() => loadConfig().claudeWorkspacePath)
+}
+setupRemoteFiles(clientForDirectory, requireWorkspaceWindow, () => loadConfig().claudeWorkspacePath)
+ipcMain.handle('browser:preview-remote', async (e, id:number, key:string, path:string, projectRoot?:string) => {
+  requireWorkspaceWindow(e)
+  if (typeof path !== 'string' || !/\.html?$/i.test(path) || path.length > 4096 || path.split('/').some(p => !p || p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p))) throw Error('无效的 HTML 文件路径')
+  const resolveCurrent = async () => resolveClientForRoot(await clientForDirectory(id, key), projectRoot, loadConfig().claudeWorkspacePath)
+  const original = await resolveCurrent(), parent = posix.dirname(path)
+  requireWorkspaceWindow(e)
+  return createHtmlPreview(e.sender, {entry:posix.basename(path), lifetime:original.lifetime.signal, validate:async () => {
+    const current = await resolveCurrent()
+    if (current.lifetime !== original.lifetime || current.target.key !== original.target.key || current.target.host !== original.target.host || current.target.root !== original.target.root) throw Error('原会话已变化')
+  }, read:(rel, signal) => readRemoteHtmlResource(original, posix.join(parent, rel), signal)})
+})
+ipcMain.handle('browser:preview-local', (e, path:string) => { requireWorkspaceWindow(e); return openLocalHtml(e.sender, path) })
+ipcMain.handle('browser:preview-release', (e, id:string) => { requireWorkspaceWindow(e); releaseHtmlPreview(e.sender, id) })
 ipcMain.handle('remote:status', (e,id:number) => {requireWorkspaceWindow(e); return remotes.get(id)?.status})
 ipcMain.handle('remote:retry', (e,id:number) => {requireWorkspaceWindow(e); remotes.get(id)?.request(true)})
 ipcMain.handle('remote:detach-peers', (e,id:number) => {
@@ -967,22 +985,6 @@ app.whenReady().then(() => {
     } } : undefined,
     requireWorkspaceWindow,
   )
-
-  // 全局拦截 webview 内的 window.open / target=_blank — 阻止 Electron 弹出独立窗口，
-  // 改由渲染端 BrowserPane 监听 webview 的 'new-window' 事件，在当前面板内开新标签
-  app.on('web-contents-created', (_e, contents) => {
-    // 只处理 webview 类型的子 contents（BrowserPane 内嵌的浏览器）
-    if (contents.getType() !== 'webview') return
-    contents.setWindowOpenHandler(({ url }) => {
-      // 把 URL 转发到宿主窗口，由 BrowserPane 新开标签
-      try {
-        // 必须定位到主窗 —— 悬浮球也是 BrowserWindow，发给它这条消息会丢
-        const host = getMainWindowSafe()
-        host?.webContents.send('browser:open-tab', url)
-      } catch {}
-      return { action: 'deny' }
-    })
-  })
 
   // 启动 Socket API 服务器（CLI 接入点）
   // 用 getMainWindowSafe 而非 getFocusedWindow —— 悬浮球聚焦时

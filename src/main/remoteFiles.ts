@@ -138,6 +138,23 @@ export function resolveClientForRoot(client: FileClient, projectRoot?: string, c
   }
   return { ...client, target: { ...client.target, root: normalizedTarget } }
 }
+export async function readRemoteHtmlResource(client: FileClient, path: string, signal: AbortSignal): Promise<Buffer> {
+  const info = await json(client, 'open-preview', path, signal, {inlineLimit: 256 * 1024})
+  if (info.kind !== 'file' || !Number.isSafeInteger(info.size) || info.size < 0 || typeof info.version !== 'string') throw Error('请选择普通文件')
+  if (info.size > MAX_PREVIEW) throw Error('文件超过 8 MiB，请下载查看')
+  signal.throwIfAborted()
+  if (info.encoding === 'zlib+b64' && typeof info.data === 'string') {
+    const bytes = inflateSync(Buffer.from(info.data, 'base64'), {maxOutputLength: Math.max(1, info.size)})
+    if (bytes.length !== info.size) throw Error('传输不完整')
+    return bytes
+  }
+  const {stdout} = await exec(sshExecutable, args(client, 'read', path, {version:info.version}), {
+    windowsHide: true, timeout: 60000, maxBuffer: Math.max(8192, info.size), encoding:'buffer', signal,
+  })
+  if (stdout.length !== info.size) throw Error('传输不完整')
+  return stdout
+}
+
 export { warmFileWorker }
 export function setupRemoteFiles(
   clientFor: (id: number, key: string) => Promise<FileClient>,

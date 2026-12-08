@@ -4,6 +4,14 @@
 .desk-chrome,.terminal-shell{font-family:"Segoe UI","Microsoft YaHei UI",sans-serif;color:var(--desk-ink)}
 .desk-chrome{height:var(--desk-titlebar-height,45px);flex:none;display:flex;align-items:center;gap:10px;padding:0 var(--desk-toolbar-inset) 0 15px;background:var(--desk-glass);border-bottom:1px solid var(--desk-line);-webkit-app-region:drag;user-select:none}
 .desk-chrome button{-webkit-app-region:no-drag}
+.workspace-browser-layout{container-type:inline-size;position:relative;display:flex;flex:1;min-width:0;height:100%;overflow:hidden}
+.workspace-session-tree{flex:1;display:flex;min-width:0;overflow:hidden}
+.workspace-browser-dock{position:relative;display:flex;flex:0 0 46%;min-width:0;flex-direction:column;border-left:1px solid var(--desk-line);background:var(--desk-plane)}
+.workspace-browser-dock[hidden]{display:none}
+.workspace-browser-dock>header{display:flex;align-items:center;justify-content:space-between;min-height:32px;padding:0 10px;font-size:12px;border-bottom:1px solid var(--desk-line)}
+.workspace-browser-dock>header button{padding:3px 7px;border-radius:5px;color:var(--desk-link)}
+.workspace-browser-dock>header button:hover{background:var(--desk-field)}
+@container (max-width:719px){.workspace-browser-dock{position:absolute;inset:0;z-index:5;border:0}}
 .desk-chrome strong{font-size:15px;letter-spacing:-.4px}
 .desk-mark-wrap{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;height:26px}
 .desk-mark-wrap[data-updating=true]{-webkit-app-region:no-drag}

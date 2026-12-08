@@ -1,12 +1,13 @@
 import React,{useCallback,useContext,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react'
 import { ProjectFilesVisible } from '../utils/projectFilesVisible'
+import {BrowserActions} from './BrowserActions'
 import {resolveReference,type ConversationEvent as Event,type ConversationHistoryUpdate,type Reference} from '../../shared/conversation'
 import {terminalReady,type FileDirectory} from '../../shared/remoteWorkspace'
 import type {PaneInfo} from '../App'
 import {createPortal} from 'react-dom'
 import ConversationAgents,{AgentReader,collectAgents,useAgentHistory} from './ConversationAgents'
 import ConversationMarkdown from './ConversationMarkdown'
-import {CopyText} from './ChatMarkdown'
+import {CopyText,linkedText} from './ChatMarkdown'
 import ConversationSelection from './ConversationSelection'
 import ConversationThinking from './ConversationThinking'
 import ConversationTurn,{type WorkExpandSignal} from './ConversationTurn'
@@ -766,6 +767,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const [selected,select]=useState<string|null>(null),[narrow,setNarrow]=useState(false),[drawer,setDrawer]=useState(false)
   const [agentHistoryExpanded,setAgentHistoryExpanded]=useState(false)
   const projectFilesVisible=useContext(ProjectFilesVisible)
+  const openBrowser=useContext(BrowserActions)
   const currentAgent=selected?agents.get(selected):undefined
   const [fileChoices,setFileChoices]=useState<{items:(DeliveryChoice&{label:string})[];source:string;line?:number;key:string}|null>(null)
   const [searchOpen,setSearchOpen]=useState(false)
@@ -835,6 +837,16 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     else if(liveCount>prior.liveCount&&prior.epoch===epoch)setUnread(v=>v+liveCount-prior.liveCount)
     lastScroll.current=el.scrollTop
   },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,activity,livePreview])
+  const fileScope=useRef<symbol|null>(null)
+  useLayoutEffect(()=>{
+    fileScope.current=Symbol()
+    if(request.current){
+      void window.ttmux.remote.cancel(request.current)
+      request.current=''
+      setNotice(connected?'远端目录已变化，请重新选择文件':'远端目录未连接')
+    }
+    return ()=>{fileScope.current=null}
+  },[pane.ptyId,pane.remote?.claudeSessionId,pane.remoteStatus?.clientToken,connected,root,directory?.key])
   useEffect(()=>{
     setNotice('');setOpened(null);setFileChoices(null)
     return ()=>{if(request.current)void window.ttmux.remote.cancel(request.current);request.current=''}
@@ -935,33 +947,36 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     }finally{if(run===searchRun.current)setSearchingEarlier(false)}
   }
   const directoryHost=directory?.host,directoryConnection=directory?.connection
-  const open=useCallback(async(ref:DeliveryReference,source:string,lookup=true)=>{
+  const open=useCallback(async function openFile(ref:DeliveryReference,source:string,lookup=true,sourceKey?:string){
+    const scope=fileScope.current
+    if(!scope)return
     setFileChoices(null)
     if(!connected){setNotice('远端目录未连接');return}
     if(request.current)void window.ttmux.remote.cancel(request.current)
     const token=request.current=crypto.randomUUID()
+    const current=()=>request.current===token && fileScope.current===scope
     setNotice('正在定位远端文件…')
     if(lookup)setOpened(null)
     try{
       for(let attempt=0;attempt<2;attempt++){
         const target=await window.ttmux.remote.directory(pane.ptyId!)
-        if(request.current!==token)return
+        if(!current())return
         if(!target?.root)throw Error(target?.error||'尚未取得远端目录')
-        if(!root || directoryHost!==target.host || directoryConnection!==target.connection ||
+        if(!root || directoryHost!==target.host || directoryConnection!==target.connection || target.key!==(sourceKey??directory?.key) ||
            resolveReference('./',root,target.root)?.path!==''){
           setDirectory(target)
           throw Error('远端目录已变化，请重新选择文件')
         }
         try{
           const fetch=(op:'inspect'|'find',path:string,projectRoot?:string)=>{
-            if(request.current!==token)throw Error('已取消定位')
+            if(!current())throw Error('已取消定位')
             return window.ttmux.remote.files(pane.ptyId!,target.key,token,op,path,0,projectRoot)
           }
           const located=await findDelivery(ref,(path,projectRoot)=>fetch('inspect',path,projectRoot),lookup&&pane.remote?(name,projectRoot)=>{
             if(target.loginFallback)throw Error('尚未定位到会话项目目录，请等待远端目录就绪后重试')
             return fetch('find',projectQueryPath(projectRoot||target.root!,ref.path,name),projectRoot)
           }:undefined)
-          if(request.current!==token)return
+          if(!current())return
           if('choices' in located){
             const items=located.choiceItems
               ?located.choiceItems.map((item,idx)=>({...item,label:located.choices[idx]||item.path}))
@@ -972,9 +987,32 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
           }
           const {root:locatedRoot,path,info:{kind,downloadReason}}=located
           if(kind!=='file'&&kind!=='dir')throw Error('暂不支持预览此类型')
+          const resolved:Reference={...(locatedRoot?{root:locatedRoot}:{}),path,line:ref.line}
+          let notice=''
+          if(kind==='file'&&!ref.line&&!sourceKey&&!downloadReason&&/\.html?$/i.test(path)&&openBrowser){
+            try{
+              const preview=await window.ttmux.browser.previewRemote(pane.ptyId!,target.key,path,locatedRoot)
+              let accepted=false
+              try{
+                if(!current())return
+                accepted=openBrowser({kind:'html',preview,title:path.split('/').at(-1)!,
+                  identity:JSON.stringify([pane.id,pane.ptyId,pane.remote?.claudeSessionId,pane.remoteStatus?.clientToken,target.key,locatedRoot||target.root,path]),
+                  showSource:()=>{
+                    if(fileScope.current===scope)void openFile(resolved,source,false,target.key)
+                    else if(fileScope.current)setNotice('文件所属会话或目录已变化，请重新选择文件')
+                  },
+                })
+                if(accepted){setDirectory(target);setOpened(null);setNotice('');return}
+              }finally{if(!accepted)void window.ttmux.browser.releasePreview(preview.id)}
+              notice='内置浏览器不可用，已切换到文件预览'
+            }catch(error){
+              if(!current())return
+              notice='无法预览 HTML 页面 · '+remoteFileError(error)
+            }
+          }
           setDirectory(target)
           window.dispatchEvent(new CustomEvent('ttmux:conversation-reveal',{detail:{paneId:pane.id}}))
-          setOpened({kind,ref:{...(locatedRoot?{root:locatedRoot}:{}),path,line:ref.line},source,token,directoryKey:target.key,downloadReason});setNotice('')
+          setOpened({kind,ref:resolved,source,token,directoryKey:target.key,downloadReason});setNotice(notice)
           break
         }catch(e){
           // 首条目录帧可能恰好在定位与读取之间到达。重新核对同一会话和项目后再读一次。
@@ -983,10 +1021,10 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       }
     }catch(e){
       const label=ref.root?[ref.root.split('/').pop(),ref.path].filter(Boolean).join('/'):ref.path
-      if(request.current===token)setNotice('无法打开远端路径 '+label+' · '+remoteFileError(e))
+      if(current())setNotice('无法打开远端路径 '+label+' · '+remoteFileError(e))
     }
     finally{if(request.current===token)request.current=''}
-  },[connected,pane.id,pane.ptyId,pane.remote,root,directoryHost,directoryConnection,setDirectory])
+  },[connected,pane.id,pane.ptyId,pane.remote,pane.remoteStatus?.clientToken,root,directoryHost,directoryConnection,directory?.key,setDirectory,openBrowser])
   const terminalAction=useRef(terminal)
   useLayoutEffect(()=>{terminalAction.current=terminal},[terminal])
   const openTerminal=useCallback(()=>terminalAction.current(),[])
@@ -1614,6 +1652,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
         <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={()=>{if(pane.ptyId!=null)void window.ttmux?.remote?.detachPeers?.(pane.ptyId);refresh()}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
         <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
+        <button type="button" className="chat-tool-icon" aria-label="打开内置浏览器" title="打开内置浏览器" onClick={()=>openBrowser?.()}><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><ellipse cx="10" cy="10" rx="3.2" ry="7.5"/><path d="M2.5 10h15"/></svg></button>
       </div>
     </header>
     {searchOpen&&<div className="chat-find-bar" role="search" aria-label="查找会话内容">
@@ -1638,12 +1677,12 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
     {optimisticMessages.map(item=><section className="chat-turn" key={'opt-'+item.id}>
-      <article className="chat-message user" data-pending-message={item.id}>{item.text}</article>
+      <article className="chat-message user" data-pending-message={item.id}>{linkedText(item.text)}</article>
       {item.state==='offline-waiting'&&<div className="chat-pending-meta" role="status">正在后台连接并自动发送…</div>}
       {item.state==='uncertain'&&<div className="chat-pending-meta" role="status">送达待确认</div>}
     </section>)}
     {terminalPromptBubble&&<section className="chat-turn" key="terminal-optimistic-prompt">
-      <article className="chat-message user" data-terminal-optimistic="true">{terminalPromptBubble}</article>
+      <article className="chat-message user" data-terminal-optimistic="true">{linkedText(terminalPromptBubble)}</article>
     </section>}
     {liveBody&&<section className="chat-turn chat-live-preview" data-continuation={activeTurnHasClaudeHeader?'true':undefined} aria-label="Claude 实时正文">
       {!activeTurnHasClaudeHeader&&<div className="chat-author"><ClaudeMark/>Claude</div>}

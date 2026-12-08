@@ -14,6 +14,7 @@ import {CalloutCard,extractCalloutFromBlockquote} from '../utils/markdownCallout
 import {splitDisclosureBlocks} from '../utils/markdownDisclosure'
 import {parseDelimitedTable,tryParseStructuredJson} from '../utils/csvRender'
 import FileTypeIcon from './FileTypeIcon'
+import {BrowserActions} from './BrowserActions'
 import MermaidBlock from './MermaidBlock'
 import DiffBlock from './DiffBlock'
 import CsvTableBlock from './CsvTableBlock'
@@ -77,23 +78,13 @@ function cleanWebUrl(raw: string): { url: string; trailing: string } {
   return { url, trailing }
 }
 
-function webLink(url: string, body: React.ReactNode, key?: number | string) {
-  return (
-    <a
-      key={key}
-      className="chat-web-link"
-      href={url}
-      title={url}
-      target="_blank"
-      rel="noopener noreferrer"
-      onClick={e => {
-        e.preventDefault()
-        void window.ttmux?.url?.openExternal?.(url)
-      }}
-    >
-      {body}
-    </a>
-  )
+function WebLink({url,children}:{url:string;children:React.ReactNode}) {
+  const openBrowser=React.useContext(BrowserActions)
+  const open=(e:React.MouseEvent<HTMLAnchorElement>)=>{
+    e.preventDefault()
+    openBrowser?.({kind:'web',url})
+  }
+  return <a className="chat-web-link" href={url} title={url} onClick={open} onAuxClick={e=>{if(e.button===1)open(e)}}>{children}</a>
 }
 
 const EXTENSIONLESS_FILE_RE = /^(?:makefile|dockerfile|cmakelists\.txt|jenkinsfile|license|readme|changelog|procfile|gemfile|rakefile|vagrantfile|\.[a-z0-9._-]+)$/i
@@ -168,20 +159,21 @@ function linkFileRefsInPlain(value:string,ctx:LinkContext,keyPrefix:string):Reac
   return parts.length?parts:[<React.Fragment key={keyPrefix}>{value}</React.Fragment>]
 }
 
-export function linkedText(value:string,ctx:LinkContext){
+export function linkedText(value:string,ctx?:LinkContext){
   const parts:React.ReactNode[]=[]
+  const plain=(text:string,key:string)=>ctx?linkFileRefsInPlain(text,ctx,key):[text]
   let from=0
   for(const m of value.matchAll(INLINE_WEB_URL_RE)){
     const i=m.index!
     const {url,trailing}=cleanWebUrl(m[0])
     if(!WEB_URL_RE.test(url))continue
-    if(i>from)parts.push(...linkFileRefsInPlain(value.slice(from,i),ctx,`pre-${i}`))
-    parts.push(webLink(url,url,`url-${i}`))
+    if(i>from)parts.push(...plain(value.slice(from,i),`pre-${i}`))
+    parts.push(<WebLink key={`url-${i}`} url={url}>{url}</WebLink>)
     if(trailing)parts.push(trailing)
     from=i+m[0].length
   }
-  if(from===0)return linkFileRefsInPlain(value,ctx,'all')
-  if(from<value.length)parts.push(...linkFileRefsInPlain(value.slice(from),ctx,`tail-${from}`))
+  if(from===0)return plain(value,'all')
+  if(from<value.length)parts.push(...plain(value.slice(from),`tail-${from}`))
   return parts
 }
 
@@ -332,10 +324,10 @@ export default function ChatMarkdown({value,ctx}:{value:string;ctx:LinkContext})
             if(m && m.index===0){
               const {url}=cleanWebUrl(m[0])
               const suffix=text.slice(url.length)
-              if(suffix && WEB_URL_RE.test(url))return <>{webLink(url,url)}{suffix}</>
+              if(suffix && WEB_URL_RE.test(url))return <><WebLink url={url}>{url}</WebLink>{suffix}</>
             }
           }
-          return webLink(rawHref,children)
+          return <WebLink url={rawHref}>{children}</WebLink>
         }
         let target=rawHref
         try{target=decodeURIComponent(target)}catch{return <>{children}</>}
@@ -387,7 +379,7 @@ export default function ChatMarkdown({value,ctx}:{value:string;ctx:LinkContext})
       code:({children})=>{
         const val=literal(children)
         const trimmed=val.trim()
-        if(WEB_URL_RE.test(trimmed))return <code>{webLink(trimmed,children)}</code>
+        if(WEB_URL_RE.test(trimmed))return <code><WebLink url={trimmed}>{children}</WebLink></code>
         const looksPath=!val.includes('\n') && !implicitValue(val) && !isCommandWithArgs(val) && (/\.[\w]+(?:(?::|#L)\d+(?::\d+)?)?$/.test(val)||val.includes('/')||EXTENSIONLESS_FILE_RE.test(trimmed))
         if(looksPath){
           const linked=fileLink(val,children,current)

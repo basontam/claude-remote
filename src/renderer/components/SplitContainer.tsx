@@ -4,8 +4,14 @@ import type { BallEventType } from '../../shared/notification'
 import TerminalPane from './TerminalPane'
 import BrowserPane from './BrowserPane'
 import Icon from './WorkbenchIcon'
+import {BrowserActions, type BrowserRequest, type BrowserTarget, type OpenBrowser} from './BrowserActions'
 
-interface Props {
+function TerminalBrowserScope({paneId,open,children}:{paneId:number;open?:OpenBrowser;children:React.ReactNode}) {
+  const dispatch=React.useCallback((target?:BrowserTarget)=>open?.(paneId,target)??false,[open,paneId])
+  return <BrowserActions.Provider value={dispatch}>{children}</BrowserActions.Provider>
+}
+
+export interface SplitContainerProps {
   sessionHeading?:string
   visible?:boolean
   node: SplitNode
@@ -13,8 +19,10 @@ interface Props {
   activePaneId: number
   onFocus: (paneId: number) => void
   onNotification: (paneId: number, title: string, body: string, agent?: string, type?: BallEventType) => void
-  onUrlDetected?: (paneId: number, url: string, reason: 'localhost' | 'oauth' | 'other') => void
-  onOpenBrowser?: (sourcePaneId: number) => void
+  onOpenBrowser?: OpenBrowser
+  browserPaneId?: number
+  browserRequests?: readonly BrowserRequest[]
+  onBrowserConsumed?: (through:number)=>void
   onSplitPane?: (sourcePaneId: number, direction: 'horizontal' | 'vertical') => void
   onClosePane?: (paneId: number) => void
   onConvertToTerminal?: (paneId: number) => void
@@ -28,8 +36,8 @@ interface Props {
   unreadPanes?: Set<number>
 }
 
-export default function SplitContainer(props: Props) {
-  const { node, panes, activePaneId, onFocus, onNotification, onUrlDetected,
+export default function SplitContainer(props: SplitContainerProps) {
+  const { node, panes, activePaneId, onFocus, onNotification,
           onOpenBrowser, onSplitPane, onClosePane, onConvertToTerminal,
           isSinglePane, onRatioChange, path = '', unreadPanes } = props
 
@@ -66,16 +74,16 @@ export default function SplitContainer(props: Props) {
               <span className="text-xs opacity-80">点击重新连接 {pane.remote.host}</span>
             </button>
           ) : pane.type === 'terminal' ? (
-            <TerminalPane
+            <TerminalBrowserScope paneId={pane.id} open={onOpenBrowser}><TerminalPane
               key={pane.id + ':' + (pane.remoteAttempt ?? 0)}
               sessionHeading={props.sessionHeading} active={isActive}
               visible={props.visible}
               pane={pane}
               onNotification={(title, body, agent, type) => onNotification(pane.id, title, body, agent, type)}
-              onUrlDetected={(url, reason) => onUrlDetected?.(pane.id, url, reason)}
-            />
+              onUrlDetected={url => onOpenBrowser?.(pane.id,{kind:'web',url})}
+            /></TerminalBrowserScope>
           ) : (
-            <BrowserPane url={pane.url || 'about:blank'} />
+            <BrowserPane url={pane.url || 'about:blank'} requests={props.browserPaneId===pane.id?props.browserRequests:undefined} onConsumed={props.onBrowserConsumed} />
           )}
         </div>
       </div>

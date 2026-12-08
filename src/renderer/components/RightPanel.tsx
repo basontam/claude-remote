@@ -34,6 +34,7 @@ interface Props {
   fileCwd: string
   selectedFile: string
   activePaneId: number | null
+  filePreviewError?: string
   onSelectFile: (path: string) => void
   onChangeType: (type: RightPaneType) => void
   onClearSelectedFile?: () => void
@@ -46,7 +47,7 @@ const MIN_WIDTH = 200
 const MAX_WIDTH = 800
 const STORAGE_KEY = 'ttmux.rightPanel.width'
 
-export default function RightPanel({ pane,directory,filesFocus,localRoot,workspaceOpen,onClearWorkspaceOpen,visible, type, cwd, fileCwd, selectedFile, activePaneId, onSelectFile, onChangeType, onClearSelectedFile, onFileInsert, onResumeSession, onPromptInject }: Props) {
+export default function RightPanel({ pane,directory,filesFocus,localRoot,workspaceOpen,onClearWorkspaceOpen,visible, type, cwd, fileCwd, selectedFile, activePaneId, filePreviewError, onSelectFile, onChangeType, onClearSelectedFile, onFileInsert, onResumeSession, onPromptInject }: Props) {
   const hasRemote = !!(directory || pane?.remote)
   const [local,setLocal]=useState(() => workspaceOpen ? (workspaceOpen.scope === 'local' || !hasRemote) : false)
   const lastFilesFocusRef = useRef(filesFocus)
@@ -115,6 +116,7 @@ export default function RightPanel({ pane,directory,filesFocus,localRoot,workspa
           <button aria-pressed={!local} className={`px-2 py-1 rounded hover:bg-surface-hover ${!local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{onClearWorkspaceOpen?.();setLocal(false);onChangeType('files')}}>服务器</button>
           <button aria-pressed={local} className={`px-2 py-1 rounded hover:bg-surface-hover ${local?'bg-surface-hover text-text-primary':'text-text-muted'}`} onClick={()=>{onClearWorkspaceOpen?.();setLocal(true);onChangeType('files')}}>本地</button>
         </div>}
+        {filesTab && (!hasRemote||local) && filePreviewError && <div role="alert" className="px-3 py-2 text-xs break-words">HTML 预览不可用 · {filePreviewError}</div>}
         <div className="flex-1 overflow-hidden">
           {hasRemote && filesTab && !local && pane && (directory
             ? <RemoteFilesPane
