@@ -618,6 +618,11 @@ ipcMain.handle('pty:clear-draft',(_event,target:import('../shared/sessionControl
   const client=remotes.get(target?.id)
   return client?client.clearDraft(target,lines):false
 })
+ipcMain.handle('pty:prompt-key', (event,target:import('../shared/sessionControls').ControlTarget,data:string) => {
+  requireWorkspaceWindow(event)
+  return remotes.get(target?.id)?.writePromptKey(target,data) ?? false
+})
+
 ipcMain.handle('pty:write', (_event, id: number, data: string) => {
   if (remotes.has(id)) { requireWorkspaceWindow(_event); return remotes.get(id)!.write(data) }
   const proc = ptyProcesses.get(id)

@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  TerminalPromptDisplay,
   buildPromptKeystrokes,
+  dispatchPromptAction,
   dispatchPromptKeystrokes,
   parseTerminalPromptLines,
   readTerminalPrompt,
@@ -56,6 +58,86 @@ function mockTerminal(rows: Array<string | { text: string; wrapped?: boolean }>,
 }
 
 describe('终端交互询问解析器 (terminalPrompt)', () => {
+  it('同题半帧保留卡片；恢复后原位更新，换题与硬重置取消旧状态', () => {
+    vi.useFakeTimers()
+    try {
+      const lines = ['← ☐ Format  ☐ Theme  ✔ Submit →', 'Which format?', '❯ 1. Slides', '  2. Type something.', 'Enter to select · Esc to cancel']
+      const full = readTerminalPrompt(mockTerminal(lines))!
+      const partial = readTerminalPrompt(mockTerminal(lines.slice(0, 2)))
+      expect(full.kind).toBe('question')
+      expect(partial).toBeUndefined()
+      const change = vi.fn()
+      const display = new TerminalPromptDisplay(change)
+      display.sample(full, 'menu')
+      vi.advanceTimersByTime(120)
+      for (let i = 0; i < 3; i++) {
+        display.sample(partial, 'unknown')
+        expect(change).toHaveBeenLastCalledWith(full, false)
+        vi.advanceTimersByTime(250)
+        display.sample(full, 'menu')
+        expect(change).toHaveBeenLastCalledWith(full, true)
+      }
+      expect(change.mock.calls.every(([prompt]) => prompt?.id === full.id)).toBe(true)
+      const other = parseTerminalPromptLines(lines.map(l => l.replace('Which format?', 'Which theme?')))!
+      display.sample(other, 'menu')
+      expect(change).toHaveBeenLastCalledWith(full, false)
+      vi.advanceTimersByTime(120)
+      expect(change).toHaveBeenLastCalledWith(other, true)
+      display.sample(undefined, 'idle')
+      vi.advanceTimersByTime(500)
+      expect(change).toHaveBeenLastCalledWith(undefined, false)
+      display.sample(full, 'menu')
+      display.reset()
+      vi.runAllTimers()
+      expect(change).toHaveBeenLastCalledWith(undefined, false)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('自由输入回显、跨页重画按预期继续；换题、半帧和断线立即停止后续按键', async () => {
+    const names = ['Format', 'Style', 'Content', 'Length', 'Submit']
+    const title = (page: number) => `Which ${names[page]} should we use for this example?`
+    const parse = (page = 0, selected = 0, echo = '') => {
+      const plain = names.map((s,i)=>`${i===4?'✔':'☐'} ${s}`).join('  ')
+      const styledTab = names.map((s,i)=>`${i===4?'✔':'☐'} ${page===i?`\x1b[7m${s}\x1b[27m`:s}`).join('  ')
+      const lines = [`← ${plain} →`, `│ ${title(page)}`, '',
+        ...['First choice','Second choice',echo || 'Type something.'].map((s,i)=>`${i===selected?'❯':' '} ${i+1}. ${s}`), '',
+        'Enter to select · Esc to cancel']
+      return parseTerminalPromptLines(lines,[`← ${styledTab} →`,...lines.slice(1)])!
+    }
+    const start = parse(), written: string[] = []
+    let live = start, active = true
+    const read = () => active ? live : undefined
+    const write = async (data: string) => { written.push(data); return true }
+
+    await dispatchPromptAction(start,{type:'text',index:2,text:'Example answer'},()=>active,read,async data=>{
+      if(data==='\x1b[B')live=parse(0,written.filter(k=>k==='\x1b[B').length+1)
+      else if(data==='Example answer')live=parse(0,2,'Example answer')
+      return write(data)
+    })
+    expect(written).toEqual(['\x1b[B','\x1b[B','Example answer','\r'])
+
+    written.length=0;live=start
+    const pages=[1,2,3].map(page=>parse(page))
+    let page=0
+    await dispatchPromptAction(start,{type:'gotoTab',index:3},()=>active,read,async data=>{
+      live=pages[page++];return write(data)
+    })
+    expect(written).toEqual(['\x1b[C','\x1b[C','\x1b[C'])
+    expect(page).toBe(3)
+
+    for(const failure of ['half-frame','other-question','disconnect'] as const) {
+      written.length=0;active=true;live=start
+      await expect(dispatchPromptAction(start,{type:'select',index:1},()=>active,read,async data=>{
+        if(failure==='other-question')live=parse(1)
+        await write(data)
+        if(failure==='half-frame')live=undefined
+        if(failure==='disconnect')active=false
+        return true
+      })).rejects.toThrow()
+      expect(written).toEqual(['\x1b[B'])
+    }
+  }, 10000)
+
   it('识别 Bash 工具授权确认与自由说明选项', () => {
     const prompt = parseTerminalPromptLines([
       '────────────────────────────────────────────────────────────────',

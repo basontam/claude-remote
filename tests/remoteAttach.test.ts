@@ -139,6 +139,20 @@ describe('消息写入适配器', () => {
     }
   })
 
+  it('问卷每步写入核对连接、tmux 身份和会话；断线后不补回车', async () => {
+    const {client,target,terminals}=fake()
+    try {
+      await vi.waitFor(() => expect(client.status.phase).toBe('connected'))
+      const original=target()
+      for(const stale of [{token:'previous'}, {identity:'previous'}, {sid:otherSid}])
+        expect(client.writePromptKey({...original,...stale}, '\r')).toBe(false)
+      expect(client.writePromptKey(original, '\x1b[B')).toBe(true)
+      terminals[0].exit({exitCode:255})
+      expect(client.writePromptKey(original, '\r')).toBe(false)
+      expect(terminals[0].write.mock.calls).toEqual([['\x1b[B']])
+    } finally {client.close()}
+  })
+
   it('受保护的远端提交期间拒绝本机并发发送和原始按键', async () => {
     const {client,target,terminals}=fake()
     try {

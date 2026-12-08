@@ -1,7 +1,9 @@
 .terminal-page[data-chat=true]{padding:0;container-type:inline-size;--chat-font:"Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;--chat-mono:Consolas,"Microsoft YaHei UI",monospace;--chat-text:14px;--chat-meta:12px;font-family:var(--chat-font);font-size:var(--chat-text);--chat-gutter:clamp(12px,3cqi,24px);--aside-width:0px}
 .terminal-page[data-chat=true]:has(.chat-inspector-slot:not(:empty)){--aside-width:min(42%,clamp(290px,31vw,410px))}
 .terminal-page[data-chat=true]:has(>.chat-inspector-slot>.chat-asset){--aside-width:var(--asset-custom-width,min(960px,max(460px,54cqi),calc(100cqi - 340px)))}
-.terminal-page[data-chat=true] .chat-main-column{margin-right:var(--aside-width)}
+.terminal-page[data-chat=true]>.chat-main-column{position:static;margin-right:var(--aside-width)}
+.terminal-page[data-chat=true]>.chat-main-column>.terminal-surface{right:var(--aside-width)}
+.terminal-page[data-chat=true]>.chat-main-column>.conversation-surface{position:relative;height:100%}
 .chat-inspector-slot:empty{display:none}
 .chat-inspector-slot:not(:empty){position:absolute;top:0;right:0;bottom:0;width:var(--aside-width)}
 #chat-toolbar-slot:empty{display:none}

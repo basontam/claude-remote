@@ -6,7 +6,7 @@ import {modeLabels,effortLabels,composerModelTitle,modelName,modelOptionIndex,se
 import {useSessionControls} from './useSessionControls'
 import ConversationApprovalCard from './ConversationApprovalCard'
 import TerminalPromptCard from './TerminalPromptCard'
-import type {TerminalInteractivePrompt} from '../utils/terminalPrompt'
+import type {TerminalPromptView} from './TerminalPromptCard'
 import {handoffNote} from '../utils/projectHandoff'
 import Icon from './WorkbenchIcon'
 import CaptureRegion from './CaptureRegion'
@@ -25,7 +25,7 @@ import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode} from '../u
 import type {ConversationOutbox} from './ConversationOutbox'
 
 export type TerminalPaste={source:'clipboard';nativeKey?:boolean}|{source:'files';paths:string[]}|{source:'reference';host:string;path:string}|{source:'text';text:string}
-interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
+interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalPromptView;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
 type Attachment={path:string;label:'已上传'|'本地'|'远端'}
 type Transfer={id:string;name:string;size:number;done:number;state:'上传中'|'已就绪'|'失败';result?:string}
 type CommandReceipt={id:string;command:string;text:string;at:number}
@@ -830,7 +830,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     {hasDockedPrompt && <div className="composer-prompt-dock">
       {hasHookApprovals
         ? approvals!.map(item=><ConversationApprovalCard key={item.id} item={item} onRespond={onRespondApproval!} onOpenTerminal={openTerminal}/>)
-        : <TerminalPromptCard prompt={terminalPrompt!} pty={pty!} shared={control.shared} onOpenTerminal={openTerminal}/>}
+        : <TerminalPromptCard key={JSON.stringify([commandSession,terminalPrompt!.prompt.id])} {...terminalPrompt!} shared={control.shared} onOpenTerminal={openTerminal}/>}
     </div>}
     <section className="cli-composer" data-locked={!managed && !connected} aria-label="会话输入" onDragOver={e=>e.preventDefault()} onDrop={e=>{
       e.preventDefault();if(!ready.current)return;const raw=e.dataTransfer.getData('application/x-ttmux-reference')

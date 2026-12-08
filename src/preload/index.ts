@@ -106,6 +106,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     clearDraft:(target:import('../shared/sessionControls').ControlTarget,lines?:number):Promise<boolean>=>ipcRenderer.invoke('pty:clear-draft',target,lines),
     create: (options: { cols: number; rows: number; cwd?: string }) =>
       ipcRenderer.invoke('pty:create', options),
+    writePromptKey: (target:import('../shared/sessionControls').ControlTarget,data:string):Promise<boolean> => ipcRenderer.invoke('pty:prompt-key',target,data),
     write: (id: number, data: string) =>
       ipcRenderer.invoke('pty:write', id, data),
     resize: (id: number, cols: number, rows: number) =>

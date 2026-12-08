@@ -36,9 +36,11 @@ app.whenReady().then(async()=>{
   host.on('render-process-gone',(_e,details)=>{console.error('Renderer exited:',details.reason);app.exit(1)})
   await win.loadFile(path.join(temp,'ui','index.html'))
   win.focus()
-  const result=await host.executeJavaScript('window.browserWorkspaceResult',true)
+  const promptTest = process.env.TTMUX_PROMPT_FIXTURE === '1'
+  const result=await host.executeJavaScript(promptTest ? 'window.terminalPromptResult' : 'window.browserWorkspaceResult',true)
   assert.equal(result,'passed')
-  assert.ok(opened.size>0);assert.deepEqual(released,opened,'every preview handle must be released')
+  if (!promptTest) assert.ok(opened.size>0)
+  assert.deepEqual(released,opened,'every preview handle must be released')
   assert.equal(BrowserWindow.getAllWindows().length,1)
   require('node:fs').writeFileSync(path.join(temp,'passed'),'ok',{flag:'wx'})
   app.exit(0)
