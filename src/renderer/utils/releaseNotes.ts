@@ -89,3 +89,18 @@ export function formatReleaseDate(iso?: string): string {
     day: '2-digit',
   })
 }
+
+/** Older feeds may contain the full release body instead of curated Mac notes. */
+export function releaseHighlights(markdown?: string): string[] {
+  const highlights = new Set<string>()
+  for (const section of parseReleaseNoteSections(markdown)) {
+    for (const item of section.items) {
+      if (/^(?:https?:\/\/|Full Changelog\b)/i.test(item)) continue
+      const sentence = item.match(/^.*?[。！？](?:[”」])?|^.*?[.!?](?=\s|$)/u)?.[0] ?? item
+      const chars = Array.from(sentence)
+      highlights.add(chars.length > 88 ? chars.slice(0, 87).join('').trimEnd() + '…' : sentence)
+      if (highlights.size === 3) return [...highlights]
+    }
+  }
+  return [...highlights]
+}

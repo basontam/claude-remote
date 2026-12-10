@@ -17,6 +17,12 @@ for await (const chunk of createReadStream(image)) {
 }
 if (!size) throw Error('磁盘映像为空')
 const manifest = { version, arch, file, sha256: hash.digest('hex'), size }
+try {
+  const notes = await readFile(new URL(`../macos/release-notes/${version}.md`, import.meta.url), 'utf8')
+  if (notes.trim()) manifest.releaseNotes = notes.trim()
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
 const dest = join(dirname(image), 'latest-mac.json')
 const tmp = `${dest}.${process.pid}.tmp`
 try {

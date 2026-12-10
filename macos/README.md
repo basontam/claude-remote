@@ -17,4 +17,6 @@ npm run package:mac
 
 安装包位于 `release/`。发布时，把 DMG 与同次生成的 `latest-mac.json` 一同上传到对应版本的 GitHub 正式 Release。Mac 客户端根据清单检查版本，用户确认后才下载。v1.0.15 及更早的 Mac 客户端需要手动安装一次支持自动更新的版本。
 
+在 `macos/release-notes/<版本号>.md` 用一至三条要点写明用户能看到的变化，每条一句。打包时摘要会写入更新清单。未提供摘要的版本会从 GitHub Release 正文提取要点。
+
 可以用 `DOTNET` 指定 SDK 可执行文件，用 `NODE_HEADERS` 指定包含 node_api.h 的目录。安装后的应用自带 .NET 运行时、PTY、Mutagen 和远端辅助资源。

@@ -134,7 +134,7 @@
   font: 500 13px/1 var(--mac-font);
   white-space: nowrap;
 }
-[data-platform=mac] .dialog-action-group > button:enabled:hover { background: var(--desk-field); }
+[data-platform=mac] .dialog-action-group > button:where(:not(:last-child), :only-child):enabled:hover { background: var(--desk-field); }
 [data-platform=mac] .dialog-action-group > button:last-child:not(:only-child) {
   background: var(--desk-ink);
   border-color: transparent;

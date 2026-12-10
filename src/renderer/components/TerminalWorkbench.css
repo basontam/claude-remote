@@ -26,9 +26,8 @@
 .update-confirm-notes{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr);gap:8px;padding:7px 9px;max-height:calc(42vh - 12px);overflow:auto;scrollbar-gutter:auto}
 .update-confirm-notes::-webkit-scrollbar-corner{background:transparent}
 .update-confirm-notes-label{font-size:12px;font-weight:600;color:var(--desk-muted)}
-.update-confirm-sections{display:grid;gap:10px}
-.update-confirm-section h3{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--desk-ink)}
-.update-confirm-section ul{margin:0;padding-left:18px;display:grid;gap:4px;font-size:13px;line-height:1.55;color:var(--desk-ink);list-style:disc}
+.update-confirm-highlights{margin:0;padding-left:18px;display:grid;gap:4px;font-size:13px;line-height:1.55;color:var(--desk-ink);list-style:disc}
+.update-confirm-release-link{justify-self:start;font-size:12px;color:var(--desk-link);text-decoration:underline;text-underline-offset:2px}
 .update-confirm-fallback{margin:0;font-size:13px;line-height:1.6;color:var(--desk-muted)}
 .desk-chrome-right{display:flex;align-items:center;gap:8px;margin-inline-start:auto}
 .desk-update-pill{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 10px;border-radius:999px;font-size:12px;font-weight:500;line-height:1;border:1px solid color-mix(in srgb,var(--desk-link) 32%,transparent);background:color-mix(in srgb,var(--desk-link) 10%,transparent);color:var(--desk-link);cursor:pointer;transition:background .15s,border-color .15s}
@@ -94,9 +93,16 @@
 .handoff-record h3,.handoff-dialog label{font-size:12px;color:var(--desk-muted)}
 .handoff-record>p{margin:5px 0 10px;padding-bottom:10px;border-bottom:1px solid var(--desk-line);font-size:14px;line-height:1.55}
 .handoff-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px}
-.handoff-actions button{min-height:32px;padding:4px 9px;border:1px solid var(--desk-line);border-radius:6px;color:var(--desk-link)}
-.handoff-actions button:hover:enabled{background:var(--desk-field)}
-.handoff-actions button:disabled{opacity:.55}
+/* Grouped Mac dialog buttons get every interaction state from macos.css. */
+.handoff-actions > button,
+:where(:root:not([data-platform=mac]) .handoff-actions) .dialog-action-group > button {
+  min-height:32px;padding:4px 9px;border:1px solid var(--desk-line);border-radius:6px;color:var(--desk-link);
+  &:not(.handoff-primary):hover:enabled{background:var(--desk-field)}
+  &:disabled{opacity:.55}
+  &.handoff-primary{background:var(--desk-link);color:white}
+  [data-theme=dark] &.handoff-primary{background:color-mix(in srgb,var(--desk-link) 27%,var(--desk-field));color:var(--desk-ink)}
+  &.handoff-primary:hover:enabled{filter:brightness(.9)}
+}
 .workbench-dialog{width:min(calc(100% - 32px),440px);max-height:calc(100% - 32px);padding:0;background:var(--desk-plane);color:var(--desk-ink);border:1px solid var(--desk-line);border-radius:18px;box-shadow:var(--desk-shadow)}
 .workbench-dialog::backdrop{background:#0006}
 .handoff-dialog-body{display:grid;gap:10px;padding:23px}
@@ -105,9 +111,6 @@
 .handoff-dialog textarea{min-height:80px;max-height:42vh;resize:vertical}
 .handoff-summary{max-height:45vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .handoff-dialog-actions{justify-content:flex-end;margin-top:4px}
-.handoff-actions button.handoff-primary{background:var(--desk-link);color:white}
-[data-theme=dark] .handoff-actions button.handoff-primary{background:color-mix(in srgb,var(--desk-link) 27%,var(--desk-field));color:var(--desk-ink)}
-.handoff-actions button.handoff-primary:hover:enabled{opacity:.86}
 .terminal-body:has(>.workspace-tools-page)>:not(.workspace-tools-page),.terminal-command[hidden],.terminal-status[hidden]{display:none!important}
 .workspace-tools-page{position:absolute;inset:0;z-index:3;overflow:auto;background:var(--desk-plane)}
 .workspace-tools-dialog{width:min(calc(100% - 32px),760px);max-height:min(80vh,790px)}

@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatReleaseDate, parseReleaseNoteSections } from '../src/renderer/utils/releaseNotes'
+import { formatReleaseDate, parseReleaseNoteSections, releaseHighlights } from '../src/renderer/utils/releaseNotes'
 import UpdateBar from '../src/renderer/components/UpdateBar'
 import TitleBar from '../src/renderer/components/TitleBar'
 import UpdateConfirmDialog from '../src/renderer/components/UpdateConfirmDialog'
@@ -58,5 +58,13 @@ describe('Mac 更新', () => {
   it('确认弹窗保留主要更新内容和取消、确认入口', () => {
     const html = renderToStaticMarkup(createElement(UpdateConfirmDialog, {open:true,currentVersion:'1.0.22',version:'1.0.23',releaseNotes:'### 新功能\n- 更新进度',onCancel:()=>{},onConfirm:()=>{}}))
     for (const text of ['发现新版本 v1.0.23','主要更新内容','更新进度','暂不更新','确定更新']) expect(html).toContain(text)
+    expect(html).toContain('https://github.com/basontam/claude-remote/releases/tag/v1.0.23')
+  })
+
+  it('长日志仅展示三条不同要点，保留版本号并限制超长条目', () => {
+    const long = '很长的说明'.repeat(60)
+    expect(releaseHighlights(`## 新功能\n- 支持 v1.0.25。后续说明。\n- 支持 v1.0.25。\n- ${long}\n## SHA-256\n- hash\n## 修复\n- 修复按钮悬停。\n- 其他\n`))
+      .toEqual(['支持 v1.0.25。', long.slice(0, 87) + '…', '修复按钮悬停。'])
+    expect(releaseHighlights('## 下载\n- 安装包')).toEqual([])
   })
 })
