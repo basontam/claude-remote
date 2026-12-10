@@ -10,6 +10,7 @@
 import { app, globalShortcut, BrowserWindow, ipcMain } from 'electron'
 import { loadConfig, saveConfig } from './config'
 import { mlog, mwarn } from './log'
+import { revealWorkspaceWindow } from './tray'
 
 const DEFAULT_ACCELERATOR = 'Alt+Space'
 
@@ -31,22 +32,18 @@ function isReasonableAccelerator(acc: string): boolean {
 function toggleMainWindow(): void {
   const win = getMainWindowRef?.()
   if (!win || win.isDestroyed()) return
-  // 已在前台且可见 → 收起；否则呼出并聚焦
+  // 已在前台且可见 → 收起（macOS 全屏态先退出全屏再隐藏，避免残留空白空间）；否则呼出并聚焦
   if (win.isVisible() && win.isFocused()) {
-    win.hide()
-  } else {
-    try {
-      if (win.isMinimized()) win.restore()
-      // 与托盘一致：短暂置顶绕开 Windows 限制后台进程抢焦点的行为，
-      // 否则热键呼出常常只是任务栏闪一下、窗口不到前台
-      win.setAlwaysOnTop(true)
-      win.show()
-      win.focus()
-      win.setAlwaysOnTop(false)
-      win.moveTop()
-    } catch (e) {
-      mwarn('Hotkey', 'failed to reveal window: ' + e)
+    if (process.platform === 'darwin' && win.isFullScreen()) {
+      win.once('leave-full-screen', () => {
+        if (!win.isDestroyed()) win.hide()
+      })
+      win.setFullScreen(false)
+    } else {
+      win.hide()
     }
+  } else {
+    revealWorkspaceWindow(win)
   }
 }
 

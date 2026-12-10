@@ -1124,6 +1124,13 @@ export class RemoteAttach {
       this.messageInFlight = undefined
     }
   }
+  writePromptKey(target: ControlTarget, data: string): boolean {
+    if (!this.proc || this.stopped || this.messageInFlight || !this.connectedSession || this.status.phase !== 'connected' ||
+        !target.token || this.status.clientToken !== target.token || this.status.identity !== target.identity ||
+        !target.sid || this.target.claudeSessionId !== target.sid) return false
+    this.proc.write(data)
+    return true
+  }
   clearDraft(target: ControlTarget, lines = 1): boolean {
     const proc = this.proc
     const current = () =>

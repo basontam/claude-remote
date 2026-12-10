@@ -10,6 +10,16 @@ export function revealWorkspaceWindow(win: BrowserWindow | null) {
   if (!win || win.isDestroyed()) return
   try {
     if (win.isMinimized()) win.restore()
+    if (process.platform === 'darwin') {
+      // macOS 全屏窗口不可切换 setAlwaysOnTop（会破坏全屏 Space 层级并令系统标题栏下坠遮挡界面）。
+      app.focus({ steal: true })
+      win.show()
+      win.focus()
+      if (win.isFullScreen()) {
+        try { win.webContents.invalidate() } catch {}
+      }
+      return
+    }
     // Windows 可能只闪烁被遮挡的窗口，短暂置顶后恢复原置顶状态。
     const wasOnTop = win.isAlwaysOnTop()
     if (!wasOnTop) win.setAlwaysOnTop(true)

@@ -26,6 +26,13 @@ const tools=/^(Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|WebFetch|We
 // Claude Code 新版折叠工具汇总行（如 "Running 1 shell command..."、"Searched for 1 pattern, ran 5 shell commands"）
 // 在终端中常以 2 空格缩进或 ● 紧跟在正文段落后，不带 ⎿；必须识别为工具阶段而非助手正文。
 const collapsedToolSummary=/^(?:Running\s+\d+\s+(?:(?:shell|bash|local|background)\s+)?(?:commands?|tasks?|tools?|agents?|searches?|reads?|edits?|processes?)|(?:Read|Searched(?:\s+for)?|Listed|Ran|Edited|Wrote|Called|Updated|Created|Deleted|Checked|Fetched|Web\s+searched)\s+\d+\s+(?:files?|patterns?|shell\s+commands?|bash\s+commands?|commands?|directories|matches|lines?|results?|tools?|agents?|edits?|writes?|pages?|queries)(?:\s*,\s*(?:read|searched(?:\s+for)?|listed|ran|edited|wrote|called|updated|created|deleted|checked|fetched)\s+\d+\s+[\p{L}\w\s-]{1,32})*)(?:\s*(?:\.\.\.|…|\(ctrl\+o\s+to\s+expand\)))?$/iu
+// Claude Code 运行中带实时计时/计量后缀的任务描述行（如 "Inventory shared temp directory · 14s"、
+// "Run full regression · 1m 23s · ↓ 14.2k tokens"、"Explore repo · 5 tool uses · 18s"），
+// 绝不可误当成正式助手正文，否则会随圆点呼吸闪烁或 ⎿ 子行重绘每秒反复挂卸载导致窗口抖动。
+const livePrimaryMetric='(?:(?:\\d+\\s*h\\s*)?(?:\\d+\\s*m\\s*)?\\d+(?:\\.\\d+)?\\s*s|\\d+\\s*[hm]|[↓↑]\\s*\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|\\d+\\s+tool\\s+uses?|(?:still\\s+)?running|in\\s+background|ctrl\\+o\\s+to\\s+expand)(?:\\.\\.\\.|…)?'
+const liveSecondaryMetric=`(?:${livePrimaryMetric}|\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|thought\\s+for\\s+[^·]+)`
+const liveTimedMetricSuffix=new RegExp(`\\s+·\\s+${livePrimaryMetric}(?:\\s+·\\s+${liveSecondaryMetric})*\\s*$`,'iu')
+const liveTimedTaskLine=new RegExp(`^[^。！？!?\\r\\n]{1,160}${liveTimedMetricSuffix.source}`,'iu')
 
 function inferCollapsedToolName(text:string):string|undefined {
   if(text.includes(','))return undefined
@@ -149,11 +156,12 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         inThinking=false
         continue
       }
-      if(collapsedToolSummary.test(line.trim())){
+      const trimmedLine=line.trim()
+      if(collapsedToolSummary.test(trimmedLine)||liveTimedTaskLine.test(trimmedLine.replace(/^[◯◦○●]\s+/u,''))){
         reply=undefined
         inThinking=false
         gap=false
-        parts.push({kind:'tool',name:inferCollapsedToolName(line.trim())})
+        parts.push({kind:'tool',name:inferCollapsedToolName(trimmedLine)})
         continue
       }
       const match=bullet.exec(line)
@@ -170,16 +178,25 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         }
         if(approval.test(text))continue
         const name=tools.exec(text)?.[1]
-        // 工具参数、折叠结果和非正文标记只作阶段证据。
-        const collapsed=collapsedToolSummary.test(text.trim())
-        const tool=name||collapsed||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
-          /^\s*⎿/u.test(rows[index+1]?.text??'')
+        // 工具参数、折叠结果和非正文标记只作阶段证据；若 `●` 后是自然语言正文而下一行紧跟 `⎿ Resuming agent ...`，不得误杀正文。
+        const trimmed=text.trim()
+        const collapsed=collapsedToolSummary.test(trimmed)
+        const timedTask=liveTimedTaskLine.test(trimmed)
+        const agentMilestone=/^Agent\s+["“].+["”]\s+(?:finished|failed|stopped)\b/i.test(trimmed)
+        const nextLine=rows[index+1]?.text??''
+        const nextIsDetail=/^\s*⎿/u.test(nextLine)
+        const nextIsAgentSubline=nextIsDetail&&/^\s*⎿\s*(?:Resuming|Running|Launched|Spawning|Waiting)\s+agent\b/iu.test(nextLine)
+        const looksLikeProseSentence=/[。！？.!?：:]$/.test(trimmed)&&!/^(?:Read|Edit|Write|Bash|Grep|Glob|Agent|Task|WebFetch|WebSearch)\b/.test(trimmed)
+        const tool=name||collapsed||timedTask||agentMilestone||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
+          (nextIsDetail&&!nextIsAgentSubline&&!looksLikeProseSentence)
         if(tool){
-          parts.push({kind:'tool',name:name||inferCollapsedToolName(text.trim())})
+          parts.push({kind:'tool',name:name||(agentMilestone?'Agent':inferCollapsedToolName(trimmed))})
           continue
         }
         if(!row.neutral)continue
-        reply={kind:'assistant',text:text.slice(0,8000)}
+        // 剥离终端行尾的 `· summary` 附属标记，便于与 .jsonl thinkingSummary 正文精准对齐去重
+        const cleanText=text.replace(/\s+·\s+summary\s*$/i,'')
+        reply={kind:'assistant',text:cleanText.slice(0,8000)}
         parts.push(reply)
         continue
       }
@@ -196,7 +213,8 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
     if(!reply)continue
     if(!line){gap=true;continue}
     if(!row.neutral||!row.wrapped&&!/^ {2}/.test(line)){reply=undefined;continue}
-    reply.text=(reply.text+(row.wrapped?'':gap?'\n\n':'\n')+(row.wrapped?line:line.slice(2))).slice(0,8000)
+    const piece=(row.wrapped?line:line.slice(2)).replace(/\s+·\s+summary\s*$/i,'')
+    reply.text=(reply.text+(row.wrapped?'':gap?'\n\n':'\n')+piece).slice(0,8000)
     gap=false
   }
   const thought=thinkingLines.join('\n').slice(-4000).trim()
@@ -324,29 +342,52 @@ export class TerminalPreviewTracker {
 }
 
 const normalize=(text:string)=>text.replace(/[\s\u00a0\u200b]+/gu,'').normalize()
+const stripMarkdown=(text:string)=>normalize(
+  text
+    .replace(/\s+·\s+summary\s*$/gim,'')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g,'$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g,'$1')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm,'')
+    .replace(/^[ \t]*>[ \t]?/gm,'')
+    .replace(/[`*_~]+/g,'')
+    .replace(/[“”]/g,'"')
+    .replace(/[‘’]/g,"'"),
+)
 const comparable=(a:string,b:string)=>!!a&&!!b&&(a===b||Math.min(a.length,b.length)>=6&&(a.startsWith(b)||b.startsWith(a)))
+const assistantComparable=(partText:string,eventText:string)=>{
+  const pa=normalize(partText),ea=normalize(eventText)
+  if(comparable(pa,ea))return true
+  const pm=stripMarkdown(partText),em=stripMarkdown(eventText)
+  return comparable(pm,em)
+}
 
 export function reconcileTerminalPreview(preview:TerminalPreview,records:readonly ConversationEvent[],after?:ConversationEvent):PreviewPart[]|undefined {
   const anchor=after?records.indexOf(after):-1
   const recent=records.slice(anchor+1)
   const promptText=preview.prompt&&normalize(preview.prompt)
-  const submitted=promptText?lastIndex(recent,event=>event.kind==='user'&&normalize(event.historyText??event.text)===promptText):-1
+  const submitted=promptText?lastIndex(recent,event=>event.kind==='user'&&comparable(normalize(event.historyText??event.text),promptText)):-1
   const round=submitted>=0?recent.slice(submitted+1):recent
   const confirmed=submitted>=0||anchor>=0
   const parts=[...preview.parts]
-  let at=0,matchedReply=false
-  for(const event of round){
-    if(event.kind==='end'&&(submitted>=0||matchedReply||!preview.active))return
-    const i=parts.findIndex((part,index)=>index>=at&&(part.kind==='assistant'&&event.kind==='assistant'&&
-      comparable(normalize(part.text),normalize(event.text))||
-      part.kind==='tool'&&event.kind==='start'&&confirmed&&(!part.name||part.name.toLowerCase()===event.name?.toLowerCase())))
-    if(i<0)continue
-    at=i
+  // 若 preview.round 切换（如后台 shell/子代理完毕续跑或重锚）导致 after 落在当前同一轮的中段，
+  // 本轮在 anchor 之前已经落盘并渲染的 assistant 正文必须先从 preview.parts 中去重，避免界面出现两句一模一样的正文。
+  const lastUserIdx=lastIndex(records,event=>event.kind==='user')
+  const sameActiveTurnBeforeAnchor=anchor>=0&&submitted<0&&(
+    !promptText
+      ? lastUserIdx<=anchor
+      : (lastUserIdx>=0&&lastUserIdx<=anchor&&comparable(normalize(records[lastUserIdx].historyText??records[lastUserIdx].text),promptText))
+  )
+  const consumeAssistant=(eventText:string,startIdx:number):number=>{
+    let i=parts.findIndex((part,index)=>index>=startIdx&&part.kind==='assistant'&&assistantComparable(part.text,eventText))
+    if(i<0&&startIdx>0){
+      i=parts.findIndex((part,index)=>index<startIdx&&part.kind==='assistant'&&assistantComparable(part.text,eventText))
+    }
+    if(i<0)return -1
     const part=parts[i]
     if(part.kind==='assistant'){
-      matchedReply=true
-      const written=normalize(event.text)
-      if(normalize(part.text).startsWith(written)&&normalize(part.text)!==written){
+      const written=normalize(eventText)
+      const partNorm=normalize(part.text)
+      if(partNorm.startsWith(written)&&partNorm!==written){
         let offset=0,size=0
         for(const char of part.text){
           offset+=char.length
@@ -356,12 +397,124 @@ export function reconcileTerminalPreview(preview:TerminalPreview,records:readonl
         const tail=part.text.slice(offset).trimStart()
         if(tail){
           parts[i]={kind:'assistant',text:tail}
-          continue
+          return i
         }
       }
     }
     parts.splice(i,1)
+    return i
+  }
+  if(sameActiveTurnBeforeAnchor&&parts.length>0){
+    const priorTurn=records.slice(lastUserIdx+1,anchor+1)
+    let priorAt=0
+    for(const event of priorTurn){
+      if(event.kind==='assistant'){
+        const matchedIdx=consumeAssistant(event.text,priorAt)
+        if(matchedIdx>=0)priorAt=matchedIdx
+      }else if(event.kind==='start'&&confirmed){
+        const ti=parts.findIndex((part,index)=>index>=priorAt&&part.kind==='tool'&&(!part.name||part.name.toLowerCase()===event.name?.toLowerCase()))
+        if(ti>=0){priorAt=ti;parts.splice(ti,1)}
+      }
+    }
+  }
+  // 仅当末尾存在终结 end（其后不再有子智能体/后台任务触发的续写正文或工具）时才结束实时预览；
+  // 中间过渡 end_turn 之后若已有新续写，继续对后续事件逐项对齐消费。
+  let lastEndIdx=-1
+  for(let k=round.length-1;k>=0;k--){
+    if(round[k].kind==='end'){lastEndIdx=k;break}
+  }
+  const hasWorkAfterLastEnd=lastEndIdx>=0&&round.slice(lastEndIdx+1).some(
+    e=>e.kind==='assistant'||e.kind==='start'||e.kind==='thinking',
+  )
+  let at=0,matchedReply=false
+  for(let idx=0;idx<round.length;idx++){
+    const event=round[idx]
+    if(event.kind==='end'){
+      if(!hasWorkAfterLastEnd && idx===lastEndIdx && (submitted>=0||matchedReply||!preview.active))return
+      continue
+    }
+    if(event.kind==='assistant'){
+      const matchedIdx=consumeAssistant(event.text,at)
+      if(matchedIdx>=0){
+        matchedReply=true
+        if(matchedIdx>=at)at=matchedIdx
+      }
+      continue
+    }
+    if(event.kind==='start'&&confirmed){
+      const i=parts.findIndex((part,index)=>index>=at&&part.kind==='tool'&&(!part.name||part.name.toLowerCase()===event.name?.toLowerCase()))
+      if(i>=0){
+        at=i
+        parts.splice(i,1)
+      }
+    }
   }
   if(!preview.active&&parts.length===0&&!preview.thinking&&!preview.status)return
   return parts
+}
+
+export function filterDuplicateLiveAssistantParts(
+  parts:readonly PreviewPart[],
+  existingTurnEvents?:readonly ConversationEvent[],
+):Array<Extract<PreviewPart,{kind:'assistant'}>> {
+  const existingAssistant=existingTurnEvents?.filter(e=>e.kind==='assistant'&&e.text.trim().length>0)??[]
+  const out:Array<Extract<PreviewPart,{kind:'assistant'}>>=[]
+  for(const part of parts){
+    if(part.kind!=='assistant')continue
+    if(!part.text.trim())continue
+    const partStripped=stripMarkdown(part.text)
+    if(existingAssistant.some(ev=>{
+      const evStripped=stripMarkdown(ev.text)
+      return partStripped===evStripped||(partStripped.length<=evStripped.length&&assistantComparable(part.text,ev.text))
+    })){
+      continue
+    }
+    const prev=out.at(-1)
+    if(prev&&assistantComparable(prev.text,part.text)&&stripMarkdown(part.text).length<=stripMarkdown(prev.text).length){
+      continue
+    }
+    out.push(part)
+  }
+  return out
+}
+
+// 识别 Claude Code 终端运行中不断原位改写的瞬时英文进度短语（如 "Locating MR path and imports"、
+// "Inspecting fullscreen bridge and CSS"），将其收敛到 Antigravity 风格的单行原位聚焦胶囊，避免正文跳动或增行。
+const transientFocusGerund = /^[A-Z][a-z]{2,}ing\b/
+const nonActionFocusWord = /^(?:Everything|Something|Nothing|Anything|During|Morning|Evening|According|Regarding|Warning)\b/
+const transientFocusNonProse = /[\r\n]|```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|[。！？；：!?]|\|.*\|/
+const cjkFocusChar = /[\u3400-\u9fff\uf900-\ufaff]/
+
+export function normalizeLiveFocusPhrase(text: string): string {
+  return text.trim().replace(liveTimedMetricSuffix, '').trim()
+}
+
+export function isTransientFocusPhrase(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 160) return false
+  if (liveTimedTaskLine.test(trimmed)) return true
+  if (trimmed.length > 140) return false
+  if (transientFocusNonProse.test(trimmed) || cjkFocusChar.test(trimmed)) return false
+  const endsWithEllipsis = /(?:\.\.\.|…)$/.test(trimmed)
+  if (!endsWithEllipsis && /\.\s*$/.test(trimmed)) return false
+  if (nonActionFocusWord.test(trimmed)) return false
+  const words = trimmed.replace(/(?:\.\.\.|…)$/, '').trim().split(/\s+/)
+  if (words.length < 2 || words.length > 18) return false
+  return transientFocusGerund.test(trimmed)
+}
+
+export function splitLiveAssistantParts(
+  parts: readonly Extract<PreviewPart, { kind: 'assistant' }>[],
+): { prose: Array<Extract<PreviewPart, { kind: 'assistant' }>>; focus?: string } {
+  const prose: Array<Extract<PreviewPart, { kind: 'assistant' }>> = []
+  let focus: string | undefined
+  for (const part of parts) {
+    if (isTransientFocusPhrase(part.text)) {
+      const normalized = normalizeLiveFocusPhrase(part.text)
+      if (normalized) focus = normalized
+    } else {
+      prose.push(part)
+    }
+  }
+  return { prose, ...(focus ? { focus } : {}) }
 }

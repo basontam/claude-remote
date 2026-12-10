@@ -6,7 +6,7 @@ import {modeLabels,effortLabels,composerModelTitle,modelName,modelOptionIndex,se
 import {useSessionControls} from './useSessionControls'
 import ConversationApprovalCard from './ConversationApprovalCard'
 import TerminalPromptCard from './TerminalPromptCard'
-import type {TerminalInteractivePrompt} from '../utils/terminalPrompt'
+import type {TerminalPromptView} from './TerminalPromptCard'
 import {handoffNote} from '../utils/projectHandoff'
 import Icon from './WorkbenchIcon'
 import CaptureRegion from './CaptureRegion'
@@ -21,11 +21,11 @@ import {
 } from '../../shared/composerCommands'
 import {copiedRemoteReference} from './fileReference'
 import {windowsClipboardPath} from '../utils/windowsClipboardPath'
-import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode} from '../utils/sessionFooter'
+import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode,type TerminalRuntimeState} from '../utils/sessionFooter'
 import type {ConversationOutbox} from './ConversationOutbox'
 
 export type TerminalPaste={source:'clipboard';nativeKey?:boolean}|{source:'files';paths:string[]}|{source:'reference';host:string;path:string}|{source:'text';text:string}
-interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalInteractivePrompt;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
+interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalPromptView;terminalRuntime?:TerminalRuntimeState;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
 type Attachment={path:string;label:'已上传'|'本地'|'远端'}
 type Transfer={id:string;name:string;size:number;done:number;state:'上传中'|'已就绪'|'失败';result?:string}
 type CommandReceipt={id:string;command:string;text:string;at:number}
@@ -33,7 +33,7 @@ type GuardConfirm={text:string;command:string;message:string;prevDraft:string;pr
 const exitsSession = (command:string) => /^\/(exit|quit)$/i.test(command)
 function amount(n:number){return n>=1048576?(n/1048576).toFixed(1)+' MiB':Math.ceil(n/1024)+' KiB'}
 
-export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,onControlBusy,terminalPrompt,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
+export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHandler,pasteTerminal,readLocalInput,readTerminalLines,onExtendedKeys,onControlBusy,terminalPrompt,terminalRuntime,approvals,onRespondApproval,pty,remote,paneId,send,connected,status,visible,openTerminal,screenMode}:Props){
   const [draft,setDraft]=useState('')
   const [draftTransferDismissed,setDraftTransferDismissed]=useState(false)
   const wrap=useRef<HTMLDivElement>(null)
@@ -141,6 +141,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   const control=useSessionControls(target,paneId,visible,popup==='model'||popup==='effort'?popup:undefined,()=>{setPopup('');openTerminal()},screenMode,raw,queueWaiting||verifyEnd,requestId,staleField=>setPopup(staleField),readLocalInput)
   useEffect(()=>{onExtendedKeys?.(control.extendedKeys)},[control.extendedKeys,onExtendedKeys])
   const isControlBusy = connected && (control.phase === 'busy' || control.phase === 'approval')
+  const isPromptBusy = Boolean(managed && connected && (control.phase === 'busy' || terminalRuntime?.screenBusy))
   useEffect(()=>{onControlBusy?.(isControlBusy)},[isControlBusy,onControlBusy])
   const autoDetachNextAt = useRef(0)
   useEffect(()=>{
@@ -197,8 +198,9 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     const proof=control.queueDrain
     if(!queueWaiting || controlBarrier || !target || !next || !proof)return
     const nativeBusy=proof.nativeInput==='busy'
-    // 忙碌时普通消息也直接写入 Claude 原生队列（独占且输入框空白时），不再只在本地等待。
-    if(nativeBusy&&!next.forceToken&&!proof.exclusive)return
+    // 忙碌时普通消息先停留在输入框上方的待发队列栏中，支持随时一键插话发送、编辑或删除；
+    // 仅当用户主动点击立即插话（forceToken）或远端回到空闲（!nativeBusy）时送入终端。
+    if(nativeBusy&&!next.forceToken)return
     if(next.forceToken && (target.token!==next.forceToken || nativeBusy&&(!proof.sendNow||!proof.exclusive))){
       outbox.refuse(next.id);setNotice('此时无法单独送出这条消息，可按普通消息发送或撤回编辑。');return
     }
@@ -318,9 +320,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       if(paths.length)await addFiles(paths)
     }catch(e){setNotice(String(e))}
   }
-  const history=useRef<string[]>([])
-  const position=useRef(0)
-  const savedDraft=useRef('')
   function attach(path:string,label:Attachment['label']){
     if(!ready.current)return
     setAttachments(list=>list.some(item=>item.path===path)?list:[...list,{path,label}])
@@ -521,10 +520,9 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     }
     const beforeLines=behavior==='receipt'?(readTerminalLines?.()??[]):[]
     const epoch=commandEpoch.current
-    history.current.push(text)
-    position.current=history.current.length;savedDraft.current=''
     setDraft('');setAttachments([]);setSelectedSkills([]);setPendingGuard(null)
     draftOccupied.current=false
+    window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
     clearTimeout(stopGuardTimer.current)
     setStopGuard(true)
     stopGuardTimer.current=setTimeout(()=>setStopGuard(false),400)
@@ -612,9 +610,8 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         const query=btwMatch[1].trim()
         if(query){
           const epoch=commandEpoch.current
-          history.current.push(text)
-          position.current=history.current.length;savedDraft.current=''
           setDraft('');setAttachments([]);setSelectedSkills([])
+          window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
           setNotice('正在发送旁问（/btw）…')
           void window.ttmuxSessionControls(target,{op:'btw',query}).then(reply=>{
             if(epoch!==commandEpoch.current)return
@@ -659,25 +656,18 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           if(force&&firstWaiting)outbox.requestImmediate(firstWaiting.id,target.identity,target.token)
           return
         }
-        const id=outbox.enqueue(text,target.identity,['busy','approval','draft','menu'].includes(control.phase)||!!control.menu||!!control.pending)
+        const id=outbox.enqueue(text,target.identity,['busy','approval','draft','menu'].includes(control.phase)||isPromptBusy||!!control.menu||!!control.pending)
         if(force)outbox.requestImmediate(id,target.identity,target.token)
       }
     }else{
       if(!ready.current||pty==null)return
       send(text)
     }
-    if(text)history.current.push(text)
-    position.current=history.current.length;savedDraft.current=''
     setDraft('');setAttachments([]);setSelectedSkills([])
+    window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
     clearTimeout(stopGuardTimer.current)
     setStopGuard(true)
     stopGuardTimer.current=setTimeout(()=>setStopGuard(false),400)
-  }
-  function browse(step:number){
-    const list=history.current
-    if(position.current===list.length)savedDraft.current=draft
-    position.current=Math.max(0,Math.min(list.length,position.current+step))
-    setDraft(list[position.current]??savedDraft.current)
   }
   const transferBox=showTransfers?(<section role="dialog" aria-label="上传附件" className="transfer-pop">
         <header><b>{busy?'正在上传附件':'附件传输记录'}</b><button aria-label="关闭传输记录" onClick={()=>setShowTransfers(false)}>×</button></header>
@@ -715,15 +705,15 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   }
   const showDraftToTerminal=Boolean(raw && managed && connected && draft.trim() && !draftTransferDismissed && !terminalDraft?.draftText)
   const hasHookApprovals=Boolean(!raw && managed && connected && approvals && approvals.length>0 && onRespondApproval)
-  const showTerminalPrompt=Boolean(!raw && managed && connected && pty!=null && terminalPrompt && !hasHookApprovals && popup!=='model' && popup!=='effort' && !control.openMenuField && !control.pending)
+  const showTerminalPrompt=Boolean(!raw && managed && connected && pty!=null && terminalPrompt && !hasHookApprovals && popup!=='model' && popup!=='effort' && !control.openMenuField)
   const hasDockedPrompt=hasHookApprovals || showTerminalPrompt
   const nativePage=raw&&visible?wrap.current?.closest('.terminal-page'):null
   const quotaSlot=visible && managed?document.getElementById('status-quota-slot'):null
-  // 正常异步投递中的消息已直接显示在对话流内，输入框上方仅保留失败/编辑/超时核对等需用户介入的条目。
+  // 忙碌时排队的待发消息、编辑中及失败/超时核对条目集中展示在输入框上方的贴合队列栏。
   const visibleOutboxItems=outgoing.items.filter(item=>{
-    if(item.state==='editing' || item.state==='refused' || item.state==='uncertain')return true
+    if(item.state==='waiting' && item.queued)return true
+    if(item.state==='offline-waiting' || item.state==='editing' || item.state==='refused' || item.state==='uncertain')return true
     if(item===head && item.state==='awaiting' && slowHead===item.id)return true
-    if(item.state==='waiting' && item.queued && (control.shared || slowHead===item.id))return true
     return false
   })
   return <div ref={wrap} className="compose-wrap" hidden={raw} data-status-anchor={visible&&!raw} data-session={remote?.claudeSessionId} data-pty={pty}>
@@ -800,37 +790,90 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         <button type="button" onClick={openTerminal}>去终端</button>
       </span>
     </div>}
-    {managed&&(visibleOutboxItems.length>0||outgoing.receipt)&&<section className="composer-outbox" aria-label="发送队列">
-      {visibleOutboxItems.map(item=><div className="outbox-row" key={item.id} data-state={item.state}>
-        {item.state==='editing'?<textarea className="outbox-editor" aria-label="编辑排队消息" autoFocus rows={2}
-          value={item.editText??item.text} onChange={e=>outbox.updateEdit(item.id,e.target.value)}
-          onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();if(!e.repeat)resubmit(item.id,item.editText)}}}/>:
-          <span className="outbox-text" title={item.text}>{item.text}</span>}
-        <small role="status">{{waiting:item.queued?'排队中':'待发送','offline-waiting':'等待恢复连接',editing:'编辑中',writing:'正在发送',awaiting:'等待远端确认','native-queued':'远端排队中',received:'远端已收到',refused:'未发送',uncertain:'送达待确认'}[item.state]}</small>
-        <span className="outbox-actions">
-        {item.state==='offline-waiting'&&<><button onClick={()=>outbox.edit(item.id)}>撤回编辑</button>
-          <button onClick={()=>outbox.remove(item.id)}>移出队列</button></>}
-        {item.state==='waiting'&&<><button className="send-now" title="只送出这一条。当前远端任务可能转入后台或被中断。"
-          disabled={!target||item.identity!==target.identity||firstWaiting?.id!==item.id||!!item.forceToken||forceBlocked}
-          onClick={()=>{if(target){setNotice('');outbox.requestImmediate(item.id,target.identity,target.token)}}}>立即送出</button>
-          <button onClick={()=>outbox.edit(item.id)}>撤回编辑</button></>}
-        {item.state==='editing'&&<><button disabled={!item.editText?.trim()} onClick={()=>resubmit(item.id,item.editText)}>重新发送</button>
-          <button onClick={()=>outbox.remove(item.id)}>移出队列</button></>}
-        {item.state==='refused'&&<><button disabled={!connected} onClick={()=>outbox.retry(item.id)}>{item.forceToken?'按普通消息发送':'重试'}</button>
-          <button onClick={()=>outbox.edit(item.id)}>撤回编辑</button></>}
-        {(item.state==='uncertain'||item===head&&item.state==='awaiting'&&slowHead===item.id)&&<><button onClick={openTerminal}>切换到终端模式</button><button onClick={()=>outbox.remove(item.id)}>已核对，移出队列</button></>}
-        </span>
-      </div>)}
-      {queueWaiting&&control.hasPendingIntents&&<small role="status">正在应用已选配置，随后发送消息…</small>}
-      {queueWaiting&&!control.hasPendingIntents&&control.failedIntents.length>0&&<small role="status" className="barrier-warning">配置同步未完成，已暂停自动发送　<button type="button" onClick={()=>control.retryAllFailed()}>重试配置</button><button type="button" onClick={()=>control.dismissAllIntents()}>忽略配置直接发送</button></small>}
-      {queueWaiting&&!controlBarrier&&control.queueDrainReason&&next?.queued&&<small>{control.queueDrainReason}</small>}
-      {head&&head.state!=='awaiting'&&head.state!=='received'&&slowHead===head.id&&(queueWaiting||verifyEnd)&&!controlBarrier&&control.phase!=='busy'&&!control.queueDrainReason&&<small>{control.phase==='menu'?'远端原生菜单待处理':'等待远端输入状态'}　{control.canDismissMenu&&<button type="button" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}<button type="button" onClick={()=>void control.refresh()}>重新检查</button></small>}
-      {outgoing.receipt&&<small role="status">{outgoing.receipt}</small>}
+    {managed&&(visibleOutboxItems.length>0||outgoing.receipt)&&<section className="composer-outbox" data-docked={!hasDockedPrompt&&visibleOutboxItems.length>0?'true':undefined} data-receipt-only={visibleOutboxItems.length===0?'true':undefined} aria-label="待发消息队列">
+      {visibleOutboxItems.map(item=>{
+        const showStatus=item.state!=='waiting'&&item.state!=='editing'
+        const statusText={waiting:'排队中','offline-waiting':'待重连',editing:'',writing:'发送中',awaiting:'待确认','native-queued':'远端排队',received:'已收到',refused:'未发送',uncertain:'待核对'}[item.state]
+        const canSendNow=item.state==='waiting'&&!!target&&item.identity===target.identity&&firstWaiting?.id===item.id&&!item.forceToken&&!forceBlocked&&!control.shared
+        return <div className="outbox-row" key={item.id} data-state={item.state}>
+          <span className="outbox-grip" aria-hidden="true">
+            <svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor">
+              <circle cx="3.5" cy="3" r="1.15"/><circle cx="8.5" cy="3" r="1.15"/>
+              <circle cx="3.5" cy="8" r="1.15"/><circle cx="8.5" cy="8" r="1.15"/>
+              <circle cx="3.5" cy="13" r="1.15"/><circle cx="8.5" cy="13" r="1.15"/>
+            </svg>
+          </span>
+          {item.state==='editing'?<textarea className="outbox-editor" aria-label="编辑待发消息" autoFocus rows={1}
+            value={item.editText??item.text} onChange={e=>outbox.updateEdit(item.id,e.target.value)}
+            onKeyDown={e=>{
+              if(e.nativeEvent.isComposing||e.nativeEvent.keyCode===229)return
+              if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!e.repeat)resubmit(item.id,item.editText)}
+              else if(e.key==='Escape'){e.preventDefault();resubmit(item.id,item.text)}
+            }}/>:
+            <span className="outbox-text" title={item.text}>{item.text}</span>}
+          {showStatus&&<small className="outbox-badge" role="status">{statusText}</small>}
+          <span className="outbox-actions">
+            {item.state==='waiting'&&<>
+              <button type="button" className="outbox-icon-btn send-now" aria-label="立即插话发送" title={canSendNow?`立即插话发送（直接插入当前运行中的回合）`:firstWaiting?.id!==item.id?'请先送出上一条待发消息':'当前暂不可立即插话'} disabled={!canSendNow} onClick={()=>{
+                if(target){
+                  setNotice('')
+                  outbox.requestImmediate(item.id,target.identity,target.token)
+                  window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
+                }
+              }}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M10 3.2 4.3 16.2 10 13.4l5.7 2.8L10 3.2Z"/></svg>
+              </button>
+              <button type="button" className="outbox-icon-btn" aria-label="编辑待发消息" title="编辑" onClick={()=>outbox.edit(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M13.5 3.6a1.9 1.9 0 0 1 2.7 2.7L7.3 15.2l-3.7 1 1-3.7 8.9-8.9Z"/><path d="M11.6 5.5 14.3 8.2"/><path d="M12.5 16.5h4.2"/></svg>
+              </button>
+              <button type="button" className="outbox-icon-btn danger" aria-label="移出队列" title="移出队列" onClick={()=>outbox.remove(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
+              </button>
+            </>}
+            {item.state==='offline-waiting'&&<>
+              <button type="button" className="outbox-icon-btn" aria-label="编辑待发消息" title="编辑" onClick={()=>outbox.edit(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M13.5 3.6a1.9 1.9 0 0 1 2.7 2.7L7.3 15.2l-3.7 1 1-3.7 8.9-8.9Z"/><path d="M11.6 5.5 14.3 8.2"/><path d="M12.5 16.5h4.2"/></svg>
+              </button>
+              <button type="button" className="outbox-icon-btn danger" aria-label="移出队列" title="移出队列" onClick={()=>outbox.remove(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
+              </button>
+            </>}
+            {item.state==='editing'&&<>
+              <button type="button" className="outbox-icon-btn send-now" aria-label="保存修改" title="保存（Enter）" disabled={!item.editText?.trim()} onClick={()=>resubmit(item.id,item.editText)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m4.5 10.5 3.6 3.6 7.4-8"/></svg>
+              </button>
+              <button type="button" className="outbox-icon-btn danger" aria-label="移出队列" title="移出队列" onClick={()=>outbox.remove(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
+              </button>
+            </>}
+            {item.state==='refused'&&<>
+              <button type="button" className="outbox-text-btn" disabled={!connected} onClick={()=>outbox.retry(item.id)}>{item.forceToken?'排队发送':'重试'}</button>
+              <button type="button" className="outbox-icon-btn" aria-label="编辑待发消息" title="编辑" onClick={()=>outbox.edit(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M13.5 3.6a1.9 1.9 0 0 1 2.7 2.7L7.3 15.2l-3.7 1 1-3.7 8.9-8.9Z"/><path d="M11.6 5.5 14.3 8.2"/><path d="M12.5 16.5h4.2"/></svg>
+              </button>
+              <button type="button" className="outbox-icon-btn danger" aria-label="移出队列" title="移出队列" onClick={()=>outbox.remove(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
+              </button>
+            </>}
+            {(item.state==='uncertain'||item===head&&item.state==='awaiting'&&slowHead===item.id)&&<>
+              <button type="button" className="outbox-text-btn" onClick={openTerminal}>去终端</button>
+              <button type="button" className="outbox-icon-btn danger" aria-label="已核对移出队列" title="已核对，移出队列" onClick={()=>outbox.remove(item.id)}>
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
+              </button>
+            </>}
+          </span>
+        </div>
+      })}
+      {queueWaiting&&control.hasPendingIntents&&<small className="outbox-foot" role="status">正在应用已选配置，随后发送消息…</small>}
+      {queueWaiting&&!control.hasPendingIntents&&control.failedIntents.length>0&&<small className="outbox-foot barrier-warning" role="status">配置同步未完成，已暂停自动发送　<button type="button" onClick={()=>control.retryAllFailed()}>重试配置</button><button type="button" onClick={()=>control.dismissAllIntents()}>忽略配置直接发送</button></small>}
+      {queueWaiting&&!controlBarrier&&control.queueDrainReason&&next?.queued&&control.phase!=='busy'&&<small className="outbox-foot">{control.queueDrainReason}</small>}
+      {head&&head.state!=='awaiting'&&head.state!=='received'&&slowHead===head.id&&(queueWaiting||verifyEnd)&&!controlBarrier&&control.phase!=='busy'&&!control.queueDrainReason&&<small className="outbox-foot">{control.phase==='menu'?'远端原生菜单待处理':'等待远端输入状态'}　{control.canDismissMenu&&<button type="button" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}<button type="button" onClick={()=>void control.refresh()}>重新检查</button></small>}
+      {outgoing.receipt&&<small className="outbox-foot" role="status">{outgoing.receipt}</small>}
     </section>}
     {hasDockedPrompt && <div className="composer-prompt-dock">
       {hasHookApprovals
         ? approvals!.map(item=><ConversationApprovalCard key={item.id} item={item} onRespond={onRespondApproval!} onOpenTerminal={openTerminal}/>)
-        : <TerminalPromptCard prompt={terminalPrompt!} pty={pty!} shared={control.shared} onOpenTerminal={openTerminal}/>}
+        : <TerminalPromptCard key={JSON.stringify([commandSession,terminalPrompt!.prompt.id])} {...terminalPrompt!} shared={control.shared} onOpenTerminal={openTerminal}/>}
     </div>}
     <section className="cli-composer" data-locked={!managed && !connected} aria-label="会话输入" onDragOver={e=>e.preventDefault()} onDrop={e=>{
       e.preventDefault();if(!ready.current)return;const raw=e.dataTransfer.getData('application/x-ttmux-reference')
@@ -879,7 +922,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
             e.preventDefault();acceptGhostSuggestion();return
           }
           if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();if(!e.repeat)submit(managed&&(e.ctrlKey||e.metaKey))}
-          if(!e.shiftKey&&history.current.length&&!draft.includes('\n')&&['ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();browse(e.key==='ArrowUp'?-1:1)}
         }}/></div>
       <div ref={toolbar} className={'composer-tools'+(managed?' session-control-tools':'')}>
         {managed ? <>
@@ -975,16 +1017,13 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         {remote && <button aria-expanded={showTransfers} onClick={()=>setShowTransfers(v=>!v)}>传输记录</button>}
         {remote && handoffNote(remote).note && <button disabled={!connected} onClick={()=>setDraft(s=>[s,handoffNote(remote).note].filter(Boolean).join('\n'))}>插入上次交接</button>}
         </>}
-        {managed && connected && control.phase==='busy' && !hasComposerContent ? (
+        {managed && connected && isPromptBusy && !hasComposerContent ? (
           <button className="send-command stop-command" aria-label="停止当前任务" title="停止本轮生成（发送 Esc）" disabled={interrupting || stopGuard || control.shared} onClick={()=>void interruptCurrent()}>
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
           </button>
-        ) : <>
-          {managed && connected && control.phase==='busy' && hasComposerContent && (
-            <button className="send-now-command" aria-label="立即插队发送" title={`立即插队发送（${sendNowShortcut}），直接插入当前运行中的回合`} disabled={busy || forceBlocked || control.shared} onClick={()=>submit(true)}>插队</button>
-          )}
-          <button className="send-command" aria-label="发送消息" title={managed && control.phase==='busy' ? '加入远端队列（Enter）' : '发送消息（Enter）'} disabled={(!managed && !connected) || busy || !hasComposerContent} onClick={()=>submit()}><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
-        </>}
+        ) : (
+          <button className="send-command" aria-label={managed && isPromptBusy ? '加入待发队列' : '发送消息'} title={managed && isPromptBusy ? `加入待发队列（Enter），或 ${sendNowShortcut} 立即插话` : '发送消息（Enter）'} disabled={(!managed && !connected) || busy || !hasComposerContent} onClick={()=>submit(false)}><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+        )}
       </div>
 
       {!raw && showTransfers && transferBox}
@@ -997,7 +1036,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       <button type="button" onClick={()=>control.fallback('请在终端模式核对当前会话配置',control.reportedMode)}>在终端核对</button>
     </div>}
     {managed && (()=>{
-      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(control.phase==='busy'?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:hasComposerContent?`Enter 加入远端队列 · ${sendNowShortcut} 立即插队`:'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase])))
+      const hintText=!connected?'连接恢复后可以继续输入。':control.hint || (control.hasPendingIntents?(isPromptBusy?'已预设下一轮配置，将在任务结束后自动应用。':'正在同步所选配置…'):(ghostSuggestion && ['idle','busy'].includes(control.phase)?'':control.phase==='menu'?(hasDockedPrompt?'':'请完成原生菜单操作。'):control.shared && control.phase==='idle'?sharedPeerLabel:(isPromptBusy?(hasComposerContent?`Enter 加入待发队列 · ${sendNowShortcut} 立即插话`:''):({approval:hasDockedPrompt?'':'远端正在等待审批。',busy:'',draft:'终端模式已有输入，请先在终端处理。',idle:'',unknown:''}[control.phase]))))
       const showDismissBtn=connected && !control.hint && !control.hasPendingIntents && !hasDockedPrompt && control.phase==='menu' && control.canDismissMenu
       const showDetachBtn=connected && !control.hint && !control.hasPendingIntents && !showDismissBtn && control.shared && control.canControl && control.phase==='idle'
       return <p className="session-hint" role="status">{hintText && <span className="session-hint-text" title={hintText}>{hintText}</span>}{showDismissBtn && <button type="button" className="ghost-accept-btn" onClick={()=>void control.dismissRemoteMenu()}>关闭远端菜单</button>}{showDetachBtn && <button type="button" className="ghost-accept-btn" disabled={control.pending} onClick={()=>void control.detachOtherClients()}>断开其他静默连接</button>}</p>

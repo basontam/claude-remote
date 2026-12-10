@@ -73,7 +73,8 @@ test('Mac 从已发布的对应架构 DMG 探测更新，用户同意后才下�
   const canInstall=vi.fn(async()=>true)
   const sent:Array<[string,any]>=[]
   const win={isDestroyed:()=>false,webContents:{send:(name:string,p:any)=>sent.push([name,p])}} as any
-  setupAutoUpdater(()=>win,canInstall,{arch:'arm64',quit})
+  const onProgressIcon=vi.fn()
+  setupAutoUpdater(()=>win,canInstall,{arch:'arm64',quit,onProgressIcon})
   const invoke=(k:string,...args:unknown[])=>h.handlers.get('updater:'+k)!(undefined,...args)
   try{
     expect(await invoke('check')).toEqual({status:'available',version})
@@ -86,6 +87,7 @@ test('Mac 从已发布的对应架构 DMG 探测更新，用户同意后才下�
     canInstall.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
     expect(await invoke('install')).toBe('busy')
     expect(dispose).toHaveBeenCalledOnce()
+    expect(onProgressIcon.mock.calls.flat()).toEqual([0,100,'complete'])
     canInstall.mockResolvedValueOnce(true).mockRejectedValueOnce(Error('会话保存失败'))
     await expect(invoke('install',true)).rejects.toThrow('会话保存失败')
     expect(launch).not.toHaveBeenCalled()

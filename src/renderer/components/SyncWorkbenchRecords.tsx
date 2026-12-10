@@ -35,6 +35,7 @@ export function PreviewSheet({plan,direction,pair,close,execute}:{plan:Preview;d
     <b><Icon name={down?'down':'up'}/>{down?'远端 → 本机':'本机 → 远端'}</b>
     <div className="ssroute"><small>读取</small><code>{down?pair.remote:pair.local}</code><small>写入 · {target}</small><code>{down?pair.local:pair.remote}</code></div>
     <p>{['Add','Modify','Delete',...Array.from(counts.keys()).filter(k=>!['Add','Modify','Delete'].includes(k))].map(k=>kindName(k)+' '+(counts.get(k)||0)).join('　')}　·　来源文件 {size(plannedBytes(plan.changes))}</p>
+    {!!plan.skippedSymlinks?.length && <p className="subtle">已自动跳过 {plan.skippedSymlinks.length} 个符号链接（不跨端同步）：{plan.skippedSymlinks.slice(0,5).join('、')}{plan.skippedSymlinks.length>5?' 等':''}</p>}
     {plan.bootstrap && plan.sourceCounts && <Inventory counts={plan.sourceCounts}/>}
     <Changes items={plan.changes}/>
     <details><summary>传输方式</summary><p>{plan.bootstrap?'首包传输，清单仅含纳入同步的变更。':'增量传输，完成后重新扫描并核对 Git。'}</p><small>纳入本次计划 {plan.changes.filter(c=>!c.isDir && c.kind!=='Delete').length} 个待写文件。{plan.bootstrap && !plan.sourceCounts && '此版引擎未回报源端计数。'}</small></details>

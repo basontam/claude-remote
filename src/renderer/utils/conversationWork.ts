@@ -71,7 +71,7 @@ export function groupConversationRecords(records: Event[]): GroupedConversation 
       }
       continue
     }
-    if (e.kind === 'agent' || e.kind === 'native-queue') continue
+    if (e.kind === 'agent' || e.kind === 'native-queue' || e.kind === 'shell-notice') continue
     if (e.kind === 'snapshot' || e.kind === 'net') {
       if (e.snapshotMessage) (e.kind === 'net' ? net : snapshots).set(e.snapshotMessage, e)
       continue
@@ -130,6 +130,8 @@ export interface TurnCompletionInput {
   ended: boolean
   results: Map<string, Event>
   hasLiveActivity: boolean
+  activeSubagentCount?: number
+  activeBackgroundShellCount?: number
 }
 
 export function isTurnCompleted({
@@ -139,13 +141,161 @@ export function isTurnCompleted({
   ended,
   results,
   hasLiveActivity,
+  activeSubagentCount = 0,
+  activeBackgroundShellCount = 0,
 }: TurnCompletionInput): boolean {
   if (turnIndex < totalTurns - 1) return true
   if (hasLiveActivity || !ended) return false
+  if (activeSubagentCount > 0 || activeBackgroundShellCount > 0) return false
   for (const e of turn) {
     if (e.kind === 'start' && (!e.tool || !results.has(e.tool))) return false
   }
   return true
+}
+
+export interface DisplayTaskTurn {
+  turn: Event[]
+  head: Event
+  ended: boolean
+  endTime?: string
+  endDurationMs?: number
+  /** 合并多段续写子轮时，记录最后一段续写子轮的首事件 ID，任务完成后将之前所有中间播报一并收进「工作过程」 */
+  finalPhaseStartId?: string
+}
+
+/**
+ * 将同一人类任务下因中间 end_turn（等待后台子智能体或后台 shell 回调）拆开的续写子轮合并为一个完整任务轮，
+ * 避免中间正文被提前当成“历史轮次”折叠隐藏；待最终任务与全部子任务/后台 shell 完成后再统一收拢。
+ */
+export function mergeContinuationTurns(grouped: GroupedConversation): DisplayTaskTurn[] {
+  const merged: DisplayTaskTurn[] = []
+  for (const subTurn of grouped.turns) {
+    if (!subTurn.length) continue
+    const head = subTurn[0]
+    const headLocal = parseLocalCommandEvent(head)
+    const isContinuationSubTurn =
+      head.kind !== 'user' &&
+      !headLocal &&
+      (head.kind === 'thinking' || head.kind === 'start' || head.kind === 'assistant')
+    const prev = merged.at(-1)
+    const prevHeadLocal = prev ? parseLocalCommandEvent(prev.head) : null
+    const canAttachToPrev =
+      Boolean(prev) &&
+      isContinuationSubTurn &&
+      (!prevHeadLocal || prevHeadLocal.kind === 'caveat')
+    if (canAttachToPrev && prev) {
+      prev.turn = [...prev.turn, ...subTurn]
+      prev.ended = grouped.endedTurns.has(head.id)
+      prev.finalPhaseStartId = head.id
+      const nextEndTime = grouped.endTimes.get(head.id)
+      if (nextEndTime) prev.endTime = nextEndTime
+      const nextDur = grouped.endDurations.get(head.id)
+      if (typeof nextDur === 'number' && Number.isFinite(nextDur) && nextDur > 0) {
+        prev.endDurationMs = (prev.endDurationMs ?? 0) + nextDur
+      }
+      continue
+    }
+    merged.push({
+      turn: subTurn,
+      head,
+      ended: grouped.endedTurns.has(head.id),
+      endTime: grouped.endTimes.get(head.id),
+      endDurationMs: grouped.endDurations.get(head.id),
+    })
+  }
+  return merged
+}
+
+export interface BackgroundShellItem {
+  key: string
+  taskId?: string
+  label: string
+  command: string
+  startedAt?: number
+  phase: 'running' | 'completed' | 'failed' | 'stopped'
+}
+
+/**
+ * 从主会话 .jsonl 记录中追踪后台运行中的 Bash shell（run_in_background / backgroundTaskId），
+ * 并在收到对应 <task-notification> 或 TaskStop 回执时自动退出运行态。
+ */
+export function collectBackgroundShells(records: readonly Event[]): BackgroundShellItem[] {
+  const bashStarts = new Map<string, Event>()
+  const byTool = new Map<string, BackgroundShellItem>()
+  const byTaskId = new Map<string, BackgroundShellItem>()
+  for (const ev of records) {
+    if (ev.kind === 'start' && ev.name === 'Bash' && ev.tool) {
+      bashStarts.set(ev.tool, ev)
+      if (ev.background) {
+        const startedAt = ev.time ? Date.parse(ev.time) : NaN
+        const command = (ev.text || '').replace(/\s+/g, ' ').trim()
+        const label = (ev.description || command || '后台 Shell').replace(/\s+/g, ' ').trim()
+        const item: BackgroundShellItem = {
+          key: ev.tool,
+          label,
+          command,
+          ...(Number.isFinite(startedAt) ? { startedAt } : {}),
+          phase: 'running',
+        }
+        byTool.set(ev.tool, item)
+      }
+      continue
+    }
+    if (ev.kind === 'result') {
+      if (ev.tool) {
+        const existing = byTool.get(ev.tool)
+        if (existing) {
+          if (ev.backgroundTaskId) {
+            existing.taskId = ev.backgroundTaskId
+            byTaskId.set(ev.backgroundTaskId, existing)
+          }
+          if (ev.failed) existing.phase = 'failed'
+        } else if (ev.backgroundTaskId && !ev.failed) {
+          const startEv = bashStarts.get(ev.tool)
+          const startedAt = (startEv?.time ? Date.parse(startEv.time) : NaN) || (ev.time ? Date.parse(ev.time) : NaN)
+          const command = (startEv?.text || '').replace(/\s+/g, ' ').trim()
+          const label = (startEv?.description || command || '后台 Shell').replace(/\s+/g, ' ').trim()
+          const item: BackgroundShellItem = {
+            key: ev.tool,
+            taskId: ev.backgroundTaskId,
+            label,
+            command,
+            ...(Number.isFinite(startedAt) ? { startedAt } : {}),
+            phase: 'running',
+          }
+          byTool.set(ev.tool, item)
+          byTaskId.set(ev.backgroundTaskId, item)
+        }
+      }
+      if (ev.stoppedShellTask && !ev.failed) {
+        const stopped = byTaskId.get(ev.stoppedShellTask)
+        if (stopped && stopped.phase === 'running') stopped.phase = 'stopped'
+      }
+      continue
+    }
+    if (ev.kind === 'shell-notice' && ev.shellNotice) {
+      const target =
+        (ev.shellNotice.taskId ? byTaskId.get(ev.shellNotice.taskId) : undefined) ??
+        (ev.shellNotice.key ? byTool.get(ev.shellNotice.key) : undefined)
+      if (target && target.phase === 'running') {
+        if (ev.shellNotice.phase === 'completed' || ev.shellNotice.phase === 'failed' || ev.shellNotice.phase === 'stopped') {
+          target.phase = ev.shellNotice.phase
+        }
+      }
+      continue
+    }
+    if (ev.kind === 'agent' && ev.agent?.record === 'notice') {
+      const target =
+        (ev.agent.taskId ? byTaskId.get(ev.agent.taskId) : undefined) ??
+        (ev.agent.key ? byTool.get(ev.agent.key) : undefined)
+      if (target && target.phase === 'running') {
+        if (ev.agent.phase === 'completed' || ev.agent.phase === 'failed' || ev.agent.phase === 'stopped') {
+          target.phase = ev.agent.phase
+        }
+      }
+    }
+  }
+  return Array.from(byTool.values())
 }
 
 export interface PartitionedTurnBlocks {
@@ -166,8 +316,12 @@ function endsWithFailedTool(block: TurnBlock, results: Map<string, Event>): bool
   return last?.kind === 'start' && last.tool !== undefined && results.get(last.tool)?.failed === true
 }
 
-export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Event>): PartitionedTurnBlocks {
-  if (!blocks.some(blockHasWork)) {
+export function partitionTurnBlocks(
+  blocks: TurnBlock[],
+  results: Map<string, Event>,
+  finalPhaseStartId?: string,
+): PartitionedTurnBlocks {
+  if (!blocks.some(blockHasWork) && !finalPhaseStartId) {
     return { collapsible: false, leading: blocks, process: [], final: [] }
   }
   const bodyStart = blocks.findIndex(
@@ -181,13 +335,23 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
   const leading = blocks.slice(0, bodyStart)
   const body = blocks.slice(bodyStart)
 
-  // 从末尾向前收集最终答复（连续的非空 assistant / notice 块）
+  // 从末尾向前收集最终答复（连续的非空 assistant / notice 块）；
+  // 遇到多段续写的最后子轮边界（finalPhaseStartId）或已有正式最终回复前的 thinkingSummary 时停止，
+  // 确保等待子智能体/后台任务期间的所有中间进度播报一并折入「工作过程」。
   let splitIdx = body.length
   let sawFinalAssistant = false
+  let sawNonSummaryFinal = false
   while (splitIdx > 0) {
+    if (sawFinalAssistant && finalPhaseStartId && splitIdx < body.length && blocksContainEvent([body[splitIdx]], finalPhaseStartId)) {
+      break
+    }
     const candidate = body[splitIdx - 1]
     if (candidate.type === 'event' && candidate.event.kind === 'assistant' && candidate.event.text.trim().length > 0) {
+      if (sawNonSummaryFinal && candidate.event.thinkingSummary) {
+        break
+      }
       sawFinalAssistant = true
+      if (!candidate.event.thinkingSummary) sawNonSummaryFinal = true
       splitIdx--
       continue
     }
@@ -202,7 +366,7 @@ export function partitionTurnBlocks(blocks: TurnBlock[], results: Map<string, Ev
   if (sawFinalAssistant && splitIdx > 0) {
     const process = body.slice(0, splitIdx)
     const final = body.slice(splitIdx)
-    if (process.some(blockHasWork)) {
+    if (process.some(blockHasWork) || Boolean(finalPhaseStartId)) {
       return { collapsible: true, leading, process, final }
     }
   }

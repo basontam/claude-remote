@@ -4,7 +4,7 @@ public sealed partial class BootstrapService
 {
     // 远端只在私有归档目录内处理固定文件。目录与归档均拒绝链接，串行处理断线后可能滞留的写入。
     private const string RemoteFirstPackage = """
-        import fcntl, hashlib, json, os, re, select, shutil, signal, stat, subprocess, sys
+        import fcntl, fnmatch, hashlib, json, os, re, select, shutil, signal, stat, subprocess, sys
 
         parent, ident, op, project, *args = sys.argv[1:]
         if parent not in ('/tmp', project) or not re.fullmatch('[0-9a-f]{32}', ident):
@@ -89,11 +89,49 @@ public sealed partial class BootstrapService
 
         if op == 'pack':
             budget, encoded = args
-            os.fchdir(directory(project))
+            rules = json.loads(encoded)
+            root_fd = directory(project)
+            root_dev = os.fstat(root_fd).st_dev
+            os.fchdir(root_fd)
+            os.close(root_fd)
             comp = 'pigz -p 2 -1' if shutil.which('pigz') else 'gzip -1'
+            items = []
+            pending = ['.']
+            while pending:
+                rel = pending.pop()
+                with os.scandir(rel) as scan:
+                    for child in scan:
+                        child_name = child.name
+                        if any(fnmatch.fnmatchcase(child_name, r) for r in rules):
+                            continue
+                        info = child.stat(follow_symlinks=False)
+                        child_rel = './' + child_name if rel == '.' else rel + '/' + child_name
+                        if stat.S_ISDIR(info.st_mode):
+                            if info.st_dev != root_dev:
+                                continue
+                            items.append(child_rel)
+                            pending.append(child_rel)
+                        elif stat.S_ISREG(info.st_mode):
+                            items.append(child_rel)
+            items.sort()
+            if not items:
+                items = ['.']
             with os.fdopen(open_archive(os.O_RDWR | os.O_CREAT | os.O_EXCL), 'w+b') as file:
-                bounded_tar(budget, ['--checkpoint=8192', '--checkpoint-action=echo', '-I', comp, '-cf', '-',
-                                     *('--exclude=' + rule for rule in json.loads(encoded)), '.'], stdout=file, pass_fds=(folder,))
+                proc = subprocess.Popen(
+                    ['timeout', '-k', '5s', budget + 's', 'tar', '--checkpoint=8192', '--checkpoint-action=echo',
+                     '-I', comp, '--no-recursion', '--null', '-T', '-', '-cf', '-'],
+                    stdin=subprocess.PIPE, stdout=file, pass_fds=(folder,))
+                try:
+                    for entry in items:
+                        proc.stdin.write(os.fsencode(entry) + b'\0')
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.wait() != 0:
+                    raise subprocess.CalledProcessError(proc.returncode, proc.args)
                 size = os.fstat(file.fileno()).st_size
                 file.seek(0)
                 print(size, digest(file, size))

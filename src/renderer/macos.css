@@ -18,6 +18,35 @@
 }
 [data-platform=mac] .desk-mark-wrap { width: 24px; height: 24px; }
 [data-platform=mac] .desk-mark { width: 100%; height: 100%; }
+.mac-update-slot {
+  --pill-bg: rgba(0,0,0,.035); --pill-hover: rgba(0,0,0,.06); --pill-border: rgba(0,0,0,.06);
+  --pill-track: rgba(0,0,0,.07); --pill-wash: rgba(16,185,129,.09); --pill-ready: rgba(16,185,129,.12); --pill-action: #047857;
+  padding: 0 10px 10px; flex: none; min-width: 0;
+}
+[data-theme=dark] .mac-update-slot {
+  --pill-bg: rgba(255,255,255,.05); --pill-hover: rgba(255,255,255,.09); --pill-border: rgba(255,255,255,.08);
+  --pill-track: rgba(255,255,255,.1); --pill-wash: rgba(16,185,129,.14); --pill-ready: rgba(16,185,129,.18); --pill-action: #34d399;
+}
+.mac-update-slot .mac-update-pill {
+  position: relative; display: flex; align-items: center; gap: 7px; width: 100%; height: 32px; box-sizing: border-box;
+  padding: 0 10px 0 8px; overflow: hidden; border-radius: 8px; border: 1px solid var(--pill-border);
+  background: var(--pill-bg); color: var(--desk-ink); font: 500 12px/1.3 var(--mac-font); cursor: pointer;
+}
+.mac-update-slot .mac-update-pill:hover:enabled { background: var(--pill-hover); }
+.mac-update-slot .mac-update-pill:disabled { cursor: default; opacity: 1; }
+.mac-update-slot .mac-update-pill:focus-visible { outline: 2px solid var(--desk-link); outline-offset: 1px; }
+.mac-update-slot .mac-update-pill[data-state=downloaded] { background: var(--pill-ready); border-color: rgba(16,185,129,.28); }
+.mac-update-pill img { position: relative; width: 18px; height: 18px; flex: none; }
+.mac-update-label { position: relative; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mac-update-meta { position: relative; margin-left: auto; flex: none; color: var(--pill-action); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.mac-update-pill:disabled .mac-update-meta { color: var(--desk-muted); }
+.mac-update-wash { position: absolute; inset: 0 auto 0 0; width: var(--progress); background: var(--pill-wash); }
+.mac-update-track { position: absolute; inset: auto 0 0; height: 2.5px; background: var(--pill-track); }
+.mac-update-track > span { display: block; height: 100%; width: var(--progress); background: #10b981; }
+@media (prefers-reduced-motion: no-preference) {
+  .mac-update-wash, .mac-update-track > span { transition: width .18s linear; }
+}
+[data-platform=mac] .update-confirm-notes::-webkit-scrollbar { width: 6px; height: 6px; }
 [data-platform=mac] .desk-chrome strong { font-size: 14px; font-weight: 600; }
 [data-platform=mac] .mac-connect {
   display: inline-flex; align-items: center; gap: 3px; padding: 4px 12px;

@@ -5,6 +5,7 @@ export interface KnownAgentHint {
   key:string
   childId?:string
   active?:boolean
+  shell?:boolean
 }
 
 export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHint[] {
@@ -45,15 +46,52 @@ export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHi
     const active=entry.phase==='running'||entry.phase==='queued'
     hints.push({key:entry.key,...(entry.childId?{childId:entry.childId}:{}),...(active?{active:true}:{})})
   }
+  // 同样收集尚未收到完成回执的后台 Bash shell，便于缓存恢复或重连时通过 reconcile 自愈。
+  const shellsByTool=new Map<string,{key:string;taskId?:string;running:boolean}>()
+  const shellsByTask=new Map<string,{key:string;taskId?:string;running:boolean}>()
+  for(const event of records){
+    if(event.kind==='start'&&event.name==='Bash'&&event.background&&event.tool){
+      const entry={key:event.tool,running:true}
+      shellsByTool.set(event.tool,entry)
+    }else if(event.kind==='result'){
+      if(event.tool){
+        const existing=shellsByTool.get(event.tool)
+        if(existing){
+          if(event.backgroundTaskId){existing.taskId=event.backgroundTaskId;shellsByTask.set(event.backgroundTaskId,existing)}
+          if(event.failed)existing.running=false
+        }else if(event.backgroundTaskId&&!event.failed){
+          const entry={key:event.tool,taskId:event.backgroundTaskId,running:true}
+          shellsByTool.set(event.tool,entry)
+          shellsByTask.set(event.backgroundTaskId,entry)
+        }
+      }
+      if(event.stoppedShellTask&&!event.failed){
+        const stopped=shellsByTask.get(event.stoppedShellTask)
+        if(stopped)stopped.running=false
+      }
+    }else if(event.kind==='shell-notice'&&event.shellNotice){
+      const target=(event.shellNotice.taskId?shellsByTask.get(event.shellNotice.taskId):undefined)??(event.shellNotice.key?shellsByTool.get(event.shellNotice.key):undefined)
+      if(target&&terminalAgentPhase(event.shellNotice.phase))target.running=false
+    }else if(event.kind==='agent'&&event.agent?.record==='notice'){
+      const target=(event.agent.taskId?shellsByTask.get(event.agent.taskId):undefined)??(event.agent.key?shellsByTool.get(event.agent.key):undefined)
+      if(target&&terminalAgentPhase(event.agent.phase))target.running=false
+    }
+  }
+  for(const shell of shellsByTool.values()){
+    if(shell.running){
+      hints.push({key:shell.key,...(shell.taskId?{childId:shell.taskId}:{}),active:true,shell:true})
+    }
+  }
   return hints
 }
 
 export interface ConversationTodo { content:string; status:string }
 
 export interface ConversationEvent {
-  id:string; kind:'user'|'assistant'|'thinking'|'start'|'result'|'notice'|'snapshot'|'end'|'net'|'agent'|'native-queue'; time:string; cwd:string; text:string
+  id:string; kind:'user'|'assistant'|'thinking'|'start'|'result'|'notice'|'snapshot'|'end'|'net'|'agent'|'native-queue'|'shell-notice'; time:string; cwd:string; text:string
   redacted?:boolean
   compactSummary?:boolean
+  thinkingSummary?:boolean
   todos?:ConversationTodo[]
   // 长消息以原始正文统一换行后的 UTF-8 SHA-256 代替确认用正文。
   logOffset?:number; historyText?:string; historyDigest?:string
@@ -62,8 +100,13 @@ export interface ConversationEvent {
   snapshotMessage?:string; files?:Record<string,string|null>; parent?:string; changes?:FileChange[]
   agent?:{key:string;record?:'spawn'|'link'|'update'|'notice';childId?:string;taskId?:string|null;name?:string;task?:string;
     phase:AgentPhase;activity?:string;result?:string;files?:string[]}
+  shellNotice?:{key?:string;taskId?:string;phase:AgentPhase;summary?:string}
   agentPhase?:AgentPhase
   stoppedAgentTask?:string
+  stoppedShellTask?:string
+  background?:boolean
+  description?:string
+  backgroundTaskId?:string
   tool?:string; name?:string; path?:string; before?:string; after?:string; code?:number|null; failed?:boolean; patch?:string
   usage?:{input?:number;output?:number;cacheCreate?:number;cacheRead?:number;messageId?:string}
   durationMs?:number

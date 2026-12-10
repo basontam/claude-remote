@@ -16,12 +16,12 @@ interface StoredTimeline {
 }
 
 const MEMORY_CACHE_LIMIT = 24
-const IDB_NAME = 'ttmux-conversation-cache-v2'
+const IDB_NAME = 'ttmux-conversation-cache-v4'
 const IDB_STORE = 'timelines'
 const IDB_LIMIT = 20
 const MAX_IDB_CHARS = 8_000_000
-const STORAGE_PREFIX = 'ttmux:conv-cache:v1:'
-const STORAGE_INDEX_KEY = 'ttmux:conv-cache-index:v1'
+const STORAGE_PREFIX = 'ttmux:conv-cache:v3:'
+const STORAGE_INDEX_KEY = 'ttmux:conv-cache-index:v3'
 const STORAGE_LIMIT = 10
 const MAX_STORED_CHARS = 180_000
 const memoryCache = new Map<string, ConversationTimeline>()

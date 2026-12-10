@@ -6,7 +6,7 @@ import { loadConfig } from './config'
 import { projectPath } from '../shared/remoteWorkspace'
 import {compareFiles,terminalAgentPhase,type AgentPhase,type ConversationEvent,type KnownAgentHint,type TranscriptPage} from '../shared/conversation'
 import {readHistoryPage,readLivePage} from './transcriptReader'
-import {linkAgentPage,type AgentHistory} from './agentHistory'
+import {linkAgentPage,seedKnownShell,type AgentHistory} from './agentHistory'
 
 const VALID_AGENT_ID = /^[A-Za-z0-9_-]{1,96}$/
 
@@ -22,7 +22,8 @@ function sanitizeKnownAgents(input: unknown): KnownAgentHint[] {
     const rawChild = (item as KnownAgentHint).childId
     const childId = typeof rawChild === 'string' && VALID_AGENT_ID.test(rawChild) ? rawChild : undefined
     const active = (item as KnownAgentHint).active === true
-    out.push({ key, ...(childId ? { childId } : {}), ...(active ? { active: true } : {}) })
+    const shell = (item as KnownAgentHint).shell === true
+    out.push({ key, ...(childId ? { childId } : {}), ...(active ? { active: true } : {}), ...(shell ? { shell: true } : {}) })
     if (out.length >= 64) break
   }
   return out
@@ -165,7 +166,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
     const pendingAgentSet=new Set<string>(samePrior?[...prior.agents].filter(([,id])=>!id).map(([tool])=>tool).slice(-32):[])
     if(identity&&offset>0){
       for(const known of validKnown){
-        if(!known.childId&&pendingAgentSet.size<32)pendingAgentSet.add(known.key)
+        if(!known.shell&&!known.childId&&pendingAgentSet.size<32)pendingAgentSet.add(known.key)
       }
     }
     const pendingAgents=[...pendingAgentSet]
@@ -183,8 +184,12 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
       const same=latest?.key===captureKey&&!page.reset
       const state:Capture=same?latest:{key:captureKey,offset:0,completed:new Map(),agents:new Map(),pendingAgentNotices:new Map(),pendingAgentUpdates:new Map(),agentStops:new Set(),agentPhases:new Map(),reconciledAgents:new Set(),knownSpawns:new Set()}
       if(!page.reset&&offset>0&&validKnown.length>0){
-        // 重连或冷启动命中本地缓存时，先按已知子任务补种主进程映射，避免后到的完成通知被丢弃。
+        // 重连或冷启动命中本地缓存时，先按已知子任务与后台终端补种主进程映射，避免后到的完成通知被丢弃。
         for(const known of validKnown){
+          if(known.shell){
+            seedKnownShell(state,known.key,known.childId)
+            continue
+          }
           if(!state.agents.has(known.key))state.agents.set(known.key,known.childId??'')
           else if(known.childId&&state.agents.get(known.key)==='')state.agents.set(known.key,known.childId)
           if(known.active&&!state.agentPhases.has(known.key))state.agentPhases.set(known.key,{phase:'running'})

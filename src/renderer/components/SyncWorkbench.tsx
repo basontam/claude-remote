@@ -3,6 +3,7 @@ import './SyncWorkbench.css'
 import type {SettingsDestination} from './SettingsPanel'
 import Icon from './WorkbenchIcon'
 import SidebarToggle from './SidebarToggle'
+import UpdateBar from './UpdateBar'
 import {syncStorageKey as storage} from '../utils/sessionPair'
 import {activate,blank,directions,errorText,hasSessionConversation,knownAddresses,loadSaved,mergeLegacy,pairKey,previewGate,readDetail,readHistory,saveReceipt,sessionPreviewLine,size,when} from './SyncWorkbenchData'
 import type {Address,Bookmark,Detail,Direction,EventLine,Pair,Preview,Receipt,RemoteSessionCandidate as Session} from './SyncWorkbenchData'
@@ -250,7 +251,7 @@ export default function SyncWorkbench({onResume,onResumeFailure,navigation,sideb
     {transfer && <details open><summary>同步细节</summary>{trace.current?.events.slice(-4).map((e,i)=><div key={i} className="sslog"><time>{new Date(e.at).toLocaleTimeString()}</time><span>{e.text}</span></div>)}</details>}</>
   return <div className="wb" ref={content}>{sidebarOpen ? <aside><div className="workbench-product-row">{products}</div><div className="wbnav-scroll"><div className="workspace-heading"><small>工作区</small><SidebarToggle expanded onClick={onSidebar}/></div><button className="ssworkspace" aria-label="切换工作区" disabled={submitting} onClick={()=>chooseWorkspace(true)}>
     <Icon name="server"/><b>{displayName}</b><Icon name="chev"/></button><small className="sshost">{bookmark?host:'SSH'}</small><small>同步</small>
-    {(Object.keys(labels) as Page[]).map(p=><button key={p} aria-current={page===p?'page':undefined} onClick={()=>p==='history'?openHistory():setPage(p)}><Icon name={icons[p]}/>{labels[p]}</button>)}</div><div className="workbench-settings-row"><button onClick={onSettings}><Icon name="sliders"/>设置与更新</button>{themes}</div></aside>:sidebarRail}
+    {(Object.keys(labels) as Page[]).map(p=><button key={p} aria-current={page===p?'page':undefined} onClick={()=>p==='history'?openHistory():setPage(p)}><Icon name={icons[p]}/>{labels[p]}</button>)}</div>{/Mac/.test(navigator.platform) && <UpdateBar/>}<div className="workbench-settings-row"><button onClick={onSettings}><Icon name="sliders"/>设置与更新</button>{themes}</div></aside>:sidebarRail}
     <div className="wbbody"><div className="ssbar"><span className="ss-crumb">工作区　/　<button disabled={submitting} onClick={()=>chooseWorkspace(true)}>{displayName}</button></span>
       <small>{isChecking?'正在检查连接…':previousCheck?'上次检查 · '+(diagnosis?(diagnosis.ssh?'SSH 已连接':'SSH 连接失败'):'检查未完成')+' · '+when(previousCheck.at):saved.checks[host]?'上次连接检查　'+when(saved.checks[host]):''}</small></div>
       <main className={'sswrap ss-'+page}><h1>{labels[page]}</h1>

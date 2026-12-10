@@ -21,7 +21,7 @@ try {
   if (result.status !== 0) process.stderr.write(result.stderr || String(result.error || '测试进程未正常退出'))
   process.exitCode = result.status ?? 1
   if (process.exitCode) break
-  if (remoteTest || localTest) assert.ok(fs.existsSync(path.join(temporary, `verified-${phase}.json`)), '缺少本阶段验收记录')
+  if (remoteTest || localTest || process.argv[2] === 'html-preview-electron.cjs') assert.ok(fs.existsSync(path.join(temporary, `verified-${phase}.json`)), '缺少本阶段验收记录')
   }
 } finally {
   if (remoteTest) {

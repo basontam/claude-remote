@@ -19,6 +19,7 @@ public sealed partial class BootstrapService
 
         public string Folder { get; } = Path.Combine(Path.GetFullPath(database) + ".bootstrap", $"{ws.Id:N}-{(upload ? "upload" : "download")}");
         public string Archive => Path.Combine(Folder, "archive.tar.gz");
+        public string ManifestList => Path.Combine(Folder, "entries.nul");
         private string State => Path.Combine(Folder, "archive.json");
 
         public Journal? Load()
@@ -50,6 +51,7 @@ public sealed partial class BootstrapService
         {
             CheckPaths();
             File.Delete(Archive);
+            File.Delete(ManifestList);
             File.Delete(State + ".new");
             File.Delete(State);
             if (Directory.Exists(Folder) && !Directory.EnumerateFileSystemEntries(Folder).Any())
@@ -58,7 +60,7 @@ public sealed partial class BootstrapService
 
         private void CheckPaths()
         {
-            foreach (var path in new[] { Path.GetDirectoryName(Folder)!, Folder, State, State + ".new", Archive })
+            foreach (var path in new[] { Path.GetDirectoryName(Folder)!, Folder, State, State + ".new", Archive, ManifestList })
             {
                 try
                 {
@@ -236,11 +238,30 @@ public sealed partial class BootstrapService
             Report(progress, BootstrapPhase.Packing, $"正在生成完整首包，阶段预算 {budget.TotalMinutes:N0} 分钟…");
             if (upload)
             {
-                var pack = await RunFirstPackageStageAsync(_runner.RunAsync(tar,
-                    new[] { "-czf", cache.Archive }.Concat(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)
-                        .Select(rule => "--exclude=" + rule)).Concat(["-C", ws.LocalPath, "."]).ToArray(),
-                    budget, ct: ct), BootstrapPhase.Packing, "本机打包", progress, ct, () => FileBytes(cache.Archive)).ConfigureAwait(false);
-                if (!pack.Success) throw new IOException("本地首包打包失败：" + pack.Combined);
+                // 仅按已校验的非符号链接清单打包，彻底避免符号链接落入首包归档或引发跨平台解压失败。
+                var entriesList = source.Keys.OrderBy(p => p, StringComparer.Ordinal).Select(p => "./" + p).ToArray();
+                await using (var listFile = new FileStream(cache.ManifestList, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    var items = entriesList.Length > 0 ? entriesList : ["."];
+                    foreach (var entryPath in items)
+                    {
+                        var encoded = System.Text.Encoding.UTF8.GetBytes(entryPath);
+                        await listFile.WriteAsync(encoded, ct).ConfigureAwait(false);
+                        listFile.WriteByte(0);
+                    }
+                    await listFile.FlushAsync(ct).ConfigureAwait(false);
+                }
+                try
+                {
+                    var pack = await RunFirstPackageStageAsync(_runner.RunAsync(tar,
+                        ["-czf", cache.Archive, "-C", ws.LocalPath, "--no-recursion", "--null", "-T", cache.ManifestList],
+                        budget, ct: ct), BootstrapPhase.Packing, "本机打包", progress, ct, () => FileBytes(cache.Archive)).ConfigureAwait(false);
+                    if (!pack.Success) throw new IOException("本地首包打包失败：" + pack.Combined);
+                }
+                finally
+                {
+                    try { File.Delete(cache.ManifestList); } catch { }
+                }
                 state = state with { Size = FileBytes(cache.Archive), Hash = await ArchiveHashAsync(cache.Archive, null, ct).ConfigureAwait(false) };
             }
             else
