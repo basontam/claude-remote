@@ -105,7 +105,7 @@ export function Runtime({host,id,remember,visible,back,versionRequest}:{host:str
     {version && <>{version.busy && <p>远端仍有活跃进程，请等待任务结束。</p>}{version.guardMessage && <p>{version.guardMessage}</p>}
       {version.protected && <p>已确认协议 2 重建保护。</p>}
       {!ongoing && <button disabled={checking||pending||version.busy||!version.protected||version.status==='current'||(current?.status==='updated' && current.result?.to_version===version.to_version)} onClick={()=>setConfirm(true)}>{version.status==='current'?'已是最新版本':'升级 Claude Code'}</button>}{checkedAt && <small className="sschecked">最近检查　{checkedAt}</small>}</>}
-    {confirm && version && <Sheet title="升级远端 Claude Code？" close={()=>setConfirm(false)} footer={<><button onClick={()=>setConfirm(false)}>取消</button><button className="ssprimary" onClick={start}>确认升级</button></>}>
+    {confirm && version && <Sheet title="升级远端 Claude Code？" close={()=>setConfirm(false)} footer={<span className="dialog-action-group"><button onClick={()=>setConfirm(false)}>取消</button><button className="ssprimary" onClick={start}>确认升级</button></span>}>
       <b>{host}　{version.from_version} → {version.to_version}</b><p>将检查活动任务、备份持久化目录并重建远端容器。重建期间 Claude 终端可能短暂中断。</p></Sheet>}
   </section>
 }

@@ -656,16 +656,16 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
     </ul>}
     {confirming&&<div className="chat-recovery-confirm">
       <p>确认向远端残留进程{pids.length?`（PID ${pids.join(', ')}）`:''}发送优雅退出信号（SIGTERM）并重新接回？请先确认其他终端没有正在执行写入的任务。</p>
-      <div className="chat-recovery-actions">
-        <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runReclaim()}>{busy==='reclaim'?'正在结束并接管…':'确认结束并接管'}</button>
+      <div className="chat-recovery-actions"><span className="dialog-action-group">
         <button type="button" disabled={busy!==null} onClick={()=>setConfirmedPid(null)}>取消</button>
+        <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runReclaim()}>{busy==='reclaim'?'正在结束并接管…':'确认结束并接管'}</button></span>
       </div>
     </div>}
     {confirmResolve&&conflictPlan&&<div className="chat-recovery-confirm">
       <p>确认{conflictPlan.label}（将向 PID {conflictPlan.terminatePids.join(', ')} 发送优雅退出信号 SIGTERM）？</p>
-      <div className="chat-recovery-actions">
-        <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runResolve()}>{busy==='resolve'?'正在清理并接回…':'确认清理并接回'}</button>
+      <div className="chat-recovery-actions"><span className="dialog-action-group">
         <button type="button" disabled={busy!==null} onClick={()=>setConfirmResolve(false)}>取消</button>
+        <button type="button" className="danger" disabled={busy!==null} onClick={()=>void runResolve()}>{busy==='resolve'?'正在清理并接回…':'确认清理并接回'}</button></span>
       </div>
     </div>}
     {!confirming&&!confirmResolve&&<div className="chat-recovery-actions">

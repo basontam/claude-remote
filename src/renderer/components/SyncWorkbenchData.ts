@@ -52,6 +52,13 @@ export type ConnectionCheck = {at:string; result?:Diagnosis; error?:string}
 export const diagnosisKey=(host:string,remote:string)=>JSON.stringify([host,remote.replace(/\/+$/,'')])
 export type Saved = {host:string; selected:Record<string,string>; pairs:Record<string,Pair>; jobs:Record<string,string>;
   checks:Record<string,string>; diagnoses?:Record<string,ConnectionCheck>; history:Receipt[]; workspaces:Bookmark[]; activeWorkspaceId?:string}
+export function normalizedDirectoryPair(pair: Pair): Pair {
+  const local = pair.local.trim(), remote = pair.remote.trim()
+  const localAbsolute = /Mac/.test(navigator.platform) ? local.startsWith('/') : /^(?:[a-z]:[\\/]|\\\\[^\\]+\\)/i.test(local)
+  if (!localAbsolute || !remote.startsWith('/') || remote.split('/').includes('..') || /[\x00-\x1f]/.test(local + remote))
+    throw Error('请输入完整的本地和远端绝对路径')
+  return { local, remote }
+}
 export const blank = {local:'',remote:''}
 export const directions = {upload:'上传',download:'下载',compare:'双端比对'}
 export const modes = {download:'自动下载',realtime:'双向实时',paused:'暂停'}

@@ -468,7 +468,8 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
                 <div className="settings-remote-browser">
                   <div className="settings-remote-browser-head">
                     <code title={remoteFolder.path}>{formatRemoteDisplay(remoteFolder.path)}</code>
-                    <div className="settings-workspace-btns">
+                    <div className="settings-workspace-btns"><span className="dialog-action-group">
+                      <button type="button" onClick={() => setRemoteFolder(null)}>取消</button>
                       <button
                         type="button"
                         disabled={browsingRemote}
@@ -484,8 +485,7 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
                         }}
                       >
                         选定此目录
-                      </button>
-                      <button type="button" onClick={() => setRemoteFolder(null)}>取消</button>
+                      </button></span>
                     </div>
                   </div>
                   <div className="settings-remote-browser-list">
@@ -580,8 +580,8 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
         </fieldset>}
         <footer className="settings-actions">
           {error && <span role="alert">{error}</span>}
-          <button type="button" disabled={saving} onClick={onClose}>取消</button>
-          <button ref={saveRef} type="button" disabled={!initial} aria-disabled={!initial || saving} onClick={save}>{saving ? '正在保存…' : '保存'}</button>
+          <span className="dialog-action-group"><button type="button" disabled={saving} onClick={onClose}>取消</button>
+          <button ref={saveRef} type="button" disabled={!initial} aria-disabled={!initial || saving} onClick={save}>{saving ? '正在保存…' : '保存'}</button></span>
         </footer>
       </main>
   </dialog>

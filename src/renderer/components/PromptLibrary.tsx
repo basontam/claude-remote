@@ -130,9 +130,9 @@ export default function PromptLibrary({ onInject }: Props) {
           </div>
           <textarea value={newContent} onChange={e => setNewContent(e.target.value)} placeholder="提示词内容（可使用 {{cwd}} 和 {{file}}）" aria-label="提示词内容"
             className="w-full bg-term-bg text-xs text-text-secondary px-2 py-1 rounded border border-border-subtle outline-none resize-none h-20 font-mono focus:border-accent" />
-          <div className="flex justify-end gap-1">
+          <div className="flex justify-end gap-1"><span className="dialog-action-group">
             <button onClick={() => setShowAdd(false)} className="text-xs text-text-muted px-2 py-0.5 rounded hover:bg-surface-hover">取消</button>
-            <button onClick={addPrompt} className="text-xs text-white bg-accent px-2 py-0.5 rounded hover:opacity-90">保存</button>
+            <button onClick={addPrompt} className="text-xs text-white bg-accent px-2 py-0.5 rounded hover:opacity-90">保存</button></span>
           </div>
         </div>
       )}
@@ -163,7 +163,7 @@ export default function PromptLibrary({ onInject }: Props) {
         <textarea aria-label="粘贴提示词 JSON" placeholder="粘贴提示词 JSON" value={importText}
           onChange={event => setImportText(event.target.value)}
           className="w-full rounded p-2 bg-term-bg text-sm border border-border-subtle" />
-        <div className="flex justify-end gap-3 text-xs">
+        <div className="flex justify-end gap-3 text-xs"><span className="dialog-action-group">
           <button onClick={() => setImportText(null)}>取消</button>
           <button disabled={!importText.trim()} onClick={async () => {
             try {
@@ -179,7 +179,7 @@ export default function PromptLibrary({ onInject }: Props) {
             } catch {
               flash('无法导入提示词 JSON')
             }
-          }}>确认导入</button>
+          }}>确认导入</button></span>
         </div>
       </div>}
 
@@ -197,9 +197,9 @@ export default function PromptLibrary({ onInject }: Props) {
             </div>
             <textarea value={editing.content} onChange={e => setEditing({ ...editing, content: e.target.value })}
               className="flex-1 bg-surface text-xs text-text-secondary p-2 rounded border border-border-subtle outline-none resize-none min-h-[100px] font-mono" />
-            <div className="flex justify-end gap-1 mt-2">
+            <div className="flex justify-end gap-1 mt-2"><span className="dialog-action-group">
               <button onClick={() => setEditing(null)} className="text-xs text-text-muted px-2 py-0.5 rounded hover:bg-surface-hover">取消</button>
-              <button onClick={saveEdit} className="text-xs text-white bg-accent px-2 py-0.5 rounded hover:opacity-90">保存</button>
+              <button onClick={saveEdit} className="text-xs text-white bg-accent px-2 py-0.5 rounded hover:opacity-90">保存</button></span>
             </div>
           </div>
         </div>

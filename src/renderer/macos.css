@@ -103,3 +103,52 @@
 [data-platform=mac][data-fullscreen=true] .desk-chrome {
   padding-left: 18px;
 }
+
+/* Dialog actions share the width of their longest label within each group. */
+.dialog-action-group { display: inline-flex; gap: 8px; }
+[data-platform=mac] .dialog-action-group {
+  display: inline-grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(80px, 1fr);
+  align-items: center;
+  justify-content: end;
+  gap: 8px;
+  width: max-content;
+  max-width: 100%;
+}
+[data-platform=mac] .dialog-action-group > button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0 12px;
+  border: 1px solid var(--desk-line);
+  border-radius: 7px;
+  background: var(--desk-plane);
+  color: var(--desk-ink);
+  font: 500 13px/1 var(--mac-font);
+  white-space: nowrap;
+}
+[data-platform=mac] .dialog-action-group > button:enabled:hover { background: var(--desk-field); }
+[data-platform=mac] .dialog-action-group > button:last-child:not(:only-child) {
+  background: var(--desk-ink);
+  border-color: transparent;
+  color: var(--desk-plane);
+}
+[data-platform=mac] .dialog-action-group > button:last-child:is(.danger,[data-high=true]) { background: #b4232d; color: white; }
+[data-platform=mac] .dialog-action-group > button:last-child:not(:only-child):enabled:hover { filter: brightness(.88); }
+[data-platform=mac] .dialog-action-group > button:focus-visible { outline: 2px solid var(--desk-link); outline-offset: 2px; }
+[data-platform=mac] .dialog-action-group > button:is(:disabled,[aria-disabled=true]) { opacity: .5; cursor: default; }
+
+@media (max-width: 440px) {
+  [data-platform=mac] .new-workspace-dialog[data-choosing=true] .dialog-action-group {
+    width: 100%;
+    grid-auto-flow: row;
+    grid-template-columns: 1fr;
+  }
+}

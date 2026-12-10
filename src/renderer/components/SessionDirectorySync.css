@@ -1,0 +1,30 @@
+.directory-sync-slot:empty { display:none; }
+.terminal-actions .directory-sync-trigger { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
+.directory-sync-trigger[aria-expanded=true], .directory-sync-trigger:hover { background:var(--desk-field); }
+[data-platform=mac] .directory-sync-panel.wb { position:fixed; z-index:90; display:block; width:min(390px,calc(100vw - 16px)); border:1px solid var(--desk-line); border-radius:11px; background:var(--desk-plane); color:var(--desk-ink); box-shadow:var(--desk-shadow); outline:none; }
+.directory-sync-panel::before { content:''; position:absolute; left:var(--tip); top:-6px; width:11px; height:11px; border:solid var(--desk-line); border-width:1px 0 0 1px; background:var(--desk-plane); transform:translateX(-50%) rotate(45deg); }
+.directory-sync-content { position:relative; padding:15px; max-height:min(75vh,650px); overflow:auto; overflow-wrap:anywhere; }
+.directory-sync-content header { margin:0 0 12px; }
+.directory-sync-content dl { display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:baseline; gap:7px 12px; margin:0 0 12px; }
+.directory-sync-content dd { margin:0; background:var(--desk-field); border-radius:5px; padding:3px 8px; }
+.directory-sync-content small { color:var(--desk-muted); }
+.directory-sync-panel.wb .directory-sync-row { width:100%; display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:9px; padding:9px 4px; border:0; border-top:1px solid var(--desk-line); border-radius:0; text-align:left; background:transparent; }
+.directory-sync-row .wbicon { margin:0; }
+.directory-sync-row small,.directory-sync-row b { display:block; }
+.directory-sync-panel.wb .directory-sync-record { display:block; margin:6px 0 0 auto; border:0; font-size:12px; }
+.directory-sync-panel progress::-webkit-progress-value { background:var(--desk-link); }
+[data-platform=mac] :is(.directory-sync-content,.wb .sssheetbody) :is(code,dd,.sslog,.ssfile) { font-family:ui-monospace,Menlo,"PingFang SC","Hiragino Sans GB",monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+.terminal-actions:has(.directory-sync-trigger) { justify-self:stretch; }
+.directory-sync-slot:has(.directory-sync-trigger) { margin-inline-end:auto; }
+@container (max-width:740px) {
+  .terminal-command:has(.directory-sync-trigger) .terminal-actions button:not(.directory-sync-trigger) span { display:none; }
+}
+@container (max-width:540px) {
+  .terminal-command:has(.directory-sync-trigger) { height:auto; padding-block:5px; row-gap:4px; }
+  .terminal-command:has(.directory-sync-trigger) #chat-toolbar-slot:not(:empty) { grid-column:1/-1; grid-row:2; justify-self:center; }
+  .terminal-command:has(.directory-sync-trigger) .terminal-actions { grid-column:2/-1; justify-self:end; }
+  .terminal-actions .directory-sync-trigger span { display:inline; }
+}
+.directory-sync-ring { width:14px; height:14px; fill:none; stroke:var(--desk-line); stroke-width:2.5; }
+.directory-sync-ring circle+circle { stroke:var(--desk-link); }
+[data-platform=mac] .directory-sync-panel .dialog-action-group .directory-sync-cancel { color:light-dark(#ae2c35,#ff9a9f); }

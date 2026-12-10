@@ -41,7 +41,7 @@ export default function ClientUpdateCard() {
     </div>
     <div className="client-update-footer">
       <span>{autoCheck ? `上次自动检查：${checkedAt}${autoCheck.failed ? '（失败）' : ''}` : '等待首次自动检查'}</span>
-      <div className="settings-control client-update-actions">
+      <div className="settings-control client-update-actions dialog-action-group">
         <button type="button" disabled={checking || busy || ready} onClick={check}>{checking ? '检查中…' : '检查更新'}</button>
         {hasAction && <button type="button" className="update-primary" disabled={checking}
           onClick={() => {

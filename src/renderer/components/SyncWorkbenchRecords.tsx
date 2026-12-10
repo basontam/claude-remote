@@ -3,9 +3,10 @@ import Icon from './WorkbenchIcon'
 import {directoryKey,directions,duration,errorText,kindName,plannedBytes,previewGate,size,when} from './SyncWorkbenchData'
 import type {Address,BackgroundEvent,Change,Detail,Direction,Preview,Receipt,Saved,SourceCounts} from './SyncWorkbenchData'
 
-export function Sheet({title,close,children,footer,alert=false}:{title:string;close:()=>void;children:React.ReactNode;footer?:React.ReactNode;alert?:boolean}){
+export function Sheet({title,close,children,footer,alert=false,inline=false}:{inline?:boolean;title:string;close:()=>void;children:React.ReactNode;footer?:React.ReactNode;alert?:boolean}){
   const ref=useRef<HTMLDialogElement>(null)
-  useEffect(()=>{const d=ref.current!;d.showModal();return ()=>d.close()},[])
+  useEffect(()=>{const d=ref.current;if(!d)return;d.showModal();return ()=>d.close()},[inline])
+  if(inline)return <section aria-label={title}><h3>{title}</h3>{children}<footer>{footer}</footer></section>
   return <dialog ref={ref} className="wbsheet" aria-label={title} role={alert?'alertdialog':'dialog'} onCancel={e=>{e.preventDefault();close()}}>
     <header><h2>{title}</h2><button className="ssicon" aria-label="关闭窗口" onClick={close}><Icon name="close"/></button></header>
     <div className="sssheetbody">{children}</div>{footer && <footer>{footer}</footer>}
@@ -26,12 +27,12 @@ function Inventory({counts}:{counts:SourceCounts}){
   </div>
 }
 
-export function PreviewSheet({plan,direction,pair,close,execute}:{plan:Preview;direction:Direction;pair:Address;close:()=>void;execute:(del:boolean,overwrite:boolean)=>void}){
+export function PreviewSheet({plan,direction,pair,close,execute,inline}:{inline?:boolean;plan:Preview;direction:Direction;pair:Address;close:()=>void;execute:(del:boolean,overwrite:boolean)=>void}){
   const [del,setDel]=useState(false),[overwrite,setOverwrite]=useState(false)
   const gate=previewGate(plan,del,overwrite),down=direction==='download',target=down?'本机':'远端'
   const counts=new Map<string,number>()
   plan.changes.forEach(c=>counts.set(c.kind,(counts.get(c.kind)||0)+1))
-  return <Sheet title={directions[direction]+'预览'} close={close} footer={<><button onClick={close}>取消</button><button className="ssprimary" disabled={!gate.canExecute} onClick={()=>execute(del,overwrite)}>同步并验证</button></>}>
+  return <Sheet inline={inline} title={directions[direction]+'预览'} close={close} footer={<span className="dialog-action-group"><button onClick={close}>取消</button><button className="ssprimary" disabled={!gate.canExecute} onClick={()=>execute(del,overwrite)}>同步并验证</button></span>}>
     <b><Icon name={down?'down':'up'}/>{down?'远端 → 本机':'本机 → 远端'}</b>
     <div className="ssroute"><small>读取</small><code>{down?pair.remote:pair.local}</code><small>写入 · {target}</small><code>{down?pair.local:pair.remote}</code></div>
     <p>{['Add','Modify','Delete',...Array.from(counts.keys()).filter(k=>!['Add','Modify','Delete'].includes(k))].map(k=>kindName(k)+' '+(counts.get(k)||0)).join('　')}　·　来源文件 {size(plannedBytes(plan.changes))}</p>
@@ -47,8 +48,8 @@ export function PreviewSheet({plan,direction,pair,close,execute}:{plan:Preview;d
   </Sheet>
 }
 
-export function RecordSheet({row,detail,close}:{row:Receipt;detail?:Detail;close:()=>void}){
-  return <Sheet title={(row.direction?directions[row.direction]:'同步')+'记录'} close={close} footer={<button onClick={close}>关闭</button>}>
+export function RecordSheet({row,detail,close,inline}:{inline?:boolean;row:Receipt;detail?:Detail;close:()=>void}){
+  return <Sheet inline={inline} title={(row.direction?directions[row.direction]:'同步')+'记录'} close={close} footer={<button onClick={close}>关闭</button>}>
     <strong>{row.title || row.workspace || row.host}</strong><p>{when(row.at)}　{row.result}</p>
     <div className="ssroute"><small>工作区 · SSH</small><span>{[row.workspace,row.host].filter(Boolean).join(' · ')}</span>
       {row.session && <><small>Session ID</small><code>{row.session}</code></>}

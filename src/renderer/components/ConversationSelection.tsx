@@ -114,8 +114,8 @@ export default function ConversationSelection({pane,reader,visible,readOnly,term
         onChange={e=>save(key,{...draft,question:e.target.value,reason:''})}/>
       {(blocked||draft.reason)&&<div className="chat-side-status" role="status"><span>{blocked||draft.reason}</span>
         <button type="button" onClick={terminal}>切换到终端模式</button></div>}
-      <footer><button type="button" disabled={draft.pending} onClick={()=>{save(key);setOpen(false)}}>放弃草稿</button>
-        <button type="submit" disabled={!!blocked||draft.pending||!draft.question.trim()}>{draft.pending?'等待回执…':'发送侧问'}</button></footer>
+      <footer><span className="dialog-action-group"><button type="button" disabled={draft.pending} onClick={()=>{save(key);setOpen(false)}}>放弃草稿</button>
+        <button type="submit" disabled={!!blocked||draft.pending||!draft.question.trim()}>{draft.pending?'等待回执…':'发送侧问'}</button></span></footer>
     </form>}
     {draft&&!editing&&!readOnly&&<button className="chat-side-resume" type="button" onClick={()=>setOpen(true)}>继续侧问</button>}
   </>

@@ -23,6 +23,6 @@ export default function CaptureRegion({image,finish}:{image:string;finish:(rect:
     <section><header><b>截图</b><span>拖动选择区域，或使用整张截图</span></header>
     <div className="capture-preview" onPointerDown={e=>{start.current=point(e);setSelection(null);e.currentTarget.setPointerCapture(e.pointerId)}} onPointerMove={e=>{const a=start.current;if(!a)return;const b=point(e);setSelection({x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),width:Math.abs(a.x-b.x),height:Math.abs(a.y-b.y)})}} onPointerUp={()=>{start.current=null}}>
       <img ref={picture} src={image} alt="当前显示器截图" draggable={false}/>{selection && <i style={{left:selection.x*100+'%',top:selection.y*100+'%',width:selection.width*100+'%',height:selection.height*100+'%'}}/>}
-    </div><footer><button autoFocus onClick={()=>finish(null)}>取消</button><button onClick={accept}>{selection?'使用选区':'使用整张截图'}</button></footer></section>
+    </div><footer><span className="dialog-action-group"><button autoFocus onClick={()=>finish(null)}>取消</button><button onClick={accept}>{selection?'使用选区':'使用整张截图'}</button></span></footer></section>
   </div>,document.body)
 }

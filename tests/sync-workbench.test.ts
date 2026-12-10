@@ -1,3 +1,6 @@
+import {createElement} from 'react'
+import {renderToStaticMarkup} from 'react-dom/server'
+import {PreviewSheet,RecordSheet} from '../src/renderer/components/SyncWorkbenchRecords'
 import {describe,expect,it} from 'vitest'
 import {activate,blank,hasSessionConversation,loadSaved,mergeLegacy,pairKey,plannedBytes,previewGate,sessionPreviewLine,sessionSubtitle} from '../src/renderer/components/SyncWorkbenchData'
 import type {Preview,RemoteSessionCandidate} from '../src/renderer/components/SyncWorkbenchData'
@@ -65,3 +68,23 @@ describe('远端会话对话过滤与副标题展示',()=>{
   })
 })
 
+
+describe('会话顶部目录同步详情',()=>{
+  it.each(['upload','download'] as const)('保留 %s 的中文路径、组合字符和事件文字',direction=>{
+    const pair={host:'test',session:'session-a',local:'/本地/项目 A',remote:'/远端/资料 B'}
+    const path='报告/核对 e\u0301 📁.txt'
+    const changes=[{kind:'Modify',path,sourceBytes:101}]
+    const preview=renderToStaticMarkup(createElement(PreviewSheet,{inline:true,direction,pair,
+      plan:{...plan,changes,needsOverwrite:[path]},close:()=>{},execute:()=>{}}))
+    const message='已校验 变更 📁'
+    const receipt=renderToStaticMarkup(createElement(RecordSheet,{inline:true,
+      row:{...pair,at:'2026-01-01T00:00:00Z',direction,message,result:'成功'},
+      detail:{changes,conflicts:[path],events:[{at:'2026-01-01T00:00:00Z',text:message}]},close:()=>{}}))
+    for(const view of [preview,receipt]){
+      for(const literal of [path,pair.local,pair.remote])expect(view).toContain(literal)
+      expect(view).not.toContain('�')
+    }
+    expect(receipt).toContain(message)
+    expect(preview).toContain('disabled')
+  })
+})

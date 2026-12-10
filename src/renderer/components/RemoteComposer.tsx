@@ -771,13 +771,13 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         <b>确认执行 <code>{pendingGuard.command}</code></b>
         <span>{pendingGuard.message}</span>
       </div>
-      <div className="command-guard-actions">
+      <div className="command-guard-actions"><span className="dialog-action-group">
+        <button type="button" onClick={()=>{setPendingGuard(null);requestAnimationFrame(()=>input.current?.focus())}}>取消</button>
         <button type="button" className="danger" onClick={()=>{
           const g=pendingGuard
           setPendingGuard(null)
           sendDirectSlashCommand(g.text,g.command,'guarded',{prevDraft:g.prevDraft,prevAttachments:g.prevAttachments,prevSkills:g.prevSkills})
-        }}>{exitsSession(pendingGuard.command)?'确认退出远端会话':'确认发送并去终端'}</button>
-        <button type="button" onClick={()=>{setPendingGuard(null);requestAnimationFrame(()=>input.current?.focus())}}>取消</button>
+        }}>{exitsSession(pendingGuard.command)?'确认退出远端会话':'确认发送并去终端'}</button></span>
       </div>
     </div>}
     {!raw && terminalDraft?.draftText && <div className="terminal-draft-banner" role="status">
@@ -944,10 +944,10 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
             {popup==='mode' && (confirmHighRisk ? <>
               <p>切换到「完全访问」模式？</p>
               <p>容器内的工具操作将跳过常规审批。同一会话的其他设备也会看到变更。</p>
-              <button onClick={()=>setConfirmHighRisk(false)}>取消</button>
+              <span className="dialog-action-group"><button onClick={()=>setConfirmHighRisk(false)}>取消</button>
               <button data-high="true" disabled={!canPickMode} onClick={()=>{
                 if(control.selectMode('bypassPermissions',true)){setConfirmHighRisk(false);setPopup('');requestAnimationFrame(()=>trigger.current?.focus())}
-              }}>确认启用完全访问</button>
+              }}>确认启用完全访问</button></span>
             </> : <>
               {modeOptions.map(option=>{
                 const active=samePermissionMode(option,mode)

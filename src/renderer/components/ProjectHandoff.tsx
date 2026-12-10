@@ -69,11 +69,11 @@ export default function ProjectHandoff({ remote, paneId, connected }: { remote: 
           <p className="handoff-summary" tabIndex={0}>{note}</p>
           {!connected && <p className="text-text-muted text-sm">接回会话后可插入草稿。</p>}
         </>}
-        <div className="handoff-actions handoff-dialog-actions">
+        <div className="handoff-actions handoff-dialog-actions"><span className="dialog-action-group">
           <button onClick={() => dialog.current?.close()}>{editing ? '取消' : '关闭'}</button>
           {editing
             ? <button className="handoff-primary" onClick={save}>保存交接</button>
-            : <button className="handoff-primary" disabled={!connected} onClick={insert}>插入会话草稿</button>}
+            : <button className="handoff-primary" disabled={!connected} onClick={insert}>插入会话草稿</button>}</span>
         </div>
       </div>
     </dialog>}

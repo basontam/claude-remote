@@ -168,9 +168,9 @@ export default function MemoryPanel({ cwd }: Props) {
                 aria-label="记忆内容" placeholder="输入记忆内容…"
                 className="w-full bg-term-bg text-sm text-text-primary px-2 py-1 rounded border border-border-subtle outline-none resize-none h-14 focus:border-accent"
               />
-              <div className="flex justify-end gap-1">
+              <div className="flex justify-end gap-1"><span className="dialog-action-group">
                 <button onClick={() => setShowAdd(false)} className="text-xs text-text-muted px-2 py-1 rounded hover:bg-surface-hover">取消</button>
-                <button onClick={addMemory} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button>
+                <button onClick={addMemory} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button></span>
               </div>
             </div>
           )}
@@ -204,9 +204,9 @@ export default function MemoryPanel({ cwd }: Props) {
                   onChange={e => setEditing({ ...editing, content: e.target.value })}
                   className="flex-1 bg-surface text-sm text-text-primary p-2 rounded border border-border-subtle outline-none resize-none min-h-[80px]"
                 />
-                <div className="flex justify-end gap-1 mt-2">
+                <div className="flex justify-end gap-1 mt-2"><span className="dialog-action-group">
                   <button onClick={() => setEditing(null)} className="text-xs text-text-muted px-2 py-1 rounded hover:bg-surface-hover">取消</button>
-                  <button onClick={saveEdit} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button>
+                  <button onClick={saveEdit} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button></span>
                 </div>
               </div>
             </div>
@@ -243,9 +243,9 @@ export default function MemoryPanel({ cwd }: Props) {
             <div className="flex-1 flex flex-col overflow-hidden">
               <div className="flex items-center justify-between px-3 py-1 bg-surface border-b border-border-subtle">
                 <span className="text-xs text-text-secondary">正在编辑</span>
-                <div className="flex gap-1">
+                <div className="flex gap-1"><span className="dialog-action-group">
                   <button onClick={() => setClaudeMdEditing(false)} className="text-xs text-text-muted px-2 py-1 rounded hover:bg-surface-hover">取消</button>
-                  <button onClick={saveClaudeMd} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button>
+                  <button onClick={saveClaudeMd} className="text-xs text-white bg-accent px-2 py-1 rounded hover:opacity-90">保存</button></span>
                 </div>
               </div>
               <textarea aria-label="编辑指令文件" value={claudeMdContent} onChange={e => setClaudeMdContent(e.target.value)}

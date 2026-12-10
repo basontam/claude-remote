@@ -88,9 +88,9 @@ export default function UpdateConfirmDialog({
           </div>
         </div>
 
-        <footer className="handoff-actions handoff-dialog-actions">
+        <footer className="handoff-actions handoff-dialog-actions"><span className="dialog-action-group">
           <button type="button" onClick={onCancel}>暂不更新</button>
-          <button type="button" className="handoff-primary" autoFocus onClick={onConfirm}>确定更新</button>
+          <button type="button" className="handoff-primary" autoFocus onClick={onConfirm}>确定更新</button></span>
         </footer>
       </div>
     </dialog>

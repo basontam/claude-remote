@@ -1,0 +1,22 @@
+.optional-directory-binding { border-top: 1px solid var(--desk-line); padding-top: 12px; }
+.directory-binding-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-weight: 550; }
+.directory-binding-toggle input { appearance: none; width: 30px; height: 18px; border-radius: 12px; background: var(--desk-muted); cursor: pointer; padding: 2px; }
+.directory-binding-toggle input:checked { background: var(--desk-link); }
+.directory-binding-toggle input::before { content: ''; display: block; width: 14px; height: 14px; border-radius: 50%; background: white; }
+.directory-binding-toggle input:checked::before { transform: translateX(12px); }
+.directory-binding-toggle + .directory-pair-fields { margin-top: 12px; }
+.directory-pair-fields { display: grid; grid-template-columns: max-content minmax(0,1fr) max-content; align-items: center; gap: 8px; }
+.directory-pair-fields > label { white-space: nowrap; }
+.directory-pair-fields > input, .directory-pair-fields > button { box-sizing: border-box; height: 32px; min-width: 0; padding: 0 9px; border: 1px solid var(--desk-line); border-radius: 7px; color: var(--desk-ink); background: var(--desk-plane); font: inherit; }
+.directory-pair-fields > button { white-space: nowrap; min-width: 80px; }
+.directory-picker { width: min(510px, calc(100vw - 24px)); max-height: 80vh; padding: 16px; border: 1px solid var(--desk-line); border-radius: 12px; color: var(--desk-ink); background: var(--desk-plane); box-shadow: var(--desk-shadow); }
+.directory-picker::backdrop { background: #0004; }
+.directory-picker[open] { display: flex; flex-direction: column; gap: 10px; }
+.directory-picker > p { overflow-wrap: anywhere; }
+.directory-picker .directory-children { display: grid; overflow-y: auto; min-height: 0; }
+.directory-picker .directory-children button { text-align: left; overflow-wrap: anywhere; padding: 5px 8px; }
+.directory-picker button:hover:enabled, .directory-pair-fields button:hover:enabled { background: var(--desk-field); }
+.directory-picker footer { display: flex; justify-content: flex-end; }
+.optional-directory-binding :focus-visible, .directory-pair-fields :focus-visible, .directory-picker :focus-visible { outline: 2px solid var(--desk-link); outline-offset: -2px; }
+.remote-session-popover[data-binding=true], .new-workspace-dialog[data-binding=true], .new-workspace-dialog[data-choosing=true] { width: min(560px, calc(100vw - 20px)); }
+.new-workspace-dialog { max-height: calc(100vh - 20px); overflow-y: auto; }
