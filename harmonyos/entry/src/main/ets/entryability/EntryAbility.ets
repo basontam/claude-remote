@@ -4,6 +4,7 @@ import { appLog } from '../services/AppLog';
 import { backgroundKeepAlive } from '../services/BackgroundKeepAlive';
 import { liveViewActivity } from '../services/LiveViewActivity';
 import { taskNotifier } from '../services/Notifier';
+import { harmonyPush } from '../services/PushService';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow?: window.Window;
@@ -17,10 +18,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   private captureNotificationWant(want?: Want): void {
-    const sid = want?.parameters?.['openSid'];
-    if (typeof sid === 'string' && sid.length > 0) {
+    const sid = harmonyPush.extractOpenSidFromWant(want);
+    if (sid.length > 0) {
       AppStorage.setOrCreate('notifyOpenSid', sid);
-      appLog.info('Ability', 'Open from notification sid=' + sid.slice(0, 8));
+      appLog.info('Ability', 'Open from notification/push sid=' + sid.slice(0, 8));
     }
   }
 
@@ -72,6 +73,8 @@ export default class EntryAbility extends UIAbility {
 
   async onWindowStageCreate(stage: window.WindowStage): Promise<void> {
     appLog.init(this.context);
+    taskNotifier.init(this.context);
+    harmonyPush.init(this.context);
     backgroundKeepAlive.init(this.context);
     liveViewActivity.init(this.context);
     appLog.info('Ability', 'onWindowStageCreate');
@@ -114,7 +117,12 @@ export default class EntryAbility extends UIAbility {
     this.mainWindow.on('windowSizeChange', this.updateInsets);
     setTimeout(() => {
       void taskNotifier.ensurePermission(this.context).then(() => {
-        void taskNotifier.syncSystemBadge(taskNotifier.getTotalUnread());
+        if (AppStorage.get<boolean>('appForeground') !== false) {
+          void taskNotifier.clearAllUnread();
+        } else {
+          void taskNotifier.syncSystemBadge(taskNotifier.getTotalUnread());
+        }
+        void harmonyPush.obtainToken();
       });
     }, 900);
   }
@@ -123,6 +131,7 @@ export default class EntryAbility extends UIAbility {
     this.updateFoldStatus();
     this.updateWindowMetrics();
     AppStorage.setOrCreate('appForeground', true);
+    void taskNotifier.clearAllUnread();
     this.resumeSeq += 1;
     AppStorage.setOrCreate('appResumeSeq', this.resumeSeq);
     appLog.info('Ability', 'onForeground seq=' + String(this.resumeSeq));

@@ -50,6 +50,11 @@ export interface SessionConflict {
   planReason: string;
   busyExternal: boolean;
 }
+export interface PushRegisterResult {
+  registered: boolean;
+  pushConfigured: boolean;
+  deviceCount: number;
+}
 export interface Host { name: string; address: string; port: string; user: string; pin: string }
 export interface Identity { id: string; publicKey: string }
 export interface Session { revision?:string; unchanged?:boolean; id: string; summary: string; cwd: string; conversationExcerpt?: string; hasConversation?: boolean; mtime?: number }
@@ -66,13 +71,30 @@ interface Limits { five_hour?: Meter; seven_day?: Meter }
 export interface LifecycleQuota { sampled_ts?: number; matched?: boolean; source?: string; limits?: Limits }
 interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
 interface Hook { kind?: string }
-export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string }
+export interface Screen { openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; sendNowHint?: string; queuedOnScreen?: boolean; extendedKeys?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string; backgroundShellCount?: number }
+export interface SteerResult { status: string; reason?: string }
 export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; promptStyledLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
 export interface Menu { choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
 interface Envelope { ok: boolean; data: ControlData }
 export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
 export function validateMessage(text:string):void {
   if (!text.trim() || text.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw Error('消息为空、过长或含控制字符');
+}
+export function steerSequenceForHint(hint?: string, extendedKeys: boolean = false): string {
+  if (hint === 'ctrl+enter') return extendedKeys ? '\x1b[13;5u' : '\x18\x13';
+  if (hint === 'alt+enter') return '\x1b\r';
+  if (hint === 'ctrl+s') return '\x13';
+  return '\x18\x13';
+}
+export function validateSteerText(text: string): string | undefined {
+  if (!text || !text.trim()) return '没有可立即送出的正文';
+  if (/^[!/]/.test(text.trimStart())) return '斜杠命令或 Shell 输入仅支持普通排队';
+  if (text !== text.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text)) {
+    return '消息含首尾空白或控制字符，仅支持普通排队';
+  }
+  if (/\[Pasted text #\d+/.test(text)) return '消息含原生粘贴标记，仅支持普通排队';
+  if (text.length > 24000) return '消息过长，仅支持普通排队';
+  return undefined;
 }
 
 export interface AttachedSession {
@@ -173,6 +195,8 @@ export class Remote {
   private verifiedProtocolOwner:string='';
   private launchCapCheckedOwner:string='';
   private supportsLaunch:boolean=false;
+  private extendedKeysCheckedToken:string='';
+  private extendedKeysEnabled:boolean=false;
   private priorTokensBySid:Map<string,string[]>=new Map();
   private keySecretCache:Map<string,string>=new Map();
   private attached:Map<string,AttachedSession>=new Map();
@@ -491,19 +515,65 @@ export class Remote {
     const reply = JSON.parse(await this.exec('python3 -I -B -c ' + quote(script), this.controls + '\n' + JSON.stringify(fields) + '\n')) as Envelope;
     return reply;
   }
-  async steer(text: string, generation: string): Promise<string> {
+  async steer(text: string, generation: string): Promise<SteerResult> {
     try {
       const reply = await this.rpc('send-now',{'text':text,'generation':generation});
-      if (!reply.ok) return 'unavailable';
-      return reply.data.submission === 'written' ? 'written' : 'uncertain';
-    } catch (e) { return 'uncertain'; }
+      if (!reply.ok || reply.data?.reason) {
+        const reason = reply.data?.reason || '远端未接受立即插话';
+        appLog.warn('Steer', 'send-now unavailable: ' + reason);
+        return { status: 'unavailable', reason };
+      }
+      if (reply.data.submission === 'written') {
+        appLog.info('Steer', 'send-now written sid=' + this.sid.slice(0, 8));
+        return { status: 'written' };
+      }
+      return { status: 'uncertain', reason: '正文可能已贴入或提交，请核对后操作' };
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      appLog.warn('Steer', 'send-now error: ' + msg);
+      return { status: 'uncertain', reason: msg };
+    }
+  }
+  async directSteer(text: string, generation: string, sendNowHint?: string, extendedKeys: boolean = false): Promise<SteerResult> {
+    const owner = this.owner;
+    const token = this.token;
+    const sid = this.sid, identity = this.identity, session = this.session;
+    const sameTarget = (): boolean => this.boundTo(sid) && owner === this.owner && token === this.token &&
+      identity === this.identity && session === this.session;
+    const invalid = validateSteerText(text);
+    if (invalid) return { status: 'unavailable', reason: invalid };
+    if (!sameTarget() || !generation) return { status: 'unavailable', reason: '当前会话连接已变化' };
+    const normalizedText = text.replace(/\r\n?/g, '\n');
+    const seq = steerSequenceForHint(sendNowHint, extendedKeys || this.extendedKeysEnabled);
+    try {
+      await request('input', [owner, token, '\x1b[200~' + normalizedText.replace(/\n/g, '\r') + '\x1b[201~']);
+      await new Promise<void>((resolve) => setTimeout(resolve, 120));
+      if (!sameTarget()) return { status: 'uncertain', reason: '连接已变化，请核对终端输入框' };
+      await request('input', [owner, token, seq]);
+      appLog.info('Steer', 'Direct PTY steer sent sid=' + sid.slice(0, 8) + ' hint=' + (sendNowHint || 'default'));
+      return { status: 'written' };
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      appLog.warn('Steer', 'Direct PTY steer error: ' + msg);
+      return { status: 'uncertain', reason: msg };
+    }
   }
   async control(op: string, fields: Record<string,Object> = {}): Promise<ControlData> {
     const token=this.token;
+    if (op === 'read' && token && this.extendedKeysCheckedToken !== token) {
+      this.extendedKeysCheckedToken = token;
+      this.extendedKeysEnabled = false;
+      fields['enableExtendedKeys'] = true;
+    }
     const reply = await this.rpc(op,fields);
     if (!reply.ok || reply.data.reason) {
       if (this.token===token && reply.data.reason==='原终端连接已更换') await this.detach();
       throw Error(reply.data.reason || '远端控制失败');
+    }
+    if (reply.data.view?.extendedKeys === true && this.token === token) {
+      this.extendedKeysEnabled = true;
+    } else if (reply.data.view && this.extendedKeysEnabled && this.token === token) {
+      reply.data.view.extendedKeys = true;
     }
     applyHook(reply.data);
     if (reply.data.snapshot) applyHook(reply.data.snapshot);
@@ -1005,6 +1075,53 @@ export class Remote {
       }
     }
     throw Error('远端问题仍未变化，请核对结果');
+  }
+  async registerPushDevice(deviceId: string, pushToken: string): Promise<PushRegisterResult> {
+    const cleanId = (deviceId || '').trim();
+    const cleanToken = (pushToken || '').trim();
+    if (!cleanId || !cleanToken || !this.owner) {
+      return { registered: false, pushConfigured: false, deviceCount: 0 };
+    }
+    const py = [
+      'import json,os,pathlib,sys,time',
+      'req=json.loads(sys.stdin.read() or "{}")',
+      'cfg=pathlib.Path(os.environ.get("CLAUDE_CONFIG_DIR") or "")',
+      'base=cfg if cfg.is_dir() else (pathlib.Path.home() / ".claude")',
+      'base.mkdir(parents=True,exist_ok=True)',
+      'dev_path=base / "remote-push-devices.json"',
+      'data={}',
+      'if dev_path.is_file():',
+      '    try:',
+      '        data=json.loads(dev_path.read_text(encoding="utf-8"))',
+      '    except Exception:',
+      '        data={}',
+      'devs=data.get("devices") if isinstance(data,dict) and isinstance(data.get("devices"),list) else []',
+      'now=int(time.time())',
+      'did=str(req.get("deviceId") or "").strip()',
+      'tok=str(req.get("token") or "").strip()',
+      'kept=[d for d in devs if isinstance(d,dict) and d.get("deviceId")!=did and d.get("token")!=tok]',
+      'if did and tok:',
+      '    kept.append({"deviceId":did,"token":tok,"platform":"harmonyos","updatedAt":now})',
+      'kept=kept[-12:]',
+      'tmp=base / (".remote-push-devices."+str(os.getpid())+".tmp")',
+      'tmp.write_text(json.dumps({"devices":kept,"updatedAt":now},ensure_ascii=False,indent=2)+"\\n",encoding="utf-8")',
+      'os.chmod(tmp,0o600)',
+      'os.replace(tmp,dev_path)',
+      'push_cfg=(base / "huawei-push-config.json").is_file() or (pathlib.Path.home() / ".ttmux/huawei-push-config.json").is_file()',
+      'print(json.dumps({"registered":bool(did and tok),"pushConfigured":bool(push_cfg),"deviceCount":len(kept)}))'
+    ].join('\n');
+    const cmd = 'CLAUDE_CONFIG_DIR=' + quote(CONFIG) + ' python3 -I -B -c ' + quote(py);
+    const out = await this.exec(cmd, JSON.stringify({ deviceId: cleanId, token: cleanToken }));
+    try {
+      const parsed = JSON.parse(out.trim()) as PushRegisterResult;
+      return {
+        registered: parsed.registered === true,
+        pushConfigured: parsed.pushConfigured === true,
+        deviceCount: typeof parsed.deviceCount === 'number' ? parsed.deviceCount : 0
+      };
+    } catch {
+      return { registered: false, pushConfigured: false, deviceCount: 0 };
+    }
   }
   async send(text: string, claim?: () => Promise<void>, fastIdle: boolean = false): Promise<boolean> {
     const owner = this.owner;

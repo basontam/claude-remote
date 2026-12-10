@@ -34,11 +34,11 @@ const ios = process.argv.includes('--ios')
   ? runInNewContext(readAsset(new URL('../../ios/App/ConversationEngine.txt',import.meta.url),'utf8')+';Harmony')
   : undefined
 let comparisons = 0
-function conversationRows(records,active,fold,overrides,background='',busy=false,idle=false) {
-  const rows = harmonyRows(records,active,fold,overrides,background,busy,idle)
+function conversationRows(records,active,fold,overrides,background='',busy=false,idle=false,pendingNew=false) {
+  const rows = harmonyRows(records,active,fold,overrides,background,busy,idle,pendingNew)
   if (ios) {
     const cwd = '/workspace/claude'
-    const rendered = JSON.parse(ios.project(records,active,fold,overrides,background,busy,cwd))
+    const rendered = JSON.parse(ios.project(records,active,fold,overrides,background,busy,cwd,idle,pendingNew))
     const visible = rows.filter(row => !row.pairedWithStart)
     assert.equal(rendered.length,visible.length)
     visible.forEach((row,index) => {
@@ -478,7 +478,22 @@ assert.equal(contRows.at(-1).cmdStartedAt, Date.parse('2026-12-05T16:03:11.000Z'
 assert.ok(contRows.some(r => r.kind === 'command-divider'))
 assert.ok(contRows.some(r => r.kind === 'assistant' && r.text === '等待子智能体交回。'))
 assert.ok(!contRows.some(r => r.turnStats))
-const editRow = contRows.find(r => r.id === 'ct:e1')
+// Once the merged continuation turn completes, intermediate progress prose folds into process,
+// full merged duration spans from first work step to final end, and expanded view exposes Edit fallback diff patch.
+const contFinished = [
+  ...continuationRecords,
+  {kind:'result',id:'ct:br1',tool:'bash1',text:'built',time:'2026-12-05T16:03:20.000Z'},
+  {kind:'assistant',id:'ct:final',text:'全部重构并构建完成。',time:'2026-12-05T16:03:25.000Z',usage:{input:300,output:120,messageId:'ct-msg-final'}},
+  {kind:'end',id:'ct:end2',text:'',time:'2026-12-05T16:03:26.000Z',durationMs:15000}
+]
+const contDoneCollapsed = conversationRows(contFinished, false, true, {})
+const contProc = contDoneCollapsed.find(r => r.kind === 'process')
+assert.ok(contProc && /9 分 26 秒/.test(contProc.text), 'expected merged duration in collapsed process: ' + contProc?.text)
+assert.ok(!contDoneCollapsed.some(r => r.kind === 'assistant' && r.text === '等待子智能体交回。'))
+assert.equal(contDoneCollapsed.at(-1).text, '全部重构并构建完成。')
+assert.ok(contDoneCollapsed.at(-1).turnStats && contDoneCollapsed.at(-1).turnStats.totalTokens === 420)
+const contDoneExpanded = conversationRows(contFinished, false, true, {'ct:e1': true})
+const editRow = contDoneExpanded.find(r => r.id === 'ct:e1')
 assert.ok(editRow && editRow.patch && editRow.patch.includes('-const a = 1') && editRow.patch.includes('+const a = 2'))
 
 // Even if latest turn is ended, terminalBusy=true keeps a live-work indicator visible across restarts
@@ -659,6 +674,104 @@ assert.equal(ansiSegs[0].style.bold, true)
 assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/mermaid.min.js')).length > 100000)
 assert.ok(readFileSync(resolve('entry/src/main/resources/rawfile/mermaid_viewer.html'), 'utf8').includes('renderMermaidDiagram'))
 console.log('PASS HarmonyOS rich rendering blocks (Mermaid, Diff, Alerts, Image, Details, Tasks, Footnotes, CSV, JSON, ANSI)')
+
+// Mac-parity regressions: multi-turn turnStats persistence, thinkingSummary folding, focusPhrase pill,
+// duplicate prose dedupe, background shell tracking, terminalIdle zeroing, directSteer, and LiveView nodeIcons.
+const turn1AndPendingTurn2 = [
+  ...doneTurn,
+  {kind:'user',id:'t2:u',text:'开始第二轮',time:'2026-12-05T09:01:00.000Z'},
+  {kind:'start',id:'t2:s1',tool:'t2-1',name:'Read',text:'foo.ts',time:'2026-12-05T09:01:02.000Z'},
+]
+// While Turn 1 is still the last record but user already sent a new pending turn (sentEchoes.length > 0), Turn 1 keeps turnStats.
+const beforeSyncRows = conversationRows(doneTurn, true, true, {}, '', true, false, true)
+const beforeSyncFinal = beforeSyncRows.find(r => r.id === 'tm:final')
+assert.equal(beforeSyncFinal?.turnStats?.totalTokens, 3620)
+assert.equal(beforeSyncFinal?.turnStats?.finishedAt, Date.parse('2026-12-05T09:00:22.500Z'))
+// Once Turn 2 enters records and runs actively, Turn 1 MUST still retain its exact turnStats without bleeding Turn 2 data.
+const twoTurnRows = conversationRows(turn1AndPendingTurn2, true, true, {}, '', true, false, false)
+const turn1Reply = twoTurnRows.find(r => r.id === 'tm:final')
+assert.equal(turn1Reply?.turnStats?.totalTokens, 3620)
+assert.equal(turn1Reply?.turnStats?.finishedAt, Date.parse('2026-12-05T09:00:22.500Z'))
+assert.equal(twoTurnRows.at(-1).kind, 'live-work')
+
+// Transient English -ing focus phrases route to liveWorkRow.focusPhrase; duplicate prose collapses; thinkingSummary folds.
+const focusAndDupe = [
+  {kind:'user',id:'fp:u',text:'检查代码',time:'2026-12-05T10:00:00.000Z'},
+  {kind:'assistant',id:'fp:f1',text:'Locating MR path and imports',thinkingSummary:true,time:'2026-12-05T10:00:01.000Z'},
+  {kind:'assistant',id:'fp:f2',text:'Inventory shared temp directory · 14s',thinkingSummary:true,time:'2026-12-05T10:00:02.000Z'},
+  {kind:'assistant',id:'fp:f3',text:'Inspecting glass bridge and CSS',thinkingSummary:true,time:'2026-12-05T10:00:03.000Z'},
+  {kind:'assistant',id:'fp:p1',text:'先看回归结果。',time:'2026-12-05T10:00:04.000Z'},
+  {kind:'assistant',id:'fp:p2',text:'先看回归结果。',time:'2026-12-05T10:00:04.500Z'},
+  {kind:'start',id:'fp:s1',tool:'fp-t1',name:'Bash',text:'npm test',time:'2026-12-05T10:00:05.000Z'},
+]
+const focusLiveRows = conversationRows(focusAndDupe, true, true, {})
+assert.equal(focusLiveRows.filter(r => r.kind === 'assistant').length, 1)
+assert.equal(focusLiveRows.at(-1).focusPhrase, 'Inspecting glass bridge and CSS')
+const timedFocusOnly = conversationRows([
+  {kind:'user',id:'tf:u',text:'盘点目录',time:'2026-12-05T10:00:00.000Z'},
+  {kind:'assistant',id:'tf:f1',text:'Inventory shared temp directory · 14s',thinkingSummary:true,time:'2026-12-05T10:00:02.000Z'},
+  {kind:'start',id:'tf:s1',tool:'tf-t1',name:'Bash',text:'ls /tmp',time:'2026-12-05T10:00:03.000Z'},
+], true, true, {})
+assert.equal(timedFocusOnly.filter(r => r.kind === 'assistant').length, 0)
+assert.equal(timedFocusOnly.at(-1).focusPhrase, 'Inventory shared temp directory')
+const focusDoneRows = conversationRows([
+  ...focusAndDupe,
+  {kind:'result',id:'fp:r1',tool:'fp-t1',text:'ok',time:'2026-12-05T10:00:10.000Z'},
+  {kind:'assistant',id:'fp:ts',text:'总结一下结果。',thinkingSummary:true,time:'2026-12-05T10:00:11.000Z'},
+  {kind:'assistant',id:'fp:final1',text:'全部通过。',time:'2026-12-05T10:00:12.000Z'},
+  {kind:'assistant',id:'fp:final2',text:'全部通过。',time:'2026-12-05T10:00:12.100Z'},
+  {kind:'end',id:'fp:end',text:'',time:'2026-12-05T10:00:13.000Z'},
+], false, true, {})
+assert.deepEqual(focusDoneRows.map(r => r.kind), ['user', 'process', 'assistant'])
+assert.equal(focusDoneRows[2].text, '全部通过。')
+
+// Background shell lifecycle (background Bash -> running live-agents -> TaskStop/notice clears; terminalIdle zeroes stale counts).
+const bgShellEvents = [
+  {kind:'user',id:'sh:u',text:'跑回归',time:'2026-12-05T11:00:00.000Z'},
+  {kind:'start',id:'sh:s1',tool:'sh-tool-1',name:'Bash',text:'./run-reg.sh',background:true,description:'Run full regression',time:'2026-12-05T11:00:02.000Z'},
+  {kind:'result',id:'sh:r1',tool:'sh-tool-1',text:'started',backgroundTaskId:'shell-task-1',time:'2026-12-05T11:00:03.000Z'},
+  {kind:'assistant',id:'sh:a1',text:'回归已在后台启动。',time:'2026-12-05T11:00:04.000Z'},
+  {kind:'end',id:'sh:e1',text:'',time:'2026-12-05T11:00:05.000Z'},
+]
+const bgShellLive = conversationRows(bgShellEvents, false, true, {})
+assert.equal(bgShellLive.at(-1).kind, 'live-agents')
+assert.equal(bgShellLive.at(-1).shellCount, 1)
+assert.equal(bgShellLive.at(-1).liveShells[0].label, 'Run full regression')
+assert.ok(!bgShellLive.some(r => r.turnStats))
+// Authoritative terminalIdle clears stale .jsonl shell count and restores completion stats.
+const bgShellIdle = conversationRows(bgShellEvents, false, true, {}, '', false, true)
+assert.ok(!bgShellIdle.some(r => r.kind === 'live-agents'))
+assert.ok(bgShellIdle.at(-1).turnStats)
+// Explicit TaskStop clears the shell cleanly even without terminalIdle.
+const bgShellStopped = conversationRows([
+  ...bgShellEvents,
+  {kind:'start',id:'sh:stop',tool:'sh-stop-1',name:'TaskStop',text:'shell-task-1',time:'2026-12-05T11:01:00.000Z'},
+  {kind:'result',id:'sh:stopr',tool:'sh-stop-1',stoppedShellTask:'shell-task-1',text:'stopped',time:'2026-12-05T11:01:01.000Z'},
+], false, true, {})
+assert.ok(!bgShellStopped.some(r => r.kind === 'live-agents'))
+
+// Direct PTY steer contract on Remote.directSteer
+writes.length = 0
+Object.assign(connection, {owner:'mobile', token:'attached', identity:'pane', session:'tmux', sid:'sid', extendedKeysEnabled:true})
+const steerDefault = await connection.directSteer('马上改用方案B', '7:123')
+assert.equal(steerDefault.status, 'written')
+assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~马上改用方案B\x1b[201~', '\x18\x13'])
+writes.length = 0
+const steerCtrlEnter = await connection.directSteer('改用ctrl+enter', '7:123', 'ctrl+enter', true)
+assert.equal(steerCtrlEnter.status, 'written')
+assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~改用ctrl+enter\x1b[201~', '\x1b[13;5u'])
+writes.length = 0
+assert.equal((await connection.directSteer('/compact', '7:123')).status, 'unavailable')
+assert.equal(writes.length, 0)
+
+// HarmonyOS UI & service contract assertions (docked queue tray, focus pill, process ForEach key, LiveView nodeIcons, LocalStore schema v2)
+assert.ok(indexEts.includes("id('dockedQueueTray')") && indexEts.includes("id('queuedSteer-'") && indexEts.includes("id('liveFocusPill')"))
+assert.ok(indexEts.includes("String(m.expanded) + ':' + m.text"))
+assert.ok(indexEts.includes('lastUserSendAt') && indexEts.includes('questionMissCount') && indexEts.includes('directSteer'))
+assert.ok(liveViewEts.includes('nodeIcons: []') && liveViewEts.includes("'shells'"))
+const localStoreEts = readFileSync(resolve('entry/src/main/ets/services/LocalStore.ets'), 'utf8')
+assert.ok(localStoreEts.includes('backgroundTaskId') && localStoreEts.includes('stoppedShellTask') && localStoreEts.includes('CACHE_SCHEMA_VERSION'))
+console.log('PASS Mac-parity HarmonyOS regressions (turnStats persistence, process duration key, focus pill, dedupe, bg shells, directSteer, LiveView nodeIcons)')
 
 if (ios) {
   const math = runInNewContext(readAsset(new URL('../../ios/App/MathEngine.txt',import.meta.url),'utf8')+';HarmonyMath')

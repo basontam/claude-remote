@@ -1,5 +1,5 @@
-import {activeAgentInfo,activeAgentRefs} from './agentActivity';
-import {groupConversationRecords,partitionTurnBlocks,summarizeWorkProcess} from './conversationWork';
+import {activeAgentInfo,activeAgentRefs,activeBackgroundShellInfo,isTransientFocusPhrase,normalizeLiveFocusPhrase} from './agentActivity';
+import {groupConversationRecords,mergeContinuationTurns,partitionTurnBlocks,summarizeWorkProcess} from './conversationWork';
 export {parseTerminalPromptLines,buildPromptKeystrokes} from './terminalPrompt';
 export {activeAgentRefs};
 
@@ -38,6 +38,24 @@ function parseTs(value) {
   if (!value) return 0;
   const ts = Date.parse(value);
   return Number.isFinite(ts) ? ts : 0;
+}
+
+function normalizeProseText(text) {
+  return String(text || '')
+    .replace(/\s+·\s+summary\s*$/gim, '')
+    .replace(/[`*_~]+/g, '')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[\s\u00a0\u200b]+/gu, '')
+    .normalize();
+}
+
+function parseTerminalShellCount(backgroundLabel) {
+  if (!backgroundLabel) return 0;
+  const m = /(\d+)\s*个后台(?:命令|终端)/.exec(backgroundLabel);
+  if (m) return Number(m[1]) || 0;
+  if (/后台(?:命令|终端)/.test(backgroundLabel)) return 1;
+  return 0;
 }
 
 function buildFallbackPatch(before, after) {
@@ -184,20 +202,33 @@ function hasWorkBlock(block) {
   return block.type==='event' && (block.event.kind==='thinking' || block.event.kind==='start');
 }
 
-function partitionMobileTurn(blocks, results) {
-  const part=partitionTurnBlocks(blocks,results);
+function blockHasEventId(block, eventId) {
+  if (!eventId) return false;
+  return block.type === 'event' && block.event.id === eventId;
+}
+
+function partitionMobileTurn(blocks, results, finalPhaseStartId) {
+  const part=partitionTurnBlocks(blocks,results,finalPhaseStartId);
   if (part.collapsible) return part;
-  if (!blocks.some(hasWorkBlock)) return part;
+  if (!blocks.some(hasWorkBlock) && !finalPhaseStartId) return part;
   const bodyStart=blocks.findIndex(b=>b.type==='event' && (b.event.kind==='thinking' || b.event.kind==='start' || b.event.kind==='assistant'));
   if (bodyStart<0) return part;
   const leading=blocks.slice(0,bodyStart);
   const body=blocks.slice(bodyStart);
   let splitIdx=body.length;
   let sawFinalAssistant=false;
+  let sawNonSummaryFinal=false;
   while (splitIdx>0) {
+    if (sawFinalAssistant && finalPhaseStartId && splitIdx < body.length && blockHasEventId(body[splitIdx], finalPhaseStartId)) {
+      break;
+    }
     const candidate=body[splitIdx-1];
     if (candidate.type==='event' && candidate.event.kind==='assistant' && candidate.event.text.trim().length>0) {
+      if (sawNonSummaryFinal && candidate.event.thinkingSummary) {
+        break;
+      }
       sawFinalAssistant=true;
+      if (!candidate.event.thinkingSummary) sawNonSummaryFinal=true;
       splitIdx--;
       continue;
     }
@@ -209,14 +240,14 @@ function partitionMobileTurn(blocks, results) {
   }
   const process=body.slice(0,splitIdx);
   const final=body.slice(splitIdx);
-  if (process.some(hasWorkBlock)) {
+  if (process.some(hasWorkBlock) || (sawFinalAssistant && splitIdx > 0 && Boolean(finalPhaseStartId))) {
     return {collapsible:true,leading,process,final};
   }
   return part;
 }
 
-function computeTurnStats(turnSlice, endEvents) {
-  let minTs=Infinity, maxTs=0, explicitDuration=0;
+function computeTurnStats(turnEvents, results, endTime, endDurationMs = 0) {
+  let minTs=Infinity, maxTs=0;
   const byMessage=new Map();
   let anonIdx=0;
   const touch=(ts)=>{ if (ts>0) { if (ts<minTs) minTs=ts; if (ts>maxTs) maxTs=ts; } };
@@ -228,53 +259,49 @@ function computeTurnStats(turnSlice, endEvents) {
     const prev = byMessage.get(key) || 0;
     if (total > prev) byMessage.set(key, total);
   };
-  for (const e of turnSlice) {
+  for (const e of turnEvents) {
     touch(parseTs(e.time));
     addUsage(e.usage);
-    if (e.kind==='end' && typeof e.durationMs==='number' && e.durationMs > explicitDuration) {
-      explicitDuration = e.durationMs;
+    if (e.tool && results) {
+      const res = results.get(e.tool);
+      if (res) {
+        touch(parseTs(res.time));
+        addUsage(res.usage);
+      }
     }
   }
-  for (const endEv of endEvents) {
-    touch(parseTs(endEv.time));
-    addUsage(endEv.usage);
-    if (typeof endEv.durationMs==='number' && endEv.durationMs > explicitDuration) {
-      explicitDuration = endEv.durationMs;
-    }
-  }
+  if (endTime) touch(parseTs(endTime));
   let totalTokens=0;
   for (const v of byMessage.values()) totalTokens += v;
+  const explicitDuration = typeof endDurationMs === 'number' && Number.isFinite(endDurationMs) && endDurationMs > 0 ? endDurationMs : 0;
   const durationMs = explicitDuration > 0 ? explicitDuration : (Number.isFinite(minTs) && maxTs >= minTs ? maxTs - minTs : 0);
   if (!maxTs && !durationMs && !totalTokens) return undefined;
   return {finishedAt:maxTs, durationMs, totalTokens};
 }
 
-export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false, terminalIdle = false) {
-  const {turns,results,endedTurns,endTimes} = groupConversationRecords(records);
+export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false, terminalIdle = false, hasPendingNewTurn = false) {
+  const grouped = groupConversationRecords(records);
+  const {results} = grouped;
+  const displayTurns = mergeContinuationTurns(grouped);
   const rows=[];
-  const agentInfo=activeAgentInfo(records);
-  const agentLabel=agentInfo ? agentInfo.label : '';
-  const bgLabel=[agentLabel, backgroundLabel && !agentLabel.includes(backgroundLabel) ? backgroundLabel : ''].filter(Boolean).join(' · ');
+  const effectiveTerminalBg = terminalIdle ? '' : backgroundLabel;
+  const agentInfo = terminalIdle ? null : activeAgentInfo(records);
+  const shellInfo = terminalIdle ? null : activeBackgroundShellInfo(records);
+  const termShellCount = parseTerminalShellCount(effectiveTerminalBg);
+  const shellCount = Math.max(shellInfo ? shellInfo.count : 0, termShellCount);
+  const shellLabel = shellInfo ? shellInfo.label : '';
+  const liveShells = shellInfo && Array.isArray(shellInfo.items) ? shellInfo.items : [];
+  const shellStartedAt = shellInfo ? shellInfo.startedAt : 0;
+  const agentLabel = agentInfo ? agentInfo.label : '';
+  const extraTermBg = effectiveTerminalBg &&
+    !agentLabel.includes(effectiveTerminalBg) &&
+    !(shellLabel && /后台(?:命令|终端)/.test(effectiveTerminalBg))
+    ? effectiveTerminalBg
+    : '';
+  const bgLabel = [agentLabel, shellLabel, extraTermBg].filter(Boolean).join(' · ');
   const liveAgents = agentInfo && Array.isArray(agentInfo.items) ? agentInfo.items : [];
+  const hasActiveBg = Boolean(bgLabel) || shellCount > 0 || (agentInfo ? agentInfo.count > 0 : false);
   let hasLiveWork=false;
-
-  // Map end events (with durationMs/usage/time) to each turn head id (exact match with groupConversationRecords).
-  const turnHeadIds=new Set(turns.map(t=>t[0].id));
-  const turnEndEvents=new Map();
-  let curHeadId='';
-  for (const e of records) {
-    if (e.kind==='end') {
-      if (curHeadId) {
-        const list=turnEndEvents.get(curHeadId) || [];
-        list.push(e);
-        turnEndEvents.set(curHeadId, list);
-      }
-      continue;
-    }
-    if (turnHeadIds.has(e.id)) {
-      curHeadId=e.id;
-    }
-  }
 
   function append(blocks, inProcess = false) {
     for(const block of blocks) {
@@ -286,6 +313,12 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       const {event}=block;
       const res = event.kind==='start' && event.tool ? results.get(event.tool) : undefined;
       if(event.text || event.kind==='thinking' || event.kind==='start') {
+        if (!inProcess && event.kind==='assistant' && event.text) {
+          const prev = rows.length > 0 ? rows[rows.length - 1] : undefined;
+          if (prev && prev.kind === 'assistant' && !prev.inProcess && normalizeProseText(prev.text) === normalizeProseText(event.text)) {
+            continue;
+          }
+        }
         const extra = inProcess ? { inProcess: true } : {};
         if (event.kind==='start') {
           if (res) {
@@ -306,24 +339,36 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       }
     }
   }
-  turns.forEach((turn,turnIndex)=>{
-    const id=turn[0].id;
-    const isLast=turnIndex===turns.length-1;
-    const hasPendingTool=isLast && !endedTurns.has(id) && !(terminalIdle && !bgLabel) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
-    const turnActive=(active || hasPendingTool || terminalBusy) && isLast && !endedTurns.has(id);
-    const blocks=commandBlocks(turn);
+  displayTurns.forEach((dt,turnIndex)=>{
+    const turn = dt.turn;
+    const id = dt.head.id;
+    const isLast = turnIndex === displayTurns.length - 1;
+    const hasPendingTool = isLast && !dt.ended && !(terminalIdle && !hasActiveBg) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
+    const turnActive = (active || hasPendingTool || terminalBusy) && isLast && !dt.ended;
+    const blocks = commandBlocks(turn);
     if (!blocks.length) return;
-    const isDividerOnly=blocks.every(b=>b.type==='command-divider');
+    const isDividerOnly = blocks.every(b=>b.type==='command-divider');
     if (turnActive && !isDividerOnly) {
-      // 方案 B：执行过程中直接展现本轮所有中间正文（仅显示 1 个 Claude 发言头），
-      // 工具调用与思考步骤统一收口到底部唯一实时胶囊；回合完成后自动一并折叠进「工作过程」。
+      // 方案 B：执行过程中直接展现本轮正式中间正文（仅显示 1 个 Claude 发言头），
+      // 瞬态英文 -ing 聚焦短语原位更新到胶囊，工具调用与思考步骤统一收口到底部唯一实时胶囊；
+      // 回合完成后自动一并折叠进「工作过程」。
       let emittedLiveProse=false;
+      let lastLiveProseNorm='';
+      let liveFocusPhrase='';
       for (const block of blocks) {
         if (block.type==='command-divider') {
           append([block]);
         } else if (block.type==='event' && (block.event.kind==='user' || block.event.kind==='notice')) {
           append([block]);
         } else if (block.type==='event' && block.event.kind==='assistant' && block.event.text && block.event.text.trim()) {
+          if (isTransientFocusPhrase(block.event.text)) {
+            const normalizedFocus = normalizeLiveFocusPhrase(block.event.text);
+            if (normalizedFocus) liveFocusPhrase = normalizedFocus;
+            continue;
+          }
+          const norm = normalizeProseText(block.event.text);
+          if (norm && norm === lastLiveProseNorm) continue;
+          lastLiveProseNorm = norm;
           rows.push({
             ...block.event,
             liveProse:true,
@@ -334,35 +379,50 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       }
       hasLiveWork=true;
       const startIdx=records.indexOf(turn[0]);
-      const lw=liveWork(startIdx>=0 ? records.slice(startIdx) : turn, id, backgroundLabel, results);
+      const lw=liveWork(startIdx>=0 ? records.slice(startIdx) : turn, id, effectiveTerminalBg, results);
       rows.push({
         ...lw,
+        ...(liveFocusPhrase ? { focusPhrase: liveFocusPhrase } : {}),
         agentLabel:bgLabel,
         agentName:agentInfo ? agentInfo.name : '',
         agentCount:agentInfo ? agentInfo.count : 0,
         agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
         liveAgents:liveAgents,
+        shellCount:shellCount,
+        shellLabel:shellLabel,
+        shellStartedAt:shellStartedAt,
+        liveShells:liveShells,
       });
       return;
     }
-    const part=partitionMobileTurn(blocks,results);
+    const part=partitionMobileTurn(blocks,results,dt.finalPhaseStartId);
     const beforeCount=rows.length;
     append(part.leading);
     if(part.collapsible){
-      const summary=summarizeWorkProcess(part.process,results,endTimes.get(id));
+      let effectiveEndTime = dt.endTime;
+      if (!effectiveEndTime && part.final.length > 0) {
+        for (let fi = part.final.length - 1; fi >= 0; fi--) {
+          const fb = part.final[fi];
+          if (fb.type === 'event' && fb.event.time) { effectiveEndTime = fb.event.time; break; }
+        }
+      }
+      const summary=summarizeWorkProcess(part.process,results,effectiveEndTime);
       const open=overrides[id] ?? !autoCollapse;
       const suffix=[summary.failedCount>0 ? summary.failedCount+' 项失败' : '', summary.durationLabel ? '共 '+summary.durationLabel : ''].filter(Boolean).join(' · ');
       rows.push({id:'process:'+id,kind:'process',turnId:id,expanded:open,text:summary.headline+(suffix ? ' · '+suffix : '')});
       append(open ? part.process : part.process.filter(b=>b.type==='event' && b.event.kind==='user'), open);
       append(part.final);
     }
-    // Attach completion stats ONLY when the latest turn is genuinely ended and nothing is running.
-    if (isLast && !turnActive && !terminalBusy && !bgLabel && endedTurns.has(id) && rows.length > beforeCount) {
+    // Attach completion stats to EVERY completed turn (matching macOS ConversationPane):
+    // earlier turns always retain their finishedAt & token count when new turns start;
+    // the latest turn shows stats once genuinely ended (or once a brand-new pending user turn is sent).
+    const turnCompleted = !isLast
+      ? true
+      : (!turnActive && !hasPendingTool && dt.ended && (hasPendingNewTurn || (!terminalBusy && !hasActiveBg)));
+    if (turnCompleted && rows.length > beforeCount) {
       const hasAssistant = turn.some(e => e.kind === 'assistant' || e.kind === 'start' || e.kind === 'thinking');
       if (hasAssistant) {
-        const startIdx = records.indexOf(turn[0]);
-        const slice = startIdx >= 0 ? records.slice(startIdx) : turn;
-        const stats = computeTurnStats(slice, turnEndEvents.get(id) || []);
+        const stats = computeTurnStats(turn, results, dt.endTime, dt.endDurationMs || 0);
         if (stats) {
           const lastRow = rows[rows.length - 1];
           if (lastRow.kind === 'assistant' || lastRow.kind === 'process') {
@@ -380,8 +440,8 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       detail:bgLabel || '正在执行',
       runningCmd:bgLabel || '正在执行',
       activeToolId:'terminal:busy',
-      activeToolName:bgLabel ? 'Agent' : 'thinking',
-      cmdStartedAt:0,
+      activeToolName:shellCount > 0 && !(agentInfo && agentInfo.count > 0) ? 'Bash' : (bgLabel ? 'Agent' : 'thinking'),
+      cmdStartedAt:shellStartedAt || (agentInfo ? agentInfo.startedAt : 0),
       startedAt:0,
       liveSteps:[],
       agentLabel:bgLabel,
@@ -389,17 +449,26 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       agentCount:agentInfo ? agentInfo.count : 0,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
       liveAgents:liveAgents,
+      shellCount:shellCount,
+      shellLabel:shellLabel,
+      shellStartedAt:shellStartedAt,
+      liveShells:liveShells,
     });
-  } else if (bgLabel && !hasLiveWork) {
+  } else if (hasActiveBg && !hasLiveWork) {
     rows.push({
       id:'live:agents:background',
       kind:'live-agents',
-      text:bgLabel,
+      text:bgLabel || `${shellCount} 个后台终端运行中`,
+      agentLabel:bgLabel,
       agentName:agentInfo ? agentInfo.name : '',
       agentCount:agentInfo ? agentInfo.count : 0,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
-      startedAt:agentInfo && agentInfo.startedAt ? agentInfo.startedAt : 0,
+      startedAt:(agentInfo && agentInfo.startedAt) || shellStartedAt || 0,
       liveAgents:liveAgents,
+      shellCount:shellCount,
+      shellLabel:shellLabel,
+      shellStartedAt:shellStartedAt,
+      liveShells:liveShells,
     });
   }
   return rows;

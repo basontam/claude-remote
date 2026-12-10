@@ -1,8 +1,13 @@
 import { common, wantAgent } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { appLog } from './AppLog';
 
-function hashNotificationId(seed: string): number {
+const UNREAD_PREF_NAME: string = 'claude_remote';
+const UNREAD_PREF_KEY: string = 'unread_badges_v1';
+
+export function hashNotificationId(seed: string): number {
   let h = 2166136261;
   for (let i = 0; i < seed.length; i++) {
     h ^= seed.charCodeAt(i);
@@ -28,8 +33,43 @@ function stripMarkdownPreview(raw: string): string {
 class TaskNotifier {
   private requestedOnce: boolean = false;
   private slotReady: boolean = false;
+  private store?: preferences.Preferences;
   private unreadBySession: Map<string, number> = new Map<string, number>();
   private badgeVersion: number = 0;
+
+  init(ctx: common.Context): void {
+    if (this.store) return;
+    try {
+      this.store = preferences.getPreferencesSync(ctx, { name: UNREAD_PREF_NAME });
+      const raw = (this.store.getSync(UNREAD_PREF_KEY, '') as string) || '';
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, number>;
+        const keys = Object.keys(parsed);
+        for (let i = 0; i < keys.length; i++) {
+          const sid = keys[i];
+          const val = Number(parsed[sid]);
+          if (sid && Number.isFinite(val) && val > 0) {
+            this.unreadBySession.set(sid, Math.min(999, Math.floor(val)));
+          }
+        }
+      }
+    } catch (e) {
+      appLog.warn('Notify', 'Restore unread badges skipped: ' + ((e as Error).message || String(e)));
+    }
+    this.publishBadgeStorage();
+  }
+
+  private persistUnreadMap(): void {
+    if (!this.store) return;
+    try {
+      const obj: Record<string, number> = {};
+      this.unreadBySession.forEach((count: number, sid: string) => {
+        if (sid && count > 0) obj[sid] = count;
+      });
+      this.store.putSync(UNREAD_PREF_KEY, JSON.stringify(obj));
+      void this.store.flush();
+    } catch { /* best-effort persistence */ }
+  }
 
   private publishBadgeStorage(): number {
     let total = 0;
@@ -39,6 +79,7 @@ class TaskNotifier {
     this.badgeVersion += 1;
     AppStorage.setOrCreate('unreadBadgeTotal', total);
     AppStorage.setOrCreate('unreadBadgeVersion', this.badgeVersion);
+    this.persistUnreadMap();
     return total;
   }
 
@@ -61,7 +102,8 @@ class TaskNotifier {
       await notificationManager.setBadgeNumber(target);
       appLog.info('Notify', 'Updated app badge=' + String(target));
     } catch (e) {
-      appLog.warn('Notify', 'setBadgeNumber skipped: ' + ((e as Error).message || String(e)));
+      const err = e as BusinessError;
+      appLog.warn('Notify', 'setBadgeNumber skipped code=' + String(err.code || '') + ' msg=' + (err.message || String(e)));
     }
   }
 
@@ -83,12 +125,10 @@ class TaskNotifier {
       this.unreadBySession.delete(sid);
     }
     const total = this.publishBadgeStorage();
-    if (had) {
-      await this.syncSystemBadge(total);
-      try {
-        await notificationManager.cancel(hashNotificationId(sid));
-      } catch { /* notification already dismissed */ }
-    }
+    await this.syncSystemBadge(total);
+    try {
+      await notificationManager.cancel(hashNotificationId(sid));
+    } catch { /* notification already dismissed */ }
   }
 
   async clearAllUnread(): Promise<void> {
@@ -190,7 +230,8 @@ class TaskNotifier {
       if (addBadge) {
         await this.syncSystemBadge(badgeTotal);
       }
-      appLog.warn('Notify', 'Publish failed: ' + ((e as Error).message || String(e)));
+      const err = e as BusinessError;
+      appLog.warn('Notify', 'Publish failed code=' + String(err.code || '') + ' msg=' + (err.message || String(e)));
     }
   }
 }

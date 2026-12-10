@@ -5,7 +5,7 @@ import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWi
 import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks, parseDiff, ParsedDiff } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
-import { conversationRows, activeAgentRefs, ActiveAgentRef, ActiveAgentItem, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
+import { conversationRows, activeAgentRefs, ActiveAgentRef, ActiveAgentItem, ActiveShellItem, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
 import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
@@ -14,12 +14,13 @@ import { attachMathRasterizer, detachMathRasterizer, handleMathRasterConsole } f
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { validateMessage, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent } from '../services/Remote';
+import { validateMessage, validateSteerText, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent, SteerResult } from '../services/Remote';
 import { ProcessInstance } from '../desktop/sessionProtocol';
 import { LocalStore, LocalDbStats } from '../services/LocalStore';
 import { appLog, LogEntry } from '../services/AppLog';
 import { backgroundKeepAlive } from '../services/BackgroundKeepAlive';
 import { taskNotifier } from '../services/Notifier';
+import { harmonyPush } from '../services/PushService';
 import { describeLiveTool, liveViewActivity, LiveWorkPhase } from '../services/LiveViewActivity';
 
 interface MessageFileCache {body:string;cwd:string;path?:string;refs:FileRef[]}
@@ -30,6 +31,7 @@ interface PendingOpenRequest { session: Session; forceConnect: boolean }
 
 const ACCENT_ORANGE: string = '#EA7C24';
 const ACCENT_BRAND: string = '#C97552';
+const ACCENT_SHELL: string = '#2563EB';
 
 function pad2Num(n: number): string {
   return n < 10 ? '0' + String(n) : String(n);
@@ -411,9 +413,16 @@ struct LiveWorkCard {
     this.syncCommandClock();
   }
 
+  private isShellOnlyLiveAgents(): boolean {
+    return this.row.kind === 'live-agents' && (this.row.shellCount || 0) > 0 && !(this.row.agentCount && this.row.agentCount > 0);
+  }
+
   private currentCmdKey(): string {
     if (this.row.kind === 'live-agents') {
-      return 'agents:' + (this.row.agentName || this.row.text || '') + ':' + String(this.row.agentCount || 0);
+      if (this.isShellOnlyLiveAgents()) {
+        return 'shells:' + (this.row.shellLabel || this.row.text || '') + ':' + String(this.row.shellCount || 0);
+      }
+      return 'agents:' + (this.row.agentName || this.row.text || '') + ':' + String(this.row.agentCount || 0) + ':' + String(this.row.shellCount || 0);
     }
     return (this.row.activeToolId || '') + '|' + (this.row.runningCmd || this.row.detail || this.row.text || '');
   }
@@ -424,7 +433,9 @@ struct LiveWorkCard {
     this.lastCmdKey = key;
     const now = Date.now();
     const serverStart = this.row.kind === 'live-agents'
-      ? (this.row.agentStartedAt || this.row.startedAt || 0)
+      ? (this.isShellOnlyLiveAgents()
+        ? (this.row.shellStartedAt || this.row.startedAt || 0)
+        : (this.row.agentStartedAt || this.row.shellStartedAt || this.row.startedAt || 0))
       : (this.row.cmdStartedAt || 0);
     if (serverStart > 0 && serverStart <= now + 5000 && now - serverStart < 12 * 3600 * 1000) {
       this.cmdBaseMs = Math.min(serverStart, now);
@@ -442,8 +453,22 @@ struct LiveWorkCard {
     return count > 1 ? String(count) + ' 个子智能体' : '子智能体';
   }
 
+  private shellTitle(): string {
+    const count = this.row.shellCount || 0;
+    return count > 1 ? String(count) + ' 个后台终端' : '后台终端';
+  }
+
+  private firstShellName(): string {
+    const shells = this.row.liveShells || [];
+    if (shells.length > 0 && shells[0].label) return shells[0].label;
+    return '';
+  }
+
   private activeBadge(): ToolBadgeMeta {
-    if (this.row.kind === 'live-agents') return { tag: '子智能体', color: ACCENT_BRAND };
+    if (this.row.kind === 'live-agents') {
+      if (this.isShellOnlyLiveAgents()) return { tag: '终端', color: ACCENT_SHELL };
+      return { tag: '子智能体', color: ACCENT_BRAND };
+    }
     if (this.row.activeToolName) return toolBadgeForName(this.row.activeToolName);
     const steps = this.row.liveSteps || [];
     for (let i = steps.length - 1; i >= 0; i--) {
@@ -454,6 +479,10 @@ struct LiveWorkCard {
 
   private activeSummaryLine(): string {
     if (this.row.kind === 'live-agents') {
+      if (this.isShellOnlyLiveAgents()) {
+        const first = this.firstShellName();
+        return this.shellTitle() + (first ? ' · ' + first : '');
+      }
       if (this.row.agentCount && this.row.agentCount > 0) {
         return this.subagentTitle() + (this.row.agentName ? ' · ' + this.row.agentName : '');
       }
@@ -472,12 +501,31 @@ struct LiveWorkCard {
   private canExpand(): boolean {
     const steps = this.row.liveSteps || [];
     const agents = this.row.liveAgents || [];
-    return steps.length > 0 || agents.length > 0 || (this.row.kind === 'live-work' && Boolean((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel));
+    const shells = this.row.liveShells || [];
+    return steps.length > 0 || agents.length > 0 || shells.length > 0 || (this.row.shellCount || 0) > 0 ||
+      (this.row.kind === 'live-work' && Boolean((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel));
   }
 
   build() {
     Column({ space: 6 }) {
-      // Unified single-line active capsule: 3-dot orbit + active action + subagent/failure pills + single ticking timer.
+      // Antigravity-style fixed-height in-place live focus pill for transient English -ing phrases.
+      if (this.row.focusPhrase) {
+        Row() {
+          Text(this.row.focusPhrase)
+            .id('liveFocusPill')
+            .fontSize(this.compact ? 11.5 : 12.5)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }.width('100%')
+          .height(this.compact ? 28 : 32)
+          .padding({ left: 12, right: 12 })
+          .borderRadius(999)
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .alignItems(VerticalAlign.Center)
+      }
+      // Unified single-line active capsule: 3-dot orbit + active action + subagent/shell/failure pills + single ticking timer.
       Row({ space: 6 }) {
         if (this.working) {
           MacWorkMotion({ marker: this.row.kind === 'live-agents' ? 'agentWorkPulse' : 'mainWorkPulse', tint: '#D97757', boxSize: this.compact ? 16 : 18 })
@@ -499,6 +547,16 @@ struct LiveWorkCard {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        if ((this.row.shellCount || 0) > 0) {
+          Text(String(this.row.shellCount || 0) + ' 后台终端')
+            .fontSize(10)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(ACCENT_SHELL)
+            .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+            .borderRadius(999)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .flexShrink(0)
+        }
         if (this.row.kind === 'live-work' && (this.row.agentCount || 0) > 0 && this.row.activeToolName !== 'Agent') {
           Text((this.row.agentCount || 0) > 1 ? String(this.row.agentCount) + ' 子智能体' : '子智能体')
             .fontSize(10)
@@ -560,6 +618,43 @@ struct LiveWorkCard {
 
       if (this.expanded && this.canExpand()) {
         Column({ space: 4 }) {
+          if (this.row.liveShells && this.row.liveShells.length > 0) {
+            ForEach(this.row.liveShells, (sh: ActiveShellItem) => {
+              Row({ space: 6 }) {
+                Circle().width(6).height(6).fill(ACCENT_SHELL).flexShrink(0)
+                Text('后台终端')
+                  .fontSize(10).fontWeight(FontWeight.Medium).fontColor(ACCENT_SHELL)
+                  .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                  .borderRadius(4).backgroundColor($r('sys.color.comp_background_primary')).flexShrink(0)
+                Text((sh.label || sh.command || '运行中') + ' · 运行中')
+                  .fontSize(this.compact ? 11.5 : 12.5)
+                  .fontColor($r('sys.color.font_primary'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                Text(formatClockElapsed(this.baseStart(sh.startedAt || this.row.shellStartedAt || this.row.startedAt), this.nowMs))
+                  .fontSize(11).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND).flexShrink(0)
+              }.width('100%').alignItems(VerticalAlign.Center)
+                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .borderRadius(8)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+            }, (sh: ActiveShellItem) => 'sh:' + sh.key + ':' + (sh.taskId || '') + ':' + sh.phase)
+          } else if ((this.row.shellCount || 0) > 0) {
+            Row({ space: 6 }) {
+              Circle().width(6).height(6).fill(ACCENT_SHELL).flexShrink(0)
+              Text('后台终端')
+                .fontSize(10).fontWeight(FontWeight.Medium).fontColor(ACCENT_SHELL)
+                .padding({ left: 5, right: 5, top: 1.5, bottom: 1.5 })
+                .borderRadius(4).backgroundColor($r('sys.color.comp_background_primary')).flexShrink(0)
+              Text(this.shellTitle() + ' · 运行中')
+                .fontSize(this.compact ? 11.5 : 12.5)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+              Text(formatClockElapsed(this.baseStart(this.row.shellStartedAt || this.row.startedAt), this.nowMs))
+                .fontSize(11).fontFamily('monospace').fontWeight(FontWeight.Medium).fontColor(ACCENT_BRAND).flexShrink(0)
+            }.width('100%').alignItems(VerticalAlign.Center)
+              .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+              .borderRadius(8)
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+          }
           if (this.row.liveAgents && this.row.liveAgents.length > 0) {
             ForEach(this.row.liveAgents, (ag: ActiveAgentItem) => {
               Row({ space: 6 }) {
@@ -579,7 +674,7 @@ struct LiveWorkCard {
                 .borderRadius(8)
                 .backgroundColor($r('sys.color.comp_background_tertiary'))
             }, (ag: ActiveAgentItem) => 'ag:' + ag.key + ':' + ag.phase + ':' + (ag.activity || ''))
-          } else if (this.row.kind === 'live-work' && ((this.row.agentCount && this.row.agentCount > 0) || this.row.agentLabel)) {
+          } else if (this.row.kind === 'live-work' && ((this.row.agentCount && this.row.agentCount > 0) || (this.row.agentLabel && !(this.row.shellCount && this.row.shellCount > 0)))) {
             Row({ space: 6 }) {
               Circle().width(6).height(6).fill(ACCENT_BRAND).flexShrink(0)
               Text('子智能体')
@@ -975,6 +1070,13 @@ struct Index {
   @StorageProp('notifyOpenSid') @Watch('onNotifyOpenSid') notifyOpenSid: string = '';
   @StorageProp('unreadBadgeTotal') unreadBadgeTotal: number = 0;
   @StorageProp('unreadBadgeVersion') unreadBadgeVersion: number = 0;
+  @StorageProp('pushTokenStatus') pushTokenStatus: string = '等待获取';
+  @StorageProp('pushTokenPreview') pushTokenPreview: string = '';
+  @StorageProp('pushTokenSeq') @Watch('onPushTokenReady') pushTokenSeq: number = 0;
+  @State remotePushConfigured: boolean = false;
+  @State pushCopyFeedback: string = '';
+  private lastRegisteredPushKey: string = '';
+  private pushSyncInflight: boolean = false;
   @State showSplash: boolean = true;
   @State splashOpacity: number = 1;
   @State promptDetailOpen: boolean = false;
@@ -1064,6 +1166,8 @@ struct Index {
   @State unparsedPromptLines: string[] = [];
   @State answerDraft: string = '';
   @State copiedReplyId: string = '';
+  private lastUserSendAt: number = 0;
+  private questionMissCount: number = 0;
   @State foldWork: boolean = true;
   private records: Message[] = [];
   private sentEchoes: Message[] = [];
@@ -1244,7 +1348,7 @@ struct Index {
     return true;
   }
   private clearVisibleSessionBadge(): void {
-    if (this.selected && this.isViewingSessionForeground(this.selected) && taskNotifier.getSessionUnread(this.selected) > 0) {
+    if (this.selected && this.isViewingSessionForeground(this.selected)) {
       void taskNotifier.clearSessionUnread(this.selected);
     }
   }
@@ -1259,6 +1363,31 @@ struct Index {
   }
   private formatBadgeCount(count: number): string {
     return count > 99 ? '99+' : String(count);
+  }
+  private onPushTokenReady(): void {
+    void this.syncPushRegistration(false);
+  }
+  private async syncPushRegistration(force: boolean = false): Promise<void> {
+    if (!this.live || this.pushSyncInflight) return;
+    const token = harmonyPush.getToken();
+    if (!token) return;
+    const hostKey = this.hostId(this.host);
+    if (!hostKey) return;
+    const regKey = hostKey + ':' + token;
+    if (!force && regKey === this.lastRegisteredPushKey) return;
+    this.pushSyncInflight = true;
+    try {
+      const res = await this.core.registerPushDevice(harmonyPush.getDeviceId(), token);
+      if (res.registered) {
+        this.lastRegisteredPushKey = regKey;
+        this.remotePushConfigured = res.pushConfigured;
+        appLog.info('Push', 'Registered device on host pushConfigured=' + String(res.pushConfigured) + ' devices=' + String(res.deviceCount));
+      }
+    } catch (e) {
+      appLog.warn('Push', 'Remote push registration skipped: ' + ((e as Error).message || String(e)));
+    } finally {
+      this.pushSyncInflight = false;
+    }
   }
   private onNotifyOpenSid(): void {
     const sid = this.notifyOpenSid;
@@ -1295,6 +1424,7 @@ struct Index {
     const live = this.liveWorkRow;
     const stepCount = live?.liveSteps ? live.liveSteps.length : 0;
     const subagents = live?.agentCount ?? 0;
+    const shells = live?.shellCount ?? 0;
     const terminalIdle = this.isTerminalAuthoritativeIdle();
 
     let phase: LiveWorkPhase = 'idle';
@@ -1315,11 +1445,19 @@ struct Index {
       detail = this.question?.title ? this.question.title.slice(0, 56) : 'Claude 正在等待你的选择';
       actionId = 'question:' + (this.question?.id || 'menu');
     } else if (live && live.kind === 'live-agents') {
-      phase = 'agents';
-      shortTitle = subagents > 1 ? String(subagents) + '个代理' : '子代理';
-      detail = (live.agentLabel || live.text || '子代理运行中').slice(0, 64);
-      actionId = 'agents:' + live.id;
-      startedAtMs = live.agentStartedAt || live.startedAt;
+      if (shells > 0 && subagents === 0) {
+        phase = 'shells';
+        shortTitle = shells > 1 ? String(shells) + '个终端' : '后台终端';
+        detail = (live.shellLabel || live.text || '后台终端运行中').slice(0, 64);
+        actionId = 'shells:' + live.id + ':' + String(shells);
+        startedAtMs = live.shellStartedAt || live.startedAt;
+      } else {
+        phase = 'agents';
+        shortTitle = subagents > 1 ? String(subagents) + '个代理' : '子代理';
+        detail = (live.agentLabel || live.text || '子代理运行中').slice(0, 64);
+        actionId = 'agents:' + live.id;
+        startedAtMs = live.agentStartedAt || live.startedAt;
+      }
     } else if (terminalIdle) {
       phase = 'idle';
     } else if (live && live.activeToolName && live.activeToolName !== 'thinking') {
@@ -1353,6 +1491,14 @@ struct Index {
       startedAtMs = live?.cmdStartedAt || live?.startedAt;
     }
 
+    // Prevent resumed historical sessions from flashing an ancient turn timestamp while a fresh prompt is starting.
+    const now = Date.now();
+    if (this.lastUserSendAt > 0 && (this.sentEchoes.length > 0 || now - this.lastUserSendAt < 30_000)) {
+      if (!startedAtMs || startedAtMs < this.lastUserSendAt - 2000) {
+        startedAtMs = this.lastUserSendAt;
+      }
+    }
+
     liveViewActivity.sync({
       sid: sid,
       sessionTitle: title,
@@ -1362,7 +1508,8 @@ struct Index {
       actionId: actionId,
       startedAtMs: startedAtMs,
       stepCount: stepCount,
-      activeSubagents: subagents
+      activeSubagents: subagents,
+      activeShells: shells
     });
   }
   private evaluateTaskCompletionNotification(): void {
@@ -1383,6 +1530,7 @@ struct Index {
     if (!this.isTerminalAuthoritativeIdle()) return;
     let finishedMsg: Message | undefined = undefined;
     for (let i = this.messages.length - 1; i >= 0; i--) {
+      if (this.messages[i].kind === 'user') break;
       if (this.messages[i].turnStats) {
         finishedMsg = this.messages[i];
         break;
@@ -1401,15 +1549,21 @@ struct Index {
     const targetTitle = this.titleText || 'Claude Remote';
     const preview = finishedMsg && finishedMsg.kind === 'assistant' ? (finishedMsg.text || '') : '任务已完成，点击查看结果';
     const statsText = finishedMsg && finishedMsg.turnStats ? formatTurnStatsText(finishedMsg.turnStats) : '';
-    this.pendingNotifyTimer = setTimeout(() => {
-      this.pendingNotifyTimer = -1;
+    const emitCompletion = (): void => {
       if (this.selected !== targetSid || !this.wasWorkingForNotify) return;
       const stillWorking = Boolean(this.liveWorkRow) || this.screen.phase === 'busy' || this.screen.nativeInput === 'busy' || Boolean(this.screen.backgroundTasks);
       if (stillWorking || this.question || this.approvals.length > 0 || !this.isTerminalAuthoritativeIdle()) return;
       this.wasWorkingForNotify = false;
       this.lastNotifiedEndKey = endKey;
-      const addBadge = !this.isViewingSessionForeground(targetSid);
-      void taskNotifier.notifyTaskCompleted(this.core.context, targetSid, targetTitle, preview, statsText, addBadge);
+      const viewingForeground = this.isViewingSessionForeground(targetSid);
+      if (this.remotePushConfigured && !this.appForeground) {
+        // Cloud Push V3 already notifies & increments launcher badge via remote Stop hook; keep in-app unread in sync without double alert.
+        taskNotifier.incrementSessionUnread(targetSid, false);
+        appLog.info('Notify', 'Deferred duplicate local alert to cloud push sid=' + targetSid.slice(0, 8));
+      } else {
+        const addBadge = !viewingForeground;
+        void taskNotifier.notifyTaskCompleted(this.core.context, targetSid, targetTitle, preview, statsText, addBadge);
+      }
       liveViewActivity.sync({
         sid: targetSid,
         sessionTitle: targetTitle,
@@ -1420,7 +1574,16 @@ struct Index {
         stepCount: 0,
         activeSubagents: 0
       });
-    }, 1200);
+    };
+    const settleDelayMs = !this.appForeground ? 0 : 400;
+    if (settleDelayMs === 0) {
+      emitCompletion();
+      return;
+    }
+    this.pendingNotifyTimer = setTimeout(() => {
+      this.pendingNotifyTimer = -1;
+      emitCompletion();
+    }, settleDelayMs);
   }
   private clearReconnectTimer(): void {
     if (this.reconnectTimer >= 0) {
@@ -1507,7 +1670,7 @@ struct Index {
         }
         return;
       }
-      if (this.selected && this.selected === this.core.sid && this.core.identity && (!this.panel || this.panel==='usage') && !this.previewing) this.refresh();
+      if (this.selected && this.selected === this.core.sid && this.core.identity && (this.wasWorkingForNotify || ((!this.panel || this.panel==='usage') && !this.previewing))) this.refresh();
       else if (this.conflict && this.selected === this.conflict.session.id && !this.panel && !this.previewing) {
         this.pollConflict();
         if (this.connectedSids.length > 0) void this.core.drainBackground();
@@ -1540,17 +1703,21 @@ struct Index {
       if (this.wasWorkingForNotify && this.selected && this.selected === this.core.sid && this.core.identity) {
         void this.refresh();
       } else if (ticks % 3 === 0) {
-        void this.core.keepalive().then((ok: boolean) => {
-          if (!ok && !this.connecting && !this.resumePromise && this.canAutoReconnect()) {
-            appLog.warn('SSH', 'Background keepalive failed, triggering auto-reconnect');
-            this.live = false;
-            this.ready = false;
-            this.exclusive = false;
-            void this.ensureAliveAfterResume(true, 'bg-keepalive');
-          }
-        });
+        if (this.selected && this.selected === this.core.sid && this.core.identity) {
+          void this.refresh();
+        } else {
+          void this.core.keepalive().then((ok: boolean) => {
+            if (!ok && !this.connecting && !this.resumePromise && this.canAutoReconnect()) {
+              appLog.warn('SSH', 'Background keepalive failed, triggering auto-reconnect');
+              this.live = false;
+              this.ready = false;
+              this.exclusive = false;
+              void this.ensureAliveAfterResume(true, 'bg-keepalive');
+            }
+          });
+        }
       }
-    }, 6000);
+    }, 3000);
   }
   private stopBgKeepalive(): void {
     if (this.bgKeepaliveTimer >= 0) {
@@ -1566,6 +1733,7 @@ struct Index {
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       backgroundKeepAlive.setDesired(true);
+      void this.syncPushRegistration(false);
       return true;
     }
     if (this.connectPromise) return this.connectPromise;
@@ -1589,6 +1757,7 @@ struct Index {
             this.clearReconnectTimer();
             if (this.issue === this.refreshError || isSshTransportError(this.issue) || /SSH|连接|断开/.test(this.issue)) this.issue = '';
             backgroundKeepAlive.setDesired(true);
+            void this.syncPushRegistration(false);
             if (!this.selected || this.workspace) this.maybeWarmSyncSavedList();
           }
           return this.hostId(this.host) === targetId;
@@ -1701,7 +1870,7 @@ struct Index {
   }
   private onAppResume(): void {
     if (this.appResumeSeq > 0) {
-      this.clearVisibleSessionBadge();
+      void taskNotifier.clearAllUnread();
       this.reconnectAttempt = 0;
       this.clearReconnectTimer();
       this.startPolling();
@@ -1791,8 +1960,11 @@ struct Index {
     if (this.liveWorkRow) count += 1;
     count += this.approvals.length;
     if (this.screen.openMenuField && this.screen.canControl) count += 1;
-    if (this.question && !this.approvals.length) count += 1;
-    count += this.queue.filter((v: QueuedItem) => !v.guide).length;
+    if (this.question && !this.approvals.length) {
+      count += 1;
+    } else if (!this.question && !this.approvals.length && !this.screen.openMenuField && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
+      count += 1;
+    }
     return count;
   }
   private updateBottomState(last?: number): void {
@@ -2071,8 +2243,19 @@ struct Index {
           this.exclusive = taken.exclusive === true;
         }
       }
-      const prevQuestionId = this.question?.id;
-      const question = data.promptLines ? parseTerminalPromptLines(data.promptLines, data.promptStyledLines) : undefined;
+      const prevQuestion = this.question;
+      const prevQuestionId = prevQuestion?.id;
+      const parsedQuestion = data.promptLines ? parseTerminalPromptLines(data.promptLines, data.promptStyledLines) : undefined;
+      let question = parsedQuestion;
+      if (parsedQuestion) {
+        this.questionMissCount = 0;
+      } else if (prevQuestion && (this.screen.phase === 'menu' || this.screen.phase === 'approval') && this.questionMissCount < 1) {
+        // Hold the active AskUserQuestion card across a single transient redraw frame so input/selection never flickers.
+        this.questionMissCount += 1;
+        question = prevQuestion;
+      } else {
+        this.questionMissCount = 0;
+      }
       if (question?.id !== prevQuestionId) {
         this.answerDraft = '';
         this.promptDetailOpen = false;
@@ -2187,6 +2370,8 @@ struct Index {
     if (!sameSession) {
       this.resetFileExistsCache();
       this.resetNotifyState();
+      this.lastUserSendAt = 0;
+      this.questionMissCount = 0;
     }
     this.parsedAttachments.clear();
     this.lastPersistedOffset = cached.tailOffset;
@@ -2280,6 +2465,8 @@ struct Index {
       if (!sameSession) {
       this.resetFileExistsCache();
       this.resetNotifyState();
+      this.lastUserSendAt = 0;
+      this.questionMissCount = 0;
     }
       this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
       this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
@@ -2345,6 +2532,7 @@ struct Index {
       this.live = true;
       this.lastLinkCheckAt = Date.now();
       backgroundKeepAlive.setDesired(true);
+      void this.syncPushRegistration(false);
     }
     const action=this.afterPairing; this.afterPairing='';
     this.dismiss(); this.workspace = true;
@@ -3279,7 +3467,7 @@ struct Index {
   private updateRows(): void {
     const terminalBusy = this.screen.phase === 'busy' || this.screen.nativeInput === 'busy';
     const terminalIdle = this.isTerminalAuthoritativeIdle();
-    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy, terminalIdle);
+    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy, terminalIdle, this.sentEchoes.length > 0);
     let liveRow: Message | undefined = undefined;
     if (rows.length > 0 && (rows[rows.length - 1].kind === 'live-work' || rows[rows.length - 1].kind === 'live-agents')) {
       liveRow = rows.pop();
@@ -3319,13 +3507,19 @@ struct Index {
   private async saveQueue(): Promise<void> {
     await this.core.save(this.storage('queue-' + this.selected),JSON.stringify(this.queue));
   }
-  private async guide(): Promise<void> {
-    const item = this.queue.find((v: QueuedItem) => v.id === this.chosenQueueId);
+  private async guide(targetItemId?: string): Promise<void> {
+    const id = targetItemId || this.chosenQueueId;
+    const item = this.queue.find((v: QueuedItem) => v.id === id);
     if (this.queue.some((v:QueuedItem) => !!v.guide) || !item || item.uncertain) throw Error('请先核对这条消息的远端回执');
     let state = await this.core.control('read');
     if (!state.exclusive && state.view?.canControl === true) {
       await this.takeoverQuietPeers();
       state = await this.core.control('read');
+    }
+    if (!state.exclusive) {
+      appLog.warn('Steer', 'Not exclusive clients=' + String(state.view?.attachedClients || 0) +
+        ' idle=' + String(state.view?.peerIdleSeconds ?? -1) + ' canControl=' + String(state.view?.canControl === true));
+      throw Error('另一台设备正在连接，请先点击「独占接管」后再插话');
     }
     if (writablePrompt(state.view, state.exclusive === true)) {
       let claimed = false;
@@ -3350,36 +3544,94 @@ struct Index {
         throw e as Error;
       }
     }
-    if (/^[!/]/.test(item.text.trimStart()) || item.text !== item.text.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(item.text)) throw Error('这条消息只支持普通排队');
+    const invalidReason = validateSteerText(item.text);
+    if (invalidReason) throw Error(invalidReason);
     if (state.view?.phase === 'approval' || state.view?.phase === 'menu' || (state.promptLines && parseTerminalPromptLines(state.promptLines, state.promptStyledLines))) {
       await this.refresh(state);
       throw Error('远端正在等待选择或确认，请先在对话底部处理后再发送');
     }
-    if (!state.exclusive || state.view?.phase !== 'busy' || state.view?.nativeInput !== 'busy' || !state.view?.sendNow || !state.view?.generation) {
-      throw Error('当前运行状态不支持引导，消息已保留在队列');
+    // Terminal may be mid-redraw on a single poll frame; retry one quick read before declining.
+    if (state.view?.phase === 'busy' && state.view?.nativeInput !== 'busy') {
+      await new Promise<void>((resolve) => setTimeout(resolve, 350));
+      state = await this.core.control('read');
+      if (writablePrompt(state.view, state.exclusive === true)) {
+        const sent = await this.sendVisible(item.text, async () => {
+          const remaining = this.queue.filter((v: QueuedItem) => v.id !== item.id);
+          await this.core.save(this.storage('queue-' + this.selected), JSON.stringify(remaining));
+          this.queue = remaining;
+        });
+        if (sent) {
+          this.dismiss();
+          await this.refresh();
+          return;
+        }
+      }
     }
-    const page=await this.core.messages();
+    if (state.view?.queuedOnScreen === true) {
+      appLog.warn('Steer', 'Blocked by queuedOnScreen phase=' + String(state.view?.phase));
+      throw Error('远端终端已有排队消息，已保留在队列，请等其发出后再插话');
+    }
+    if (!state.exclusive || state.view?.phase !== 'busy' || state.view?.nativeInput !== 'busy' || !state.view?.generation) {
+      appLog.warn('Steer', 'Unavailable exclusive=' + String(state.exclusive === true) +
+        ' phase=' + String(state.view?.phase || '') +
+        ' nativeInput=' + String(state.view?.nativeInput || '') +
+        ' sendNow=' + String(state.view?.sendNow === true) +
+        ' bg=' + String(state.view?.backgroundTasks || '') +
+        ' gen=' + String(state.view?.generation || ''));
+      if (state.view?.phase === 'draft') {
+        throw Error('远端终端输入框已有草稿，请先清空后再插话');
+      }
+      throw Error('远端正在重绘或输入框暂不可插话，消息已保留在队列，请稍后重试');
+    }
+    const page = await this.core.messages();
     this.applyLivePage(page);
     if (!this.core.atTail) throw Error('正在同步会话记录，请稍后再试');
-    const marked=await prepareGuide(item,page.identity,page.offset,this.core.identity);
-    this.queue=this.queue.map((v:QueuedItem) => v.id===item.id ? marked : v);
-    try { await this.saveQueue(); } catch(e) {
-      this.queue=this.queue.map((v:QueuedItem) => v.id===item.id ? item : v);
+    const marked = await prepareGuide(item, page.identity, page.offset, this.core.identity);
+    this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? marked : v);
+    try { await this.saveQueue(); } catch (e) {
+      this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? item : v);
       throw Error((e as Error).message);
     }
-    this.dismiss(); this.updateRows();
-    const result=await this.core.steer(item.text,state.view.generation);
-    this.queue=this.queue.map((v:QueuedItem) => v.id!==item.id ? v : result==='unavailable' ? item : withGuideState(marked,result));
-    await this.saveQueue(); this.updateRows();
-    if (result==='unavailable') { this.panel='queuedItem'; throw Error('远端未接受引导，消息仍在队列中'); }
+    this.dismiss();
+    this.lastUserSendAt = Date.now();
+    this.updateRows();
+    this.scrollToLatest(false);
+    let res: SteerResult;
+    if (state.view.sendNow === true) {
+      res = await this.core.steer(item.text, state.view.generation);
+      if (res.status === 'unavailable' && (!res.reason || /队列为空|账本|部署|版本|核实/.test(res.reason))) {
+        // Fallback to Mac-aligned direct PTY steer when remote ledger/deployment preflight rejects a valid busy empty prompt.
+        appLog.info('Steer', 'Falling back to direct PTY steer after send-now refusal: ' + (res.reason || ''));
+        res = await this.core.directSteer(item.text, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+      }
+    } else {
+      res = await this.core.directSteer(item.text, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+    }
+    this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id ? v : res.status === 'unavailable' ? item : withGuideState(marked, res.status));
+    await this.saveQueue();
+    this.updateRows();
+    if (res.status === 'unavailable') {
+      throw Error(res.reason || '远端未接受立即插话，消息仍在队列中');
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
     await this.refresh();
   }
-  private async withdraw(): Promise<void> {
-    const item = this.queue.find((v: QueuedItem) => v.id === this.chosenQueueId);
+  private async withdraw(targetItemId?: string): Promise<void> {
+    const id = targetItemId || this.chosenQueueId;
+    const item = this.queue.find((v: QueuedItem) => v.id === id);
     if (!item) return;
     this.draft = this.draft ? this.draft + '\n' + item.text : item.text;
-    await this.core.save(this.storage('draft-' + this.selected),this.draft);
-    this.queue = this.queue.filter((v: QueuedItem) => v.id !== item.id); await this.saveQueue(); this.dismiss();
+    await this.core.save(this.storage('draft-' + this.selected), this.draft);
+    this.queue = this.queue.filter((v: QueuedItem) => v.id !== item.id);
+    await this.saveQueue();
+    this.dismiss();
+  }
+  private async removeQueuedItem(targetItemId: string): Promise<void> {
+    const item = this.queue.find((v: QueuedItem) => v.id === targetItemId);
+    if (!item) return;
+    this.queue = this.queue.filter((v: QueuedItem) => v.id !== item.id);
+    await this.saveQueue();
+    this.dismiss();
   }
   private async saveAttachments():Promise<void> {
     const stable=this.attachments.map((a:Attachment):Attachment => ({path:a.path,name:a.name,photo:a.photo,thumb:a.thumb}));
@@ -3549,6 +3801,7 @@ struct Index {
     const offset=this.core.cursor;
     if (!await this.core.send(text,claim)) return false;
     if (!text.trimStart().startsWith('/')) {
+      this.lastUserSendAt = Date.now();
       this.sentEchoes.push({id:'sent-'+util.generateRandomUUID(),kind:'user',text:text.replace(/\r\n?/g,'\n'),logOffset:offset});
       this.updateRows(); this.scrollToLatest(false);
     }
@@ -3593,6 +3846,7 @@ struct Index {
     void this.saveAttachments();
     void this.core.save(this.storage('draft-' + targetSid), '');
     if (echoId) {
+      this.lastUserSendAt = Date.now();
       this.sentEchoes.push({
         id: echoId,
         kind: 'user',
@@ -3677,6 +3931,10 @@ struct Index {
       return;
     }
     this.lastControlAt = 0;
+    if (!payload.trimStart().startsWith('/')) {
+      this.notifySid = targetSid;
+      this.wasWorkingForNotify = true;
+    }
     setTimeout(() => {
       if (this.selected === targetSid && this.live && !this.polling) {
         void this.refresh();
@@ -4554,7 +4812,7 @@ struct Index {
                   bottom: (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result' || m.inProcess) ? 2 : 6
                 })
             }
-          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + ((m.kind === 'user' && this.bodyOf(m).files.length > 0) || (m.kind === 'assistant' && m.text.includes('![')) ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : '') + (m.liveProse ? ':lp' : '') + (m.suppressAuthor ? ':sa' : '') + (this.effWidthVp() >= 600 ? ':W' : ':N'))
+          },(m: Message) => m.id + ':' + this.chatBodySize() + (m.kind==='command-divider' ? (m.revision || '') : m.kind === 'process' ? String(m.expanded) + ':' + m.text : m.id.startsWith('guide-') ? String(this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) : '') + (m.turnStats ? ':' + m.turnStats.finishedAt + ':' + m.turnStats.totalTokens : '') + (m.kind === 'assistant' && this.refs(m).length > 0 ? ':f' + String(this.fileExistsVersion) : '') + ((m.kind === 'user' && this.bodyOf(m).files.length > 0) || (m.kind === 'assistant' && m.text.includes('![')) ? ':t' + String(this.sentThumbVersion) : '') + (m.inProcess ? ':p' : '') + (m.liveProse ? ':lp' : '') + (m.suppressAuthor ? ':sa' : '') + (this.effWidthVp() >= 600 ? ':W' : ':N'))
           if (this.liveWorkRow) {
             ListItem() {
               Column() {
@@ -4640,30 +4898,6 @@ struct Index {
           } } else if (!this.question && !this.approvals.length && !this.screen.openMenuField && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) { ListItem() {
             Column() { this.fallbackPromptCard() }.width('100%').padding({right:16,top:6,bottom:6})
           } }
-          ForEach(this.queue.filter((v:QueuedItem) => !v.guide),(item: QueuedItem) => { ListItem() {
-            Row({space:8}) {
-              Blank()
-              Column({space:3}) {
-                if (this.queuedBody(item).body) { Text(this.queuedBody(item).body).id('queuedText-' + item.id).fontSize(this.chatBodySize()).lineHeight(this.chatLineHeight()).maxLines(3) }
-                if (this.queuedBody(item).files.length) {
-                  Flex({wrap:FlexWrap.Wrap,justifyContent:FlexAlign.End}) {
-                    ForEach(this.queuedBody(item).files,(a:Attachment,i:number) => {
-                      this.attachmentLink(a, attachmentDisplayName(this.queuedBody(item).files, i))
-                    },(a:Attachment,i:number) => a.path + ':' + i + ':' + String(this.sentThumbVersion))
-                  }
-                }
-                Text(item.uncertain ? '待核对' : '待发送').fontSize(12).fontColor($r('sys.color.font_secondary'))
-              }.alignItems(HorizontalAlign.End).margin({top:10}).constraintSize({maxWidth:'75%'})
-              Button() {
-                Row({space:3}) {
-                  Circle().width(3.5).height(3.5).fill($r('sys.color.font_secondary'))
-                  Circle().id('queuedDot-' + item.id).width(3.5).height(3.5).fill($r('sys.color.font_secondary'))
-                  Circle().width(3.5).height(3.5).fill($r('sys.color.font_secondary'))
-                }
-              }.id('queuedMenu-' + item.id).width(44).height(44).padding(0).backgroundColor(Color.Transparent)
-                .accessibilityText('消息操作').onClick(() => { this.chosenQueueId=item.id; this.panel='queuedItem'; })
-            }.width('100%').alignItems(VerticalAlign.Top).padding({right:16})
-          } },(item: QueuedItem) => item.id + String(item.uncertain))
         }.id('chatHistoryList').width('100%').height('100%')
          .onAppear(() => { if (this.pendingScrollToBottom) this.scrollToLatest(false); })
          .onAreaChange((_old:Area,area:Area) => { this.chatHeight=Number(area.height); })
@@ -4743,6 +4977,70 @@ struct Index {
                 await this.refresh(taken);
               }))
           }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2}).alignItems(VerticalAlign.Center)
+        }
+        if (this.queue.filter((v: QueuedItem) => !v.guide).length > 0) {
+          // Docked Queue Tray directly above the composer (mirrors macOS design):
+          // theme-matched surface with 3 compact 1-tap actions: steer now, edit in composer, remove from queue.
+          Column({ space: 6 }) {
+            ForEach(this.queue.filter((v: QueuedItem) => !v.guide), (item: QueuedItem, qIdx: number) => {
+              Row({ space: 6 }) {
+                Text(item.uncertain ? '待核对' : '待发')
+                  .fontSize(10.5)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(item.uncertain ? ACCENT_ORANGE : ACCENT_BRAND)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(6)
+                  .backgroundColor($r('sys.color.comp_background_primary'))
+                  .flexShrink(0)
+                Text(this.queuedBody(item).body || (this.queuedBody(item).files.length > 0 ? '[附件 ' + String(this.queuedBody(item).files.length) + ' 项]' : item.text))
+                  .id('queuedText-' + item.id)
+                  .fontSize(this.isCompactLandscape() ? 12.5 : 13.5)
+                  .fontColor($r('sys.color.font_primary'))
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                Row({ space: 2 }) {
+                  if (!item.uncertain) {
+                    Button({ type: ButtonType.Circle }) {
+                      SymbolGlyph($r('sys.symbol.paperplane'))
+                        .fontSize(15)
+                        .fontColor([qIdx === 0 && !this.busy && this.ready ? ACCENT_BRAND : $r('sys.color.font_secondary')])
+                    }.id('queuedSteer-' + item.id)
+                      .width(32).height(32).padding(0)
+                      .backgroundColor($r('sys.color.comp_background_primary'))
+                      .enabled(qIdx === 0 && !this.busy && this.ready && !this.queue.some((v: QueuedItem) => !!v.guide))
+                      .accessibilityText('立即插话发送')
+                      .onClick(() => this.run(() => this.guide(item.id)))
+                  }
+                  Button({ type: ButtonType.Circle }) {
+                    SymbolGlyph($r('sys.symbol.square_and_pencil'))
+                      .fontSize(15)
+                      .fontColor([$r('sys.color.font_primary')])
+                  }.id('queuedEdit-' + item.id)
+                    .width(32).height(32).padding(0)
+                    .backgroundColor($r('sys.color.comp_background_primary'))
+                    .accessibilityText('编辑待发消息')
+                    .onClick(() => this.run(() => this.withdraw(item.id)))
+                  Button({ type: ButtonType.Circle }) {
+                    SymbolGlyph($r('sys.symbol.trash'))
+                      .fontSize(15)
+                      .fontColor(['#D9534F'])
+                  }.id('queuedRemove-' + item.id)
+                    .width(32).height(32).padding(0)
+                    .backgroundColor($r('sys.color.comp_background_primary'))
+                    .accessibilityText('移出队列')
+                    .onClick(() => this.run(() => this.removeQueuedItem(item.id)))
+                }.alignItems(VerticalAlign.Center).flexShrink(0)
+              }.width('100%')
+                .alignItems(VerticalAlign.Center)
+                .padding({ left: 10, right: 8, top: 7, bottom: 7 })
+                .borderRadius(14)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+                .border({ width: 0.6, color: $r('sys.color.comp_divider'), radius: 14 })
+            }, (item: QueuedItem) => item.id + ':' + String(item.uncertain) + ':' + item.text)
+          }.id('dockedQueueTray')
+            .width('100%')
+            .padding({ left: 10 + (this.rail && this.effWidthVp() >= 600 ? 0 : this.edgeLeft), right: 10 + this.edgeRight, top: 4, bottom: 2 })
         }
         if (this.uploading) {
           Row({space:8}) {
@@ -4944,6 +5242,37 @@ struct Index {
             }.id('settingLogs').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16})
               .onClick(() => { this.refreshLogs('ALL'); this.panel='logs'; this.issue=''; })
             Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
+            Row({space:10}) {
+              SymbolGlyph($r('sys.symbol.bell')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
+              Column({space:2}) {
+                Text('华为云推送').fontSize(16)
+                Text(this.pushCopyFeedback
+                  ? this.pushCopyFeedback
+                  : (this.remotePushConfigured ? '远端已就绪 · ' : (this.pushTokenStatus + (this.pushTokenPreview ? ' · ' : ''))) + (this.pushTokenPreview || '未获取令牌'))
+                  .fontSize(12).fontColor($r('sys.color.font_secondary'))
+                  .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              if (this.pushTokenPreview) {
+                Button('复制', {type:ButtonType.Normal})
+                  .id('copyPushTokenBtn')
+                  .height(30).padding({left:10,right:10}).borderRadius(8).fontSize(12)
+                  .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_secondary'))
+                  .onClick(() => {
+                    void harmonyPush.copyTokenToClipboard().then((ok: boolean) => {
+                      this.pushCopyFeedback = ok ? '已复制 Push Token' : '暂无 Token';
+                      setTimeout(() => { this.pushCopyFeedback = ''; }, 2400);
+                    });
+                  })
+              }
+              Button('刷新', {type:ButtonType.Normal})
+                .id('refreshPushTokenBtn')
+                .height(30).padding({left:10,right:10}).borderRadius(8).fontSize(12)
+                .fontColor($r('sys.color.font_primary')).backgroundColor($r('sys.color.comp_background_secondary'))
+                .onClick(() => {
+                  void harmonyPush.obtainToken(true).then(() => this.syncPushRegistration(true));
+                })
+            }.id('settingHuaweiPush').width('100%').constraintSize({minHeight:54}).padding({left:16,right:16})
+            Divider().margin({left:52,right:16}).color($r('sys.color.comp_divider'))
             Row({space:12}) {
               SymbolGlyph($r('sys.symbol.clock')).fontSize(20).width(24).fontColor([$r('app.color.workspace_icon')])
               Text('本地会话缓存').layoutWeight(1).fontSize(16)
@@ -5049,8 +5378,9 @@ struct Index {
           await this.attach(s,true);
         }))
       } else if (this.panel === 'queuedItem') {
-        this.toolRow('引导','','none', () => this.run(() => this.guide()))
+        this.toolRow('立即插话发送','','none', () => this.run(() => this.guide()))
         this.toolRow('撤回到输入框','','none', () => this.run(() => this.withdraw()))
+        this.toolRow('移出队列','','none', () => this.run(() => this.removeQueuedItem(this.chosenQueueId)))
       } else if (this.panel === 'usage') {
         if (!this.meters.length) {
           Text('等待远端回传用量…').fontSize(14).fontColor($r('sys.color.font_secondary'))

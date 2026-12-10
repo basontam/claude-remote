@@ -27,6 +27,7 @@ export interface SessionMetaRecord {
 }
 
 const DB_NAME: string = 'claude_remote_cache.db';
+const CACHE_SCHEMA_VERSION: string = '2';
 
 function serializeCompactMessage(m: Message): string {
   if (m.kind === 'thinking' && m.text && m.text.length > 360) {
@@ -46,7 +47,9 @@ function serializeCompactMessage(m: Message): string {
       failed: m.failed,
       patch: m.patch ? (m.patch.length > 4000 ? m.patch.slice(0, 4000) + '\n…' : m.patch) : undefined,
       agentPhase: m.agentPhase,
-      stoppedAgentTask: m.stoppedAgentTask
+      stoppedAgentTask: m.stoppedAgentTask,
+      backgroundTaskId: m.backgroundTaskId,
+      stoppedShellTask: m.stoppedShellTask
     };
     return JSON.stringify(slim);
   }
@@ -94,6 +97,26 @@ export class LocalStore {
           'min_pos INTEGER NOT NULL, max_pos INTEGER NOT NULL, updated_at INTEGER NOT NULL, ' +
           'PRIMARY KEY(host_id, sid))'
         );
+        await rdb.executeSql(
+          'CREATE TABLE IF NOT EXISTS cache_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)'
+        );
+        let curVer = '';
+        const verRs = await rdb.querySql("SELECT v FROM cache_meta WHERE k = 'schema_version'");
+        try {
+          if (verRs.goToFirstRow()) curVer = verRs.getString(0);
+        } finally {
+          verRs.close();
+        }
+        if (curVer !== CACHE_SCHEMA_VERSION) {
+          // One-time refresh of cached transcript events so newly parsed background/thinkingSummary fields populate cleanly.
+          await rdb.executeSql('DELETE FROM messages');
+          await rdb.executeSql('DELETE FROM sync_state');
+          await rdb.executeSql(
+            "INSERT OR REPLACE INTO cache_meta (k, v) VALUES ('schema_version', ?)",
+            [CACHE_SCHEMA_VERSION]
+          );
+          appLog.info('LocalStore', 'Migrated transcript cache to schema v' + CACHE_SCHEMA_VERSION);
+        }
         this.store = rdb;
         appLog.info('LocalStore', 'SQLite RDB ready in ' + String(Date.now() - t0) + 'ms');
         return rdb;

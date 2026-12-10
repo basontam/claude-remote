@@ -4,7 +4,7 @@ import { image } from '@kit.ImageKit';
 import { liveViewManager } from '@kit.LiveViewKit';
 import { appLog } from './AppLog';
 
-export type LiveWorkPhase = 'working' | 'thinking' | 'tool' | 'agents' | 'approval' | 'question' | 'finished' | 'idle';
+export type LiveWorkPhase = 'working' | 'thinking' | 'tool' | 'agents' | 'shells' | 'approval' | 'question' | 'finished' | 'idle';
 
 export interface LiveViewSyncInput {
   sid: string;
@@ -16,6 +16,7 @@ export interface LiveViewSyncInput {
   startedAtMs?: number;
   stepCount: number;
   activeSubagents: number;
+  activeShells?: number;
 }
 
 export interface LiveToolCopy {
@@ -24,7 +25,7 @@ export interface LiveToolCopy {
 }
 
 export function isWorkingLivePhase(phase: LiveWorkPhase): boolean {
-  return phase === 'working' || phase === 'thinking' || phase === 'tool' || phase === 'agents';
+  return phase === 'working' || phase === 'thinking' || phase === 'tool' || phase === 'agents' || phase === 'shells';
 }
 
 export function livePhaseTitle(phase: LiveWorkPhase): string {
@@ -33,6 +34,7 @@ export function livePhaseTitle(phase: LiveWorkPhase): string {
     case 'thinking': return '正在思考';
     case 'tool': return '正在执行工具';
     case 'agents': return '子代理运行中';
+    case 'shells': return '后台终端运行中';
     case 'approval': return '等待审批';
     case 'question': return '等待选择';
     case 'finished': return '回合已结束';
@@ -192,15 +194,18 @@ class LiveViewActivityService {
     if (now < this.backoffUntilMs) return;
 
     const working = isWorkingLivePhase(input.phase);
-    if (input.actionId !== this.lastActionId || this.actionStartedAtMs <= 0) {
+    const sidChanged = Boolean(this.activeSid && input.sid !== this.activeSid);
+    if (sidChanged || input.actionId !== this.lastActionId || this.actionStartedAtMs <= 0) {
       this.lastActionId = input.actionId;
-      const candidate = input.startedAtMs && input.startedAtMs > 0 && input.startedAtMs <= now + 5000
+      const maxAgeMs = (input.phase === 'agents' || input.phase === 'shells') ? 12 * 3600 * 1000 : 30 * 60 * 1000;
+      const candidate = input.startedAtMs && input.startedAtMs > 0 && input.startedAtMs <= now + 5000 && (now - input.startedAtMs) <= maxAgeMs
         ? Math.min(input.startedAtMs, now)
         : now;
       this.actionStartedAtMs = candidate;
     }
 
-    const sig = input.sid + '|' + input.phase + '|' + input.shortTitle + '|' + input.detail + '|' + input.sessionTitle + '|' + String(input.stepCount) + '|' + String(input.activeSubagents);
+    const activeShells = input.activeShells ?? 0;
+    const sig = input.sid + '|' + input.phase + '|' + input.shortTitle + '|' + input.detail + '|' + input.sessionTitle + '|' + String(input.stepCount) + '|' + String(input.activeSubagents) + '|' + String(activeShells);
     const changed = sig !== this.lastSignature || !this.active;
     const heartbeatDue = working && this.active && (now - this.lastPushAtMs >= 6000);
     if (!changed && !heartbeatDue) return;
@@ -219,7 +224,8 @@ class LiveViewActivityService {
       actionId: input.actionId,
       startedAtMs: this.actionStartedAtMs,
       stepCount: input.stepCount,
-      activeSubagents: input.activeSubagents
+      activeSubagents: input.activeSubagents,
+      activeShells: activeShells
     };
     const strideFrame = this.stride;
     this.enqueue(() => this.pushActive(snapshot, strideFrame));
@@ -263,19 +269,34 @@ class LiveViewActivityService {
     const titleText = (input.detail || livePhaseTitle(input.phase)).slice(0, 64);
     const cleanSession = (input.sessionTitle || 'Claude Remote').trim().slice(0, 40);
     const accentHex = attention ? '#FFF5A33D' : (finished ? '#FF4CCC8F' : '#FFE28C68');
+    const activeShells = input.activeShells ?? 0;
     const statusLabel = input.activeSubagents > 1
       ? input.shortTitle + ' ×' + String(input.activeSubagents)
-      : (input.stepCount > 0 && working ? input.shortTitle + ' · 第' + String(input.stepCount) + '步' : input.shortTitle);
+      : (activeShells > 1
+        ? input.shortTitle + ' ×' + String(activeShells)
+        : (input.stepCount > 0 && working ? input.shortTitle + ' · 第' + String(input.stepCount) + '步' : input.shortTitle));
 
     const contentLines: Array<liveViewManager.RichText> = [
       { text: cleanSession, textColor: '#FF6B7280' },
       { text: ' · ' + statusLabel, textColor: accentHex }
     ];
 
+    const progressVal = finished ? 100 : (attention ? 82 : Math.min(92, Math.max(15, 18 + input.stepCount * 8)));
+    const layoutData: liveViewManager.ProgressLayout = {
+      layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PROGRESS,
+      progress: progressVal,
+      color: accentHex,
+      backgroundColor: '#33FFFFFF',
+      indicatorType: liveViewManager.IndicatorType.INDICATOR_TYPE_UNDISPLAYED,
+      lineType: liveViewManager.LineType.LINE_TYPE_NORMAL_SOLID_LINE,
+      nodeIcons: []
+    };
+
     const primaryData: liveViewManager.PrimaryData = {
       title: titleText,
       content: contentLines,
-      keepTime: keepMinutes
+      keepTime: keepMinutes,
+      layoutData: layoutData
     };
     if (clickAgent) {
       primaryData.clickAction = clickAgent;

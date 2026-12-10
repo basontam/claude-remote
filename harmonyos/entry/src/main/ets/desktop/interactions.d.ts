@@ -2,6 +2,7 @@ export interface NativeReceipt {commandId?:string;deliveryId?:string;operation?:
 export interface UsageInfo {input?:number;output?:number;cacheCreate?:number;cacheRead?:number;messageId?:string}
 export interface LiveStep {id:string;name?:string;text:string;command?:string;detail?:string;running?:boolean;failed?:boolean;startedAt?:number;finishedAt?:number;durationMs?:number}
 export interface ActiveAgentItem {key:string;name:string;activity?:string;startedAt:number;phase:string}
+export interface ActiveShellItem {key:string;taskId?:string;label:string;command:string;startedAt:number;phase:string}
 export interface TurnStats {finishedAt:number;durationMs:number;totalTokens:number}
 export interface ActiveAgentRef {key:string;childId?:string}
 export interface AgentEventPayload {key?:string;record?:string;childId?:string;taskId?:string|null;phase?:string}
@@ -12,6 +13,16 @@ export interface Message {
   agentCount?:number;
   agentStartedAt?:number;
   liveAgents?:ActiveAgentItem[];
+  shellCount?:number;
+  shellLabel?:string;
+  shellStartedAt?:number;
+  liveShells?:ActiveShellItem[];
+  focusPhrase?:string;
+  background?:boolean;
+  description?:string;
+  backgroundTaskId?:string;
+  stoppedShellTask?:string;
+  thinkingSummary?:boolean;
   summaryHeadline?:string;
   failedCount?:number;
   liveProse?:boolean;
@@ -61,5 +72,5 @@ export interface QuestionAction { type:string; index?:number; text?:string }
 export interface KeyStep { data:string; delayMs:number }
 export function parseTerminalPromptLines(lines:string[], styledLines?:string[]): Question | undefined;
 export function buildPromptKeystrokes(question:Question,action:QuestionAction): KeyStep[];
-export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean,terminalIdle?:boolean): Message[];
+export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean,terminalIdle?:boolean,hasPendingNewTurn?:boolean): Message[];
 export function activeAgentRefs(records:Message[]): ActiveAgentRef[];
