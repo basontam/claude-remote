@@ -49,7 +49,8 @@ public sealed partial class BootstrapService
                 raise
             sys.exit()
         st = os.fstat(folder)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        # Linux may inherit setgid from the project directory; this grants no group access.
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o700, 0o2700):
             raise ValueError('首包归档目录不是当前用户的私有目录')
         fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

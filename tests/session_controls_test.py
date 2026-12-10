@@ -268,6 +268,37 @@ class SendNowTest(unittest.TestCase):
     upper = ["普通历史", "", "✻ 正在处理…", "──────"]
     footer = ["──────", "Esc to interrupt"]
 
+    def test_sudo_monitor_must_connect_the_pane_to_the_foreground_docker_pty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def proc(pid, name, parent, group, session, tty, foreground):
+                directory = root / pid
+                directory.mkdir(exist_ok=True)
+                fields = ["S", parent, group, session, tty, foreground] + ["0"] * 13 + ["123"]
+                (directory / "stat").write_text(f"{pid} ({name}) " + " ".join(map(str, fields)))
+                (directory / "status").write_text("Uid:\t1000\t0\t0\t0\n")
+            proc("10", "sudo", 1, 10, 10, 34818, 10)
+            proc("11", "sudo", 10, 11, 11, 34820, 12)
+            proc("12", "docker", 11, 12, 11, 34820, 12)
+            device = SimpleNamespace(st_mode=controls.stat.S_IFCHR, st_rdev=34820)
+            with patch.object(controls, "Path", side_effect=lambda _, *parts: root.joinpath(*parts)), \
+                    patch.object(controls.os, "minor", return_value=4, create=True), \
+                    patch.object(controls.os, "lstat", return_value=device) as lstat, \
+                    patch.object(controls.subprocess, "check_output", return_value="-ixon -icanon;") as stty:
+                def allowed():
+                    return controls.nested_sudo_tty_raw("12", "10", 34818, 34820)
+                self.assertTrue(allowed())
+                lstat.assert_called_with("/dev/pts/4")
+                self.assertEqual(stty.call_args.args[0], ["sudo", "-n", "--", "/usr/bin/stty", "-F", "/dev/pts/4", "-a"])
+                stty.return_value = "ixon -icanon;"
+                self.assertFalse(allowed())
+                stty.reset_mock()
+                proc("11", "sudo", 99, 11, 11, 34820, 12)
+                self.assertFalse(allowed())
+                proc("11", "sudo", 10, 11, 11, 34820, 13)
+                self.assertFalse(allowed())
+                stty.assert_not_called()
+
     def fixture(self, text, echo, *, changed=None, queue=True, last_queue=True, approval=False):
         ctrl = object.__new__(controls.Control)
         ctrl.req = {"op":"send-now", "sid":self.sid, "text":text, "generation":"7:123"}
@@ -373,6 +404,7 @@ class SendNowTest(unittest.TestCase):
 
             self.assertIsNone(controls.native_queue_snapshot(path, self.sid))
             add(type="system", subtype="turn_duration")
+            add(type="assistant", padding="x" * (512 * 1024))
             first = controls.native_queue_snapshot(path, self.sid)
             self.assertIsNotNone(first)
             add(type="assistant")

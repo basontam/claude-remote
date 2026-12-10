@@ -1479,7 +1479,48 @@ def cli_version(lines, sample):
     return banners[-1] if banners else sampled
 
 
-def default_send_now(req, pid, version, tty, tty_device, verify_pane):
+def sudo_pty_chain(pid, pane_pid, pane_device, inner_device):
+    """Recognize sudo(use_pty) -> sudo monitor -> foreground docker exec."""
+    def process_stat(pid):
+        name, tail = Path("/proc", pid, "stat").read_text().rsplit(")", 1)
+        return name.partition("(")[2], tail.split()
+
+    name, child = process_stat(pid)
+    if name != "docker" or int(child[4]) != inner_device or child[2] != child[5]:
+        return
+    monitor_pid = child[1]
+    for parent, device in ((monitor_pid, inner_device), (pane_pid, pane_device)):
+        name, fields = process_stat(parent)
+        if name != "sudo" or int(fields[4]) != device:
+            return
+        if not re.search(r"^Uid:\s+\d+\s+0\s", Path("/proc", parent, "status").read_text(), re.M):
+            return
+        if parent == monitor_pid:
+            if fields[1] != pane_pid or fields[3] != monitor_pid or child[3:6] != fields[3:6]:
+                return
+        elif fields[2] != fields[5]:
+            return
+    return (pid, child[19], monitor_pid, pane_pid, fields[19])
+
+
+def nested_sudo_tty_raw(pid, pane_pid, pane_device, inner_device):
+    if not pane_pid:
+        return False
+    chain = sudo_pty_chain(pid, pane_pid, pane_device, inner_device)
+    if not chain:
+        return False
+    inner = "/dev/pts/" + str(os.minor(inner_device))
+    info = os.lstat(inner)
+    if not stat.S_ISCHR(info.st_mode) or info.st_rdev != inner_device:
+        return False
+    # The monitor owns the inner tty. Query only its settings, without opening it for input.
+    settings = subprocess.check_output(["sudo", "-n", "--", "/usr/bin/stty", "-F", inner, "-a"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=2)
+    flags = set(settings.replace(";", " ").split())
+    return {"-ixon", "-icanon"} <= flags and sudo_pty_chain(pid, pane_pid, pane_device, inner_device) == chain
+
+
+def default_send_now(req, pid, version, tty, tty_device, verify_pane, pane_pid=None):
     # 当前值班版本与已核实进程的配置目录须一致。存在自定义文件时一律保留普通 Enter。
     if not isinstance(version, str) or not re.fullmatch(r"2\.\d+\.\d+", version):
         return False
@@ -1499,10 +1540,12 @@ def default_send_now(req, pid, version, tty, tty_device, verify_pane):
         fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
-            if not stat.S_ISCHR(info.st_mode) or info.st_rdev != tty_device:
+            if not stat.S_ISCHR(info.st_mode):
                 return False
             attrs = termios.tcgetattr(fd)
-            return not (attrs[0] & termios.IXON or attrs[3] & termios.ICANON) and verify_pane()
+            if attrs[0] & termios.IXON or attrs[3] & termios.ICANON:
+                return False
+            return (info.st_rdev == tty_device or nested_sudo_tty_raw(pid, pane_pid, info.st_rdev, tty_device)) and verify_pane()
         except termios.error:
             return False
         finally:
@@ -1519,13 +1562,20 @@ def native_queue_snapshot(path, sid, previous=None):
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             st = os.fstat(stream.fileno())
             identity = (st.st_dev, st.st_ino)
-            limit = 64*1024 if previous else 256*1024
-            start = previous[2] if previous else max(0, st.st_size-limit)
+            # A single tool call can append more than 256 KiB after the last completed turn.
+            # Expand the initial read only when its tail lacks a checkpoint; rechecks stay small.
+            limit = 64*1024 if previous else 8*1024*1024
+            start = previous[2] if previous else max(0, st.st_size-256*1024)
             if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size == 0
                     or not 0 <= st.st_size-start <= limit or previous and previous[:2] != identity):
                 return
             stream.seek(start)
             data = stream.read(st.st_size-start+1)
+            if not previous and start and b'"turn_duration"' not in data:
+                earlier = max(0, st.st_size-limit)
+                stream.seek(earlier)
+                data = stream.read(start-earlier) + data
+                start = earlier
             after = os.fstat(stream.fileno())
             if (len(data) != st.st_size-start or data and not data.endswith(b"\n")
                     or (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
@@ -2105,7 +2155,7 @@ class Control:
             process_stat = Path("/proc", process, "stat").read_text().rsplit(")", 1)[1].split()
             if int(process_stat[19]) != ticks:
                 raise NativeOnly("读取期间远端会话进程已更换")
-            self.tty_proof = (tty[0], int(process_stat[4]), same_pane)
+            self.tty_proof = (tty[0], int(process_stat[4]), same_pane, pid)
             self.screen_binding = (identity, pid, tty[0])
         else:
             stripped = SGR.sub("", capture).rstrip()

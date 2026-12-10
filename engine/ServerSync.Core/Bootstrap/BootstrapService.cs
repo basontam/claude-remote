@@ -398,7 +398,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             if op=='clean': sys.exit()
             raise
         st=os.fstat(stage)
-        if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:
+        if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o700,0o2700):
             raise ValueError('首包暂存目录不是当前用户的私有目录')
         fcntl.flock(stage,fcntl.LOCK_EX|fcntl.LOCK_NB)
         key=f'{st.st_dev}:{st.st_ino}'
