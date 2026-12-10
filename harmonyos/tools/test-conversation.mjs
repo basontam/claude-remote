@@ -757,21 +757,32 @@ const steerDefault = await connection.directSteer('马上改用方案B', '7:123'
 assert.equal(steerDefault.status, 'written')
 assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~马上改用方案B\x1b[201~', '\x18\x13'])
 writes.length = 0
+// Mobile IME / voice input often adds leading/trailing spaces, CRLF, tabs, NBSP, or zero-width chars; steer must normalize cleanly.
+const steerTrimmed = await connection.directSteer(' right, MacOS\tplan\u00a0now\u200b \r\n', '7:123')
+assert.equal(steerTrimmed.status, 'written')
+assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~right, MacOS  plan now\x1b[201~', '\x18\x13'])
+writes.length = 0
 const steerCtrlEnter = await connection.directSteer('改用ctrl+enter', '7:123', 'ctrl+enter', true)
 assert.equal(steerCtrlEnter.status, 'written')
 assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~改用ctrl+enter\x1b[201~', '\x1b[13;5u'])
 writes.length = 0
 assert.equal((await connection.directSteer('/compact', '7:123')).status, 'unavailable')
+assert.equal((await connection.directSteer('bad\x07ctrl', '7:123')).status, 'unavailable')
+assert.equal((await connection.directSteer('see [Pasted text #1 +2 lines]', '7:123')).status, 'unavailable')
 assert.equal(writes.length, 0)
+// Queue payload construction must trim leading/trailing whitespace & CRLF (matching Mac RemoteComposer)
+assert.equal(messageWithAttachments(' right, MacOS \r\n', []), 'right, MacOS')
+assert.equal(messageWithAttachments('   \n  ', [file]), '"' + file.path.replace(/"/g, '\\"') + '"')
 
-// HarmonyOS UI & service contract assertions (docked queue tray, focus pill, process ForEach key, LiveView nodeIcons, LocalStore schema v2)
+// HarmonyOS UI & service contract assertions (docked queue tray, focus pill, process ForEach key, LiveView single textColor & backoff, LocalStore schema v2)
 assert.ok(indexEts.includes("id('dockedQueueTray')") && indexEts.includes("id('queuedSteer-'") && indexEts.includes("id('liveFocusPill')"))
 assert.ok(indexEts.includes("String(m.expanded) + ':' + m.text"))
-assert.ok(indexEts.includes('lastUserSendAt') && indexEts.includes('questionMissCount') && indexEts.includes('directSteer'))
-assert.ok(liveViewEts.includes('nodeIcons: []') && liveViewEts.includes("'shells'"))
+assert.ok(indexEts.includes('lastUserSendAt') && indexEts.includes('questionMissCount') && indexEts.includes('directSteer') && indexEts.includes('normalizeSteerText'))
+assert.ok(liveViewEts.includes('nodeIcons: []') && liveViewEts.includes("'shells'") && liveViewEts.includes('entitlementBlocked'))
+assert.ok(!liveViewEts.includes("textColor: '#FF6B7280'"))
 const localStoreEts = readFileSync(resolve('entry/src/main/ets/services/LocalStore.ets'), 'utf8')
 assert.ok(localStoreEts.includes('backgroundTaskId') && localStoreEts.includes('stoppedShellTask') && localStoreEts.includes('CACHE_SCHEMA_VERSION'))
-console.log('PASS Mac-parity HarmonyOS regressions (turnStats persistence, process duration key, focus pill, dedupe, bg shells, directSteer, LiveView nodeIcons)')
+console.log('PASS Mac-parity HarmonyOS regressions (turnStats persistence, process duration key, focus pill, dedupe, bg shells, directSteer normalization, LiveView primary.content & backoff)')
 
 if (ios) {
   const math = runInNewContext(readAsset(new URL('../../ios/App/MathEngine.txt',import.meta.url),'utf8')+';HarmonyMath')

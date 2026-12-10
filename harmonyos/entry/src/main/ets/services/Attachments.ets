@@ -22,7 +22,8 @@ export function selectedName(uri:string):string {
   return name;
 }
 export function messageWithAttachments(body:string,files:Attachment[]):string {
-  return [body,...files.map((a:Attachment) => '"' + a.path.replace(/"/g,'\\"') + '"')].filter((v:string) => !!v).join(' ');
+  const cleanBody = (body || '').replace(/\r\n?/g, '\n').trim();
+  return [cleanBody,...files.map((a:Attachment) => '"' + a.path.replace(/"/g,'\\"') + '"')].filter((v:string) => !!v).join(' ');
 }
 export interface AttachmentMessage {body:string;files:Attachment[]}
 export function attachmentDisplayName(files:Attachment[], index:number):string {

@@ -14,7 +14,7 @@ import { attachMathRasterizer, detachMathRasterizer, handleMathRasterConsole } f
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
-import { validateMessage, validateSteerText, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent, SteerResult } from '../services/Remote';
+import { validateMessage, normalizeSteerText, validateSteerText, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent, SteerResult } from '../services/Remote';
 import { ProcessInstance } from '../desktop/sessionProtocol';
 import { LocalStore, LocalDbStats } from '../services/LocalStore';
 import { appLog, LogEntry } from '../services/AppLog';
@@ -3544,8 +3544,13 @@ struct Index {
         throw e as Error;
       }
     }
-    const invalidReason = validateSteerText(item.text);
-    if (invalidReason) throw Error(invalidReason);
+    const steerText = normalizeSteerText(item.text);
+    const invalidReason = validateSteerText(steerText);
+    if (invalidReason) {
+      appLog.warn('Steer', 'Rejected steer text len=' + String(item.text.length) + ' trimmedLen=' + String(steerText.length) + ' reason=' + invalidReason);
+      throw Error(invalidReason);
+    }
+    const steerItem: QueuedItem = steerText === item.text ? item : { id: item.id, text: steerText, uncertain: item.uncertain };
     if (state.view?.phase === 'approval' || state.view?.phase === 'menu' || (state.promptLines && parseTerminalPromptLines(state.promptLines, state.promptStyledLines))) {
       await this.refresh(state);
       throw Error('远端正在等待选择或确认，请先在对话底部处理后再发送');
@@ -3586,10 +3591,10 @@ struct Index {
     const page = await this.core.messages();
     this.applyLivePage(page);
     if (!this.core.atTail) throw Error('正在同步会话记录，请稍后再试');
-    const marked = await prepareGuide(item, page.identity, page.offset, this.core.identity);
+    const marked = await prepareGuide(steerItem, page.identity, page.offset, this.core.identity);
     this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? marked : v);
     try { await this.saveQueue(); } catch (e) {
-      this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? item : v);
+      this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? steerItem : v);
       throw Error((e as Error).message);
     }
     this.dismiss();
@@ -3598,16 +3603,16 @@ struct Index {
     this.scrollToLatest(false);
     let res: SteerResult;
     if (state.view.sendNow === true) {
-      res = await this.core.steer(item.text, state.view.generation);
-      if (res.status === 'unavailable' && (!res.reason || /队列为空|账本|部署|版本|核实/.test(res.reason))) {
+      res = await this.core.steer(steerText, state.view.generation);
+      if (res.status === 'unavailable' && (!res.reason || /队列为空|账本|部署|版本|核实|不可打印字符/.test(res.reason))) {
         // Fallback to Mac-aligned direct PTY steer when remote ledger/deployment preflight rejects a valid busy empty prompt.
         appLog.info('Steer', 'Falling back to direct PTY steer after send-now refusal: ' + (res.reason || ''));
-        res = await this.core.directSteer(item.text, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+        res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
       }
     } else {
-      res = await this.core.directSteer(item.text, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+      res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
     }
-    this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id ? v : res.status === 'unavailable' ? item : withGuideState(marked, res.status));
+    this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id ? v : res.status === 'unavailable' ? steerItem : withGuideState(marked, res.status));
     await this.saveQueue();
     this.updateRows();
     if (res.status === 'unavailable') {

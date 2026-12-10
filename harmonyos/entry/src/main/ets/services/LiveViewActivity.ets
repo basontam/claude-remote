@@ -92,6 +92,9 @@ class LiveViewActivityService {
   private lastSignature: string = '';
   private lastPushAtMs: number = 0;
   private backoffUntilMs: number = 0;
+  private entitlementBlocked: boolean = false;
+  private consecutiveParamErrors: number = 0;
+  private lastErrorLogKey: string = '';
   private lastErrorCode: number = 0;
   private idleTimer: number = -1;
   private pendingFinishInput?: LiveViewSyncInput;
@@ -191,7 +194,7 @@ class LiveViewActivityService {
       return;
     }
 
-    if (now < this.backoffUntilMs) return;
+    if (this.entitlementBlocked || now < this.backoffUntilMs) return;
 
     const working = isWorkingLivePhase(input.phase);
     const sidChanged = Boolean(this.activeSid && input.sid !== this.activeSid);
@@ -266,19 +269,23 @@ class LiveViewActivityService {
       : 0;
     const buddyIcon = (working && strideFrame === 1 ? this.buddyStride : this.buddyStand) || this.buddyStand;
 
-    const titleText = (input.detail || livePhaseTitle(input.phase)).slice(0, 64);
-    const cleanSession = (input.sessionTitle || 'Claude Remote').trim().slice(0, 40);
+    const titleText = (input.detail || '').trim().slice(0, 64) || livePhaseTitle(input.phase);
+    const cleanSession = (input.sessionTitle || '').trim().slice(0, 40) || 'Claude Remote';
     const accentHex = attention ? '#FFF5A33D' : (finished ? '#FF4CCC8F' : '#FFE28C68');
     const activeShells = input.activeShells ?? 0;
+    const shortTitle = (input.shortTitle || livePhaseTitle(input.phase)).trim().slice(0, 8) || '工作中';
     const statusLabel = input.activeSubagents > 1
-      ? input.shortTitle + ' ×' + String(input.activeSubagents)
+      ? shortTitle + ' ×' + String(input.activeSubagents)
       : (activeShells > 1
-        ? input.shortTitle + ' ×' + String(activeShells)
-        : (input.stepCount > 0 && working ? input.shortTitle + ' · 第' + String(input.stepCount) + '步' : input.shortTitle));
+        ? shortTitle + ' ×' + String(activeShells)
+        : (input.stepCount > 0 && working ? shortTitle + ' · 第' + String(input.stepCount) + '步' : shortTitle));
+    const cleanStatus = statusLabel.trim().slice(0, 40) || livePhaseTitle(input.phase);
 
+    // HarmonyOS LiveView Kit requires all textColor values inside primary.content to be identical;
+    // keep the leading session label in default color and apply a single highlight textColor.
     const contentLines: Array<liveViewManager.RichText> = [
-      { text: cleanSession, textColor: '#FF6B7280' },
-      { text: ' · ' + statusLabel, textColor: accentHex }
+      { text: cleanSession },
+      { text: ' · ' + cleanStatus, textColor: accentHex }
     ];
 
     const progressVal = finished ? 100 : (attention ? 82 : Math.min(92, Math.max(15, 18 + input.stepCount * 8)));
@@ -314,7 +321,7 @@ class LiveViewActivityService {
           status: 1,
           icon: buddyIcon,
           backgroundColor: '#FF2A1D18',
-          content: input.shortTitle.slice(0, 8),
+          content: shortTitle,
           time: elapsedMs,
           isCountdown: false,
           isPaused: false
@@ -324,7 +331,7 @@ class LiveViewActivityService {
           status: 1,
           icon: buddyIcon,
           backgroundColor: attention ? '#FFB54708' : '#FF1F5C43',
-          title: input.shortTitle.slice(0, 8),
+          title: shortTitle,
           content: titleText.slice(0, 14)
         } as liveViewManager.TextCapsule);
 
@@ -349,13 +356,17 @@ class LiveViewActivityService {
   }
 
   private async pushActive(input: LiveViewSyncInput, strideFrame: number): Promise<void> {
-    if (!this.context) return;
+    if (!this.context || this.entitlementBlocked || Date.now() < this.backoffUntilMs) return;
     try {
       const enabled = await liveViewManager.isLiveViewEnabled();
       if (!enabled) {
         this.lastErrorCode = 1003500004;
-        this.backoffUntilMs = Date.now() + 60_000;
-        appLog.warn('LiveView', 'System live view switch is off (1003500004)');
+        this.backoffUntilMs = Date.now() + 300_000;
+        const key = 'disabled:1003500004';
+        if (this.lastErrorLogKey !== key) {
+          this.lastErrorLogKey = key;
+          appLog.warn('LiveView', 'System live view switch is off (1003500004)');
+        }
         return;
       }
     } catch (e) {
@@ -375,6 +386,8 @@ class LiveViewActivityService {
         this.active = true;
         this.activeSid = input.sid;
         this.lastErrorCode = 0;
+        this.consecutiveParamErrors = 0;
+        this.lastErrorLogKey = '';
         appLog.info('LiveView', 'Started liveView phase=' + input.phase + ' sid=' + input.sid.slice(0, 8));
       } catch (e) {
         const err = e as BusinessError;
@@ -387,6 +400,8 @@ class LiveViewActivityService {
           try {
             await liveViewManager.updateLiveView(view);
             this.lastErrorCode = 0;
+            this.consecutiveParamErrors = 0;
+            this.lastErrorLogKey = '';
           } catch (e2) {
             this.handleLiveViewError('updateAfterExists', e2 as BusinessError);
           }
@@ -403,6 +418,8 @@ class LiveViewActivityService {
       await liveViewManager.updateLiveView(view);
       this.activeSid = input.sid;
       this.lastErrorCode = 0;
+      this.consecutiveParamErrors = 0;
+      this.lastErrorLogKey = '';
     } catch (e) {
       const err = e as BusinessError;
       if (err.code === 1003500009 || err.code === 1003500010) {
@@ -453,20 +470,40 @@ class LiveViewActivityService {
 
   private handleLiveViewError(op: string, err: BusinessError): void {
     const code = typeof err.code === 'number' ? err.code : -1;
+    const msg = err.message || String(err);
     this.lastErrorCode = code;
+    const logKey = op + ':' + String(code) + ':' + msg;
+    const shouldLog = this.lastErrorLogKey !== logKey;
+    this.lastErrorLogKey = logKey;
     if (code === 1003500005) {
-      // AGC LiveView entitlement or debug device whitelist not yet active.
-      this.backoffUntilMs = Date.now() + 120_000;
-      appLog.warn('LiveView', op + ' blocked by AGC entitlement (1003500005): ' + (err.message || ''));
+      // AGC LiveView entitlement not active yet; stop retrying for this launch to avoid log spam.
+      this.entitlementBlocked = true;
+      this.backoffUntilMs = Date.now() + 24 * 3600_000;
+      if (shouldLog) {
+        appLog.info('LiveView', op + ' disabled until AGC LiveView entitlement is enabled (1003500005)');
+      }
     } else if (code === 1003500004) {
-      this.backoffUntilMs = Date.now() + 60_000;
-      appLog.warn('LiveView', op + ' live view disabled (1003500004): ' + (err.message || ''));
+      this.backoffUntilMs = Date.now() + 300_000;
+      if (shouldLog) {
+        appLog.warn('LiveView', op + ' live view disabled (1003500004): ' + msg);
+      }
     } else if (code === 1003500008) {
-      this.backoffUntilMs = Date.now() + 5_000;
-      appLog.warn('LiveView', op + ' rate limited (1003500008)');
+      this.backoffUntilMs = Date.now() + 10_000;
+      if (shouldLog) {
+        appLog.warn('LiveView', op + ' rate limited (1003500008)');
+      }
+    } else if (code === 401) {
+      this.consecutiveParamErrors += 1;
+      const delayMs = this.consecutiveParamErrors >= 3 ? 1_800_000 : (this.consecutiveParamErrors === 2 ? 300_000 : 60_000);
+      this.backoffUntilMs = Date.now() + delayMs;
+      if (shouldLog) {
+        appLog.warn('LiveView', op + ' failed code=401 msg=' + msg);
+      }
     } else {
-      this.backoffUntilMs = Date.now() + 15_000;
-      appLog.warn('LiveView', op + ' failed code=' + String(code) + ' msg=' + (err.message || String(err)));
+      this.backoffUntilMs = Date.now() + 30_000;
+      if (shouldLog) {
+        appLog.warn('LiveView', op + ' failed code=' + String(code) + ' msg=' + msg);
+      }
     }
   }
 }

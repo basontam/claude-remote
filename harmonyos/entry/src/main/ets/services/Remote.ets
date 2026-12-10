@@ -78,7 +78,16 @@ export interface Menu { choices: string[]; revision?: string; checkedModelType?:
 interface Envelope { ok: boolean; data: ControlData }
 export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
 export function validateMessage(text:string):void {
-  if (!text.trim() || text.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(text)) throw Error('消息为空、过长或含控制字符');
+  const normalized = (text || '').replace(/\r\n?/g, '\n');
+  if (!normalized.trim() || normalized.length > 24000 || /[\x00-\x08\x0b-\x1f\x7f]/.test(normalized)) throw Error('消息为空、过长或含控制字符');
+}
+export function normalizeSteerText(text: string): string {
+  return (text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[\u200b\u2060\ufeff]/g, '')
+    .replace(/\t/g, '  ')
+    .trim();
 }
 export function steerSequenceForHint(hint?: string, extendedKeys: boolean = false): string {
   if (hint === 'ctrl+enter') return extendedKeys ? '\x1b[13;5u' : '\x18\x13';
@@ -92,7 +101,7 @@ export function validateSteerText(text: string): string | undefined {
   if (text !== text.trim() || /[\x00-\x09\x0b-\x1f\x7f-\x9f]/.test(text)) {
     return '消息含首尾空白或控制字符，仅支持普通排队';
   }
-  if (/\[Pasted text #\d+/.test(text)) return '消息含原生粘贴标记，仅支持普通排队';
+  if (/\[(?:Pasted text|Image|\.\.\.Truncated text) #/.test(text)) return '消息含原生粘贴标记，仅支持普通排队';
   if (text.length > 24000) return '消息过长，仅支持普通排队';
   return undefined;
 }
@@ -540,10 +549,10 @@ export class Remote {
     const sid = this.sid, identity = this.identity, session = this.session;
     const sameTarget = (): boolean => this.boundTo(sid) && owner === this.owner && token === this.token &&
       identity === this.identity && session === this.session;
-    const invalid = validateSteerText(text);
+    const normalizedText = normalizeSteerText(text);
+    const invalid = validateSteerText(normalizedText);
     if (invalid) return { status: 'unavailable', reason: invalid };
     if (!sameTarget() || !generation) return { status: 'unavailable', reason: '当前会话连接已变化' };
-    const normalizedText = text.replace(/\r\n?/g, '\n');
     const seq = steerSequenceForHint(sendNowHint, extendedKeys || this.extendedKeysEnabled);
     try {
       await request('input', [owner, token, '\x1b[200~' + normalizedText.replace(/\n/g, '\r') + '\x1b[201~']);
