@@ -1198,24 +1198,131 @@ def dim_prompt_suggestion(styled, plain):
     return muted_chars > 0
 
 
+BG_OVERLAY_HINT = re.compile(
+    r"(?:←\s*to go back|x\s+to\s+(?:stop|kill)|enter/space\s+to\s+close|"
+    r"↑/↓\s*to\s+select.*(?:x\s+to\s+(?:stop|kill)|enter\s+to\s+view))",
+    re.I,
+)
+STICKY_NOTICE_ABOVE = re.compile(
+    r"^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|error\b)|new task\?\s*/clear\b|"
+    r"\d+%\s+until\s+auto-compact\b|.*until\s+auto-compact\b|context\s+(?:left|low)\b|"
+    r"auto-compact(?:ing)?\b|compacting\s+conversation\b|auto-updat(?:e|ing)\b|"
+    r"update (?:available|installed)\b|press (?:ctrl-c|esc) again\b|⎿\s+\S)",
+    re.I,
+)
+QUEUED_SCREEN_HINT = re.compile(
+    r"^\s*(?:Queued\b|Press up to (?:edit|select)\b)|\bto edit the selected message\b",
+    re.I,
+)
+SEND_NOW_HINT_RE = re.compile(
+    r"(ctrl\+x\s+ctrl\+s|ctrl\+(?:enter|⏎)|(?:alt|meta|opt|option)\+(?:enter|⏎)|ctrl\+s)\s+to\s+(?:send\s+now|steer)\b",
+    re.I,
+)
+
+
+def _detect_send_now_hint(rows):
+    for row in rows:
+        match = SEND_NOW_HINT_RE.search(row)
+        if not match:
+            continue
+        hint = re.sub(r"\s+", " ", match[1].lower())
+        if hint == "ctrl+x ctrl+s":
+            return "ctrl+x ctrl+s"
+        if hint in ("ctrl+enter", "ctrl+⏎"):
+            return "ctrl+enter"
+        if hint.startswith(("alt+", "meta+", "opt+", "option+")):
+            return "alt+enter"
+        if hint == "ctrl+s":
+            return "ctrl+s"
+    return None
+
+
+def _parse_bg_task_overlay(lines):
+    non_empty = [l.strip() for l in lines[-28:] if l.strip()]
+    if len(non_empty) < 2:
+        return None
+    tail = non_empty[-6:]
+    has_overlay_footer = any(BG_OVERLAY_HINT.search(l) for l in tail)
+    status_line = next(
+        (l for l in non_empty if re.match(r"^Status:\s*(running|pending|queued|completed|failed|stopped|killed|done)\b", l, re.I)),
+        None,
+    )
+    has_detail_meta = bool(status_line) and any(re.match(r"^(?:Runtime|Command|Output):", l, re.I) for l in non_empty)
+    has_task_list_header = any(re.match(r"^Background tasks?\b", l, re.I) for l in non_empty)
+    if not has_overlay_footer and not has_detail_meta:
+        return None
+    if not has_detail_meta and not has_task_list_header and not any(
+        re.fullmatch(r"(?:shell|local_bash|bash|local_agent|agent)", l, re.I) for l in non_empty
+    ):
+        return None
+    status_match = re.match(r"^Status:\s*([a-z]+)", status_line, re.I) if status_line else None
+    status_val = status_match[1].lower() if status_match else ""
+    running = (
+        status_val in ("running", "pending", "queued")
+        if status_val
+        else any(re.search(r"\b(?:running|still running)\b|\bx\s+to\s+(?:stop|kill)\b", l, re.I) for l in non_empty)
+    )
+    is_shell = any(re.fullmatch(r"(?:shell|local_bash|bash)", l, re.I) or re.match(r"^Command:", l, re.I) for l in non_empty)
+    is_agent = (not is_shell) and any(re.fullmatch(r"(?:local_agent|agent)", l, re.I) for l in non_empty)
+    kind = "shell" if is_shell else ("agent" if is_agent else "task")
+    return {"kind": kind, "running": running}
+
+
+def _locate_prompt_box(lines, y, expected_title=None):
+    if 0 < y < len(lines) - 1 and lines[y].startswith("❯"):
+        footer_lines = lines[y + 2:]
+        if is_prompt_top(lines[y - 1], lines[y + 1], expected_title, has_native_footer_evidence(footer_lines)):
+            return y, y - 1, y + 1, False
+    if 0 <= y < len(lines):
+        # Ink 忙碌渲染流式输出或子代理树时可能将硬件光标停在底栏，向上定位真实忙碌输入框。
+        for py in range(len(lines) - 2, max(0, len(lines) - 16), -1):
+            if not lines[py].startswith("❯"):
+                continue
+            cand_footer = lines[py + 2:]
+            if not is_prompt_top(lines[py - 1], lines[py + 1], expected_title, has_native_footer_evidence(cand_footer)):
+                continue
+            cand_tail = [l.strip() for l in cand_footer if l.strip()]
+            cand_wrapped = (
+                re.sub(r"\s+", " ", cand_tail[-2] + " " + cand_tail[-1])
+                if len(cand_tail) >= 2 and ("·" in cand_tail[-2] or cand_tail[-2].startswith(("←/→", "Enter to ", "s to ", "Esc to ")))
+                else ""
+            )
+            if any(INTERRUPT_HINT.search(l.strip()) for l in cand_footer) or (cand_wrapped and INTERRUPT_HINT.search(cand_wrapped)):
+                return py, py - 1, py + 1, True
+    return None
+
+
 def analyze_screen(lines, x, y, styled=None, expected_title=None):
     # 具名会话标题出现在上边框右端，下边框仍须为完整纯横线且与上边框同宽。
-    footer_lines = lines[y+2:] if 0 < y < len(lines)-1 else []
-    fenced = (0 < y < len(lines)-1 and lines[y].startswith("❯") and
-              is_prompt_top(lines[y-1], lines[y+1], expected_title, has_native_footer_evidence(footer_lines)))
-    prompt = lines[y].rstrip() if fenced else ""
-    footer = "\n".join(lines[y+2:]).strip() if fenced else ""
+    located = _locate_prompt_box(lines, y, expected_title)
+    fenced = located is not None
+    prompt_y = located[0] if located else y
+    top_y = located[1] if located else y - 1
+    bottom_y = located[2] if located else y + 1
+    parked = located[3] if located else False
+    footer_lines = lines[bottom_y + 1:] if fenced else []
+    # 排除外层 tmux 绿色底栏（[ttmux-...）避免干扰底栏控制与后台任务扫描。
+    clean_footer = []
+    for fl in footer_lines:
+        if fl.lstrip().startswith("[ttmux-"):
+            break
+        clean_footer.append(fl)
+    prompt = lines[prompt_y].rstrip() if fenced else ""
+    footer = "\n".join(clean_footer).strip() if fenced else ""
     # 有输入框时，框上方可能是上一轮输出或文档中的快捷键说明。
-    controls = footer.splitlines() if fenced else lines[-8:]
+    controls = clean_footer if fenced else lines[-8:]
     tail_controls = [line.strip() for line in controls if line.strip()]
     wrapped_control_tail = (
         re.sub(r"\s+", " ", tail_controls[-2] + " " + tail_controls[-1])
         if len(tail_controls) >= 2 and ("·" in tail_controls[-2] or tail_controls[-2].startswith(("←/→", "Enter to ", "s to ", "Esc to ")))
         else ""
     )
+    bg_overlay = None if fenced else _parse_bg_task_overlay(lines)
     state = "unknown"
-    if any(re.search(r"(?:^|·\s*|\s{2,})(?:esc to deny|tab to amend)(?:$|\s*·)|^\s*(?:do you want to proceed|allow this tool)\b",
-                     line.rstrip(), re.I) for line in controls):
+    if bg_overlay is not None:
+        state = "busy" if bg_overlay["running"] else "unknown"
+    elif any(re.search(r"(?:^|·\s*|\s{2,})(?:esc to deny|tab to amend)(?:$|\s*·)|^\s*(?:do you want to proceed|allow this tool)\b",
+                       line.rstrip(), re.I) for line in controls):
         state = "approval"
     elif (any(re.search(r"(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)", line.strip(), re.I)
               for line in controls)
@@ -1227,25 +1334,53 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
           or (wrapped_control_tail and INTERRUPT_HINT.search(wrapped_control_tail))):
         state = "busy"
     elif fenced:
-        state = "idle" if x == 2 and prompt == "❯" else "draft"
+        state = "idle" if (parked or x == 2) and prompt == "❯" else "draft"
     elif lines and ("Esc to " in lines[-1] or "Enter to " in lines[-1] or "Esc to " in wrapped_control_tail):
         state = "menu"
     result = {"phase": state}
-    bg_scan = list(controls) + (lines[max(0, y - 3):max(0, y - 1)] if fenced else []) + list(lines[-6:])
+    above_bg = []
+    if fenced and top_y > 0:
+        idx = top_y - 1
+        checked = 0
+        while idx >= 0 and checked < 8:
+            txt = lines[idx]
+            if not txt.strip():
+                idx -= 1
+                continue
+            checked += 1
+            above_bg.append(txt)
+            if STICKY_NOTICE_ABOVE.search(txt):
+                idx -= 1
+                continue
+            if checked >= 2:
+                break
+            idx -= 1
+    bg_scan = list(controls) + above_bg + ([] if fenced else list(lines[-6:]))
+    shell_count = 0
     for row in bg_scan:
         m = re.search(
-            r"\b(\d+)\s+(background\s+tasks?|background\s+agents?|local\s+agents?|agents?\s+running|shells?\s+running|tasks?\s+running|background\s+shells?)\b",
+            r"\b(\d+)\s+(?:(?:background|local)\s+)?(shells?|bashes?)\s+(?:still\s+)?running\b|"
+            r"\b(\d+)\s+background\s+(shells?|commands?)\b|"
+            r"\b(\d+)\s+(background\s+tasks?|background\s+agents?|local\s+agents?|agents?\s+(?:still\s+)?running|tasks?\s+(?:still\s+)?running)\b|"
+            r"\bwaiting\s+for\s+(\d+)\s+(?:background\s+)?(agents?|shells?|bashes?|tasks?)\b|"
+            r"(?:^|[·,]\s*|\s{2,})(\d+)\s+(?:(?:background|local)\s+)?(shells?|bashes?|agents?|tasks?|commands?)(?:\s+(?:still\s+)?running)?(?=\s*(?:$|·|,|↓|\(|to\s+(?:view|manage)))",
             row,
             re.I,
         )
         if m:
-            count = int(m[1])
-            kind = m[2].lower()
+            groups = m.groups()
+            count, kind = 0, ""
+            for gi in range(0, len(groups), 2):
+                if groups[gi]:
+                    count = int(groups[gi])
+                    kind = (groups[gi + 1] or "").lower()
+                    break
             if count > 0:
                 if "agent" in kind:
                     result["backgroundTasks"] = f"{count} 个后台子 Agent 运行中"
-                elif "shell" in kind:
+                elif "shell" in kind or "bash" in kind or "command" in kind:
                     result["backgroundTasks"] = f"{count} 个后台命令运行中"
+                    shell_count = max(shell_count, count)
                 else:
                     result["backgroundTasks"] = f"{count} 个后台任务运行中"
                 break
@@ -1257,12 +1392,43 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
             if re.search(r"\b(?:stop\s+background\s+tasks?|background\s+tasks?\s+running)\b", row, re.I):
                 result["backgroundTasks"] = "后台任务运行中"
                 break
-    busy_empty = x == 2 and (prompt == "❯" or (
-        styled is not None and y < len(styled) and dim_prompt_suggestion(styled[y], prompt)))
-    if (state == "busy" and fenced and (expected_title is not None or re.fullmatch("─{5,}", lines[y-1].strip())) and busy_empty
-            and any(INTERRUPT_HINT.search(line.strip()) for line in controls)
+    if "backgroundTasks" not in result and bg_overlay is not None and bg_overlay["running"]:
+        if bg_overlay["kind"] == "shell":
+            result["backgroundTasks"] = "1 个后台命令运行中"
+            shell_count = max(shell_count, 1)
+        elif bg_overlay["kind"] == "agent":
+            result["backgroundTasks"] = "后台子 Agent 运行中"
+        else:
+            result["backgroundTasks"] = "后台任务运行中"
+    if "backgroundTasks" not in result and fenced:
+        for row in controls:
+            if re.search(r"↓\s*to\s+(?:view|manage)\b", row, re.I):
+                result["backgroundTasks"] = "后台任务运行中"
+                break
+    if shell_count > 0:
+        result["backgroundShellCount"] = shell_count
+    busy_interrupt = (
+        any(INTERRUPT_HINT.search(line.strip()) for line in controls)
+        or (bool(wrapped_control_tail) and bool(INTERRUPT_HINT.search(wrapped_control_tail)))
+    )
+    busy_empty = (parked or x == 2) and (prompt == "❯" or (
+        styled is not None and prompt_y < len(styled) and dim_prompt_suggestion(styled[prompt_y], prompt)))
+    strong_footer = any(
+        STATUS_ROW.fullmatch(re.sub(r"\s{2,}Not logged in · run /login\s*$", "", line.rstrip()).strip())
+        or re.search(r"(?:^|·\s*|\s{2,})\? for shortcuts(?:$|\s*·)|^\s*[⏵⏸⏩▶►]+\s*(?:auto|manual|accept edits|plan|bypass permissions|don[’']t ask)\b", line.rstrip(), re.I)
+        for line in clean_footer
+    )
+    if (state == "busy" and fenced
+            and (expected_title is not None or re.fullmatch("─{5,}", lines[top_y].strip()) or strong_footer)
+            and busy_empty and busy_interrupt
             and not any(re.fullmatch(r"\s*--\s*(?:NORMAL|VISUAL(?: LINE)?)\s*--\s*", line, re.I) for line in controls)):
         result["nativeInput"] = "busy"
+        send_hint = _detect_send_now_hint(controls)
+        if send_hint:
+            result["sendNowHint"] = send_hint
+        above_queue_scan = lines[max(0, top_y - 10):max(0, top_y)]
+        if any(QUEUED_SCREEN_HINT.search(r) for r in above_queue_scan) or any(QUEUED_SCREEN_HINT.search(r) for r in controls):
+            result["queuedOnScreen"] = True
     if state in ("idle", "draft"):
         idle_controls = any(
             re.search(r"(?:^|·\s*|\s{2,})\? for shortcuts(?:$|\s*·)|^\s*[⏵⏸⏩▶►]+.*\(shift\+tab to cycle\)\s*$",
@@ -1273,17 +1439,17 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
                 result["mode"] = value
                 seen_modes.add(value)
         effort = re.search(r"\b(low|medium|high|xhigh|max) · /effort\s*$", footer, re.M)
-        if not effort and fenced and y >= 2:
+        if not effort and fenced and top_y >= 1:
             # Claude Code v2.1.332 将强度徽标（如 ◈ max · /effort）画在输入框上边框上方，且可能后接其他状态提示。
-            effort = re.search(r"(?:^|\s|[○◔◐◕●◈◇])\s*(low|medium|high|xhigh|max) · /effort(?:\s*$|\s+·\s+)", lines[y - 2])
+            effort = re.search(r"(?:^|\s|[○◔◐◕●◈◇])\s*(low|medium|high|xhigh|max) · /effort(?:\s*$|\s+·\s+)", lines[top_y - 1])
         if effort:
             result["effort"] = effort[1]
         # 仅采纳包围当前输入光标的横线下方、唯一且完整匹配中继格式的一行。
         # CLI 会把这个固定的登录提示右对齐在同一行。
         cells = [re.sub(r"\s{2,}Not logged in · run /login\s*$", "", row).strip() for row in footer.splitlines()]
         matches = [m for cell in cells if (m := STATUS_ROW.fullmatch(cell))]
-        empty_suggestion = (state == "draft" and x == 2 and (idle_controls or len(seen_modes) == 1 or len(matches) == 1)
-                            and styled is not None and y < len(styled) and dim_prompt_suggestion(styled[y], prompt))
+        empty_suggestion = (state == "draft" and (parked or x == 2) and (idle_controls or len(seen_modes) == 1 or len(matches) == 1)
+                            and styled is not None and prompt_y < len(styled) and dim_prompt_suggestion(styled[prompt_y], prompt))
         if empty_suggestion:
             result["phase"] = "idle"
         if result["phase"] == "idle":
@@ -1447,11 +1613,17 @@ def detect_send_now_keys(rows, bottom):
     return ("C-x", "C-s")
 
 
-def native_draft_matches(lines, cursor, text):
+def native_draft_matches(lines, cursor, text, expected_title=None):
     x, y = cursor
-    border = lambda row: re.fullmatch("─{5,}", row.strip())
-    top = next((i for i in range(y-1,-1,-1) if border(lines[i])), -1)
-    if top < 0 or y+1 >= len(lines) or not border(lines[y+1]):
+    if y + 1 >= len(lines) or not re.fullmatch("─{5,}", lines[y + 1].strip()):
+        return False
+    bottom = lines[y + 1]
+    footer_ev = has_native_footer_evidence(lines[y + 2:])
+    top = next(
+        (i for i in range(y - 1, -1, -1) if is_prompt_top(lines[i], bottom, expected_title, footer_ev)),
+        -1,
+    )
+    if top < 0:
         return False
     return native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True) and draft_echo_matches(lines, cursor, text, top)
 
@@ -2057,10 +2229,12 @@ class Control:
         lines, view = self.screen(True)
         sample, hook = read_samples(self.req)
         version = cli_version(lines, sample)
-        _, y = self.cursor
+        expected_title = getattr(self, "session_name", None)
+        located = _locate_prompt_box(lines, self.cursor[1], expected_title)
+        top_y, bottom_y = (located[1], located[2]) if located else (self.cursor[1] - 1, self.cursor[1] + 1)
         if (view.get("nativeInput") != "busy" or hook.get("kind") == "approval"
                 or self.req.get("generation") != self.generation or not self.send_now_allowed(version)
-                or not native_queue_screen_clear(lines, y-1, y+1)):
+                or not native_queue_screen_clear(lines, top_y, bottom_y)):
             raise NativeOnly("无法核实独占、空队列及可编辑的原生输入框")
         log = self.send_now_log()
         ledger = native_queue_snapshot(log, self.req["sid"])
@@ -2076,9 +2250,10 @@ class Control:
                 raise NativeOnly("本次原生粘贴缓冲区与待发正文不一致")
             before, current = self.screen(True)
             _, hook = read_samples(self.req)
-            _, y = self.cursor
+            located_before = _locate_prompt_box(before, self.cursor[1], expected_title)
+            b_top, b_bottom = (located_before[1], located_before[2]) if located_before else (self.cursor[1] - 1, self.cursor[1] + 1)
             if (current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
-                    or not native_queue_screen_clear(before, y-1, y+1) or not self.send_now_allowed(version)
+                    or not native_queue_screen_clear(before, b_top, b_bottom) or not self.send_now_allowed(version)
                     or not (ledger := native_queue_snapshot(log, self.req["sid"], ledger))):
                 raise NativeOnly("发送前原生输入或队列已变化")
             may_have_pasted = True
@@ -2092,7 +2267,7 @@ class Control:
                 rows, state = self.screen(True)
                 if state["phase"] != "busy":
                     break
-                if not native_draft_matches(rows, self.cursor, text):
+                if not native_draft_matches(rows, self.cursor, text, expected_title):
                     continue
                 _, hook = read_samples(self.req)
                 if (hook.get("kind") == "approval" or not self.send_now_allowed(version)

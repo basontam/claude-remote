@@ -25,7 +25,7 @@ import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
 import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
-import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,reconcileTerminalPreview,splitLiveAssistantParts,type TerminalPreview} from '../utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,normalizeLiveFocusPhrase,reconcileTerminalPreview,splitLiveAssistantParts,type TerminalPreview} from '../utils/terminalPreview'
 import type {TerminalRuntimeState} from '../utils/sessionFooter'
 import type {NotchSessionStatus,NotchWorkPhase} from '../../shared/notchStatus'
 import './ConversationPane.css'
@@ -751,7 +751,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     if(!connected||hasNewPendingUser||!lastDisplayTurn||lastDisplayTurn.ended)return undefined
     for(let i=lastDisplayTurn.turn.length-1;i>=0;i--){
       const ev=lastDisplayTurn.turn[i]
-      if(ev.kind==='assistant'&&ev.thinkingSummary&&isTransientFocusPhrase(ev.text))return ev.text.trim()
+      if(ev.kind==='assistant'&&ev.thinkingSummary&&isTransientFocusPhrase(ev.text))return normalizeLiveFocusPhrase(ev.text)
       if(ev.kind==='assistant'&&!ev.thinkingSummary&&ev.text.trim())break
     }
     return undefined

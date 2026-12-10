@@ -314,5 +314,46 @@ describe('终端对话预览',()=>{
       prose:[{kind:'assistant',text:'我先定位一下相关实现。'}],
       focus:'Inspecting route imports and exports',
     })
+
+    // 带实时计时后缀的任务行归入聚焦短语并剥离跳动计时，避免每秒重绘引发窗口抖动
+    expect(isTransientFocusPhrase('Inventory shared temp directory · 14s')).toBe(true)
+    expect(isTransientFocusPhrase('Run full regression · 1m 23s · ↓ 14.2k tokens')).toBe(true)
+    expect(isTransientFocusPhrase('Explore repo · 5 tool uses · 1.4k tokens · 23s')).toBe(true)
+    expect(isTransientFocusPhrase('本轮说明 · 3.6k tokens')).toBe(false)
+    expect(isTransientFocusPhrase('结论已确认 · 请查看文档')).toBe(false)
+    expect(splitLiveAssistantParts([
+      {kind:'assistant',text:'Inventory shared temp directory · 14s'},
+    ])).toEqual({
+      prose:[],
+      focus:'Inventory shared temp directory',
+    })
+  })
+
+  it('带实时计时后缀的终端任务行（如 · 14s）在中性色与呼吸帧均归为 tool，绝不漏入正文流引发闪跳',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 旧记录','❯ 旧问题','● 旧回答'],'? for shortcuts'))
+      const p1=await draw(content([
+        '● 旧回答',
+        '❯ 检查临时目录',
+        '● Inventory shared temp directory · 14s',
+        '  ◯ general-purpose  Checking temp files · 18s · ↓ 245.8k tokens',
+        status('Working… (14s)'),
+      ],'esc to interrupt'))
+      expect(p1?.parts.filter(p=>p.kind==='assistant')).toEqual([])
+      expect(p1?.parts.filter(p=>p.kind==='tool').length).toBeGreaterThanOrEqual(2)
+
+      // 下一秒计时跳变为 · 15s，且穿插真正助手正文时，仅正式正文进入 assistant
+      const p2=await draw(content([
+        '● 旧回答',
+        '❯ 检查临时目录',
+        '● 我先盘点共享临时目录。',
+        '● Inventory shared temp directory · 15s',
+        status('Working… (15s)'),
+      ],'esc to interrupt'))
+      expect(p2?.parts.filter(p=>p.kind==='assistant')).toEqual([
+        {kind:'assistant',text:'我先盘点共享临时目录。'},
+      ])
+    }finally{term.dispose()}
   })
 })

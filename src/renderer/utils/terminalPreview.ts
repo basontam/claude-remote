@@ -26,6 +26,13 @@ const tools=/^(Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|WebFetch|We
 // Claude Code 新版折叠工具汇总行（如 "Running 1 shell command..."、"Searched for 1 pattern, ran 5 shell commands"）
 // 在终端中常以 2 空格缩进或 ● 紧跟在正文段落后，不带 ⎿；必须识别为工具阶段而非助手正文。
 const collapsedToolSummary=/^(?:Running\s+\d+\s+(?:(?:shell|bash|local|background)\s+)?(?:commands?|tasks?|tools?|agents?|searches?|reads?|edits?|processes?)|(?:Read|Searched(?:\s+for)?|Listed|Ran|Edited|Wrote|Called|Updated|Created|Deleted|Checked|Fetched|Web\s+searched)\s+\d+\s+(?:files?|patterns?|shell\s+commands?|bash\s+commands?|commands?|directories|matches|lines?|results?|tools?|agents?|edits?|writes?|pages?|queries)(?:\s*,\s*(?:read|searched(?:\s+for)?|listed|ran|edited|wrote|called|updated|created|deleted|checked|fetched)\s+\d+\s+[\p{L}\w\s-]{1,32})*)(?:\s*(?:\.\.\.|…|\(ctrl\+o\s+to\s+expand\)))?$/iu
+// Claude Code 运行中带实时计时/计量后缀的任务描述行（如 "Inventory shared temp directory · 14s"、
+// "Run full regression · 1m 23s · ↓ 14.2k tokens"、"Explore repo · 5 tool uses · 18s"），
+// 绝不可误当成正式助手正文，否则会随圆点呼吸闪烁或 ⎿ 子行重绘每秒反复挂卸载导致窗口抖动。
+const livePrimaryMetric='(?:(?:\\d+\\s*h\\s*)?(?:\\d+\\s*m\\s*)?\\d+(?:\\.\\d+)?\\s*s|\\d+\\s*[hm]|[↓↑]\\s*\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|\\d+\\s+tool\\s+uses?|(?:still\\s+)?running|in\\s+background|ctrl\\+o\\s+to\\s+expand)(?:\\.\\.\\.|…)?'
+const liveSecondaryMetric=`(?:${livePrimaryMetric}|\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|thought\\s+for\\s+[^·]+)`
+const liveTimedMetricSuffix=new RegExp(`\\s+·\\s+${livePrimaryMetric}(?:\\s+·\\s+${liveSecondaryMetric})*\\s*$`,'iu')
+const liveTimedTaskLine=new RegExp(`^[^。！？!?\\r\\n]{1,160}${liveTimedMetricSuffix.source}`,'iu')
 
 function inferCollapsedToolName(text:string):string|undefined {
   if(text.includes(','))return undefined
@@ -149,11 +156,12 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         inThinking=false
         continue
       }
-      if(collapsedToolSummary.test(line.trim())){
+      const trimmedLine=line.trim()
+      if(collapsedToolSummary.test(trimmedLine)||liveTimedTaskLine.test(trimmedLine.replace(/^[◯◦○●]\s+/u,''))){
         reply=undefined
         inThinking=false
         gap=false
-        parts.push({kind:'tool',name:inferCollapsedToolName(line.trim())})
+        parts.push({kind:'tool',name:inferCollapsedToolName(trimmedLine)})
         continue
       }
       const match=bullet.exec(line)
@@ -173,12 +181,13 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         // 工具参数、折叠结果和非正文标记只作阶段证据；若 `●` 后是自然语言正文而下一行紧跟 `⎿ Resuming agent ...`，不得误杀正文。
         const trimmed=text.trim()
         const collapsed=collapsedToolSummary.test(trimmed)
+        const timedTask=liveTimedTaskLine.test(trimmed)
         const agentMilestone=/^Agent\s+["“].+["”]\s+(?:finished|failed|stopped)\b/i.test(trimmed)
         const nextLine=rows[index+1]?.text??''
         const nextIsDetail=/^\s*⎿/u.test(nextLine)
         const nextIsAgentSubline=nextIsDetail&&/^\s*⎿\s*(?:Resuming|Running|Launched|Spawning|Waiting)\s+agent\b/iu.test(nextLine)
         const looksLikeProseSentence=/[。！？.!?：:]$/.test(trimmed)&&!/^(?:Read|Edit|Write|Bash|Grep|Glob|Agent|Task|WebFetch|WebSearch)\b/.test(trimmed)
-        const tool=name||collapsed||agentMilestone||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
+        const tool=name||collapsed||timedTask||agentMilestone||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
           (nextIsDetail&&!nextIsAgentSubline&&!looksLikeProseSentence)
         if(tool){
           parts.push({kind:'tool',name:name||(agentMilestone?'Agent':inferCollapsedToolName(trimmed))})
@@ -476,9 +485,15 @@ const nonActionFocusWord = /^(?:Everything|Something|Nothing|Anything|During|Mor
 const transientFocusNonProse = /[\r\n]|```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|[。！？；：!?]|\|.*\|/
 const cjkFocusChar = /[\u3400-\u9fff\uf900-\ufaff]/
 
+export function normalizeLiveFocusPhrase(text: string): string {
+  return text.trim().replace(liveTimedMetricSuffix, '').trim()
+}
+
 export function isTransientFocusPhrase(text: string): boolean {
   const trimmed = text.trim()
-  if (!trimmed || trimmed.length > 140) return false
+  if (!trimmed || trimmed.length > 160) return false
+  if (liveTimedTaskLine.test(trimmed)) return true
+  if (trimmed.length > 140) return false
   if (transientFocusNonProse.test(trimmed) || cjkFocusChar.test(trimmed)) return false
   const endsWithEllipsis = /(?:\.\.\.|…)$/.test(trimmed)
   if (!endsWithEllipsis && /\.\s*$/.test(trimmed)) return false
@@ -495,7 +510,8 @@ export function splitLiveAssistantParts(
   let focus: string | undefined
   for (const part of parts) {
     if (isTransientFocusPhrase(part.text)) {
-      focus = part.text.trim()
+      const normalized = normalizeLiveFocusPhrase(part.text)
+      if (normalized) focus = normalized
     } else {
       prose.push(part)
     }
