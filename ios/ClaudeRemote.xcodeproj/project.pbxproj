@@ -1,0 +1,439 @@
+// !$*UTF8*$!
+{
+	"archiveVersion" = "1";
+	"classes" = {
+	};
+	"objectVersion" = "77";
+	"objects" = {
+		B00000000000000000000001 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ActivityShared;
+			sourceTree = "<group>";
+		};
+		B00000000000000000000002 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = WorkWidget;
+			sourceTree = "<group>";
+		};
+		B00000000000000000000003 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.app-extension";
+			path = WorkWidget.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		B00000000000000000000004 = {
+			isa = PBXBuildFile;
+			fileRef = B00000000000000000000003;
+			settings = { ATTRIBUTES = (RemoveHeadersOnCopy); };
+		};
+		B00000000000000000000005 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (B00000000000000000000004);
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B00000000000000000000006 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B00000000000000000000007 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B00000000000000000000008 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B00000000000000000000009 = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.0"; CURRENT_PROJECT_VERSION = 14; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
+		};
+		B0000000000000000000000A = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.0"; CURRENT_PROJECT_VERSION = 14; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
+		};
+		B0000000000000000000000B = {
+			isa = XCConfigurationList;
+			buildConfigurations = (B00000000000000000000009,B0000000000000000000000A);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B0000000000000000000000C = {
+			isa = PBXNativeTarget;
+			name = WorkWidget;
+			productName = WorkWidget;
+			buildConfigurationList = B0000000000000000000000B;
+			buildPhases = (B00000000000000000000006,B00000000000000000000007,B00000000000000000000008);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (B00000000000000000000001,B00000000000000000000002);
+			productReference = B00000000000000000000003;
+			productType = "com.apple.product-type.app-extension";
+		};
+		B0000000000000000000000D = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000014;
+			proxyType = 1;
+			remoteGlobalIDString = B0000000000000000000000C;
+			remoteInfo = WorkWidget;
+		};
+		B0000000000000000000000E = {
+			isa = PBXTargetDependency;
+			target = B0000000000000000000000C;
+			targetProxy = B0000000000000000000000D;
+		};
+		"A00000000000000000000001" = {
+			"isa" = "PBXFileSystemSynchronizedRootGroup";
+			"path" = "App";
+			"sourceTree" = "<group>";
+		};
+		"A00000000000000000000015" = {
+			"isa" = "PBXFileSystemSynchronizedRootGroup";
+			"path" = "Tests";
+			"sourceTree" = "<group>";
+		};
+		"A00000000000000000000002" = {
+			"isa" = "PBXFileReference";
+			"explicitFileType" = "wrapper.application";
+			"path" = "ClaudeRemote.app";
+			"sourceTree" = "BUILT_PRODUCTS_DIR";
+		};
+		"A00000000000000000000016" = {
+			"isa" = "PBXFileReference";
+			"explicitFileType" = "wrapper.cfbundle";
+			"path" = "ClaudeRemoteTests.xctest";
+			"sourceTree" = "BUILT_PRODUCTS_DIR";
+		};
+		"A00000000000000000000029" = {
+			"isa" = "PBXFileSystemSynchronizedRootGroup";
+			"path" = "UITests";
+			"sourceTree" = "<group>";
+		};
+		"A0000000000000000000002A" = {
+			"isa" = "PBXFileReference";
+			"explicitFileType" = "wrapper.cfbundle";
+			"path" = "ClaudeRemoteUITests.xctest";
+			"sourceTree" = "BUILT_PRODUCTS_DIR";
+		};
+		"A00000000000000000000003" = {
+			"isa" = "PBXGroup";
+			"children" = ("A00000000000000000000002", "A00000000000000000000016", "A0000000000000000000002A", B00000000000000000000003);
+			"name" = "Products";
+			"sourceTree" = "<group>";
+		};
+		"A00000000000000000000004" = {
+			"isa" = "PBXGroup";
+			"children" = ("A00000000000000000000001", "A00000000000000000000015", "A00000000000000000000029", "A00000000000000000000003", B00000000000000000000001, B00000000000000000000002);
+			"sourceTree" = "<group>";
+		};
+		"A00000000000000000000005" = {
+			"isa" = "PBXShellScriptBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"name" = "Prepare SSH libraries and remote workers";
+			"shellPath" = "/bin/bash";
+			"alwaysOutOfDate" = "1";
+			"runOnlyForDeploymentPostprocessing" = "0";
+			"shellScript" = "set -eu\nif [[ ! -f \"$SRCROOT/.build/$PLATFORM_NAME/lib/libssh.a\" ]]; then \"$SRCROOT/Tools/build-ssh.sh\" \"$PLATFORM_NAME\"; fi\n/usr/bin/python3 \"$SRCROOT/Tools/pack.py\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\n";
+		};
+		"A0000000000000000000000B" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Debug";
+			"buildSettings" = {
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios";
+				CODE_SIGN_ENTITLEMENTS = "$(CR_APP_ENTITLEMENTS)";
+				"PRODUCT_NAME" = "ClaudeRemote";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"INFOPLIST_FILE" = "Config/App.plist";
+				"INFOPLIST_KEY_CFBundleDisplayName" = "Claude Remote";
+				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.developer-tools";
+				"INFOPLIST_KEY_UILaunchStoryboardName" = "LaunchScreen";
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations" = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				"INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription" = "将你选择的远端图片保存到系统相册。";
+				"INFOPLIST_KEY_NSLocalNetworkUsageDescription" = "连接你添加的局域网 SSH 主机以访问 Claude 会话。";
+				"MARKETING_VERSION" = "1.0.0";
+				"CURRENT_PROJECT_VERSION" = "14";
+				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
+				"HEADER_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/include\"");
+				"LIBRARY_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/lib\"");
+				"OTHER_LDFLAGS" = ("$(inherited)", "-lssh", "-lcrypto", "-lz");
+				"CODE_SIGN_STYLE" = "Automatic";
+				"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+				"SUPPORTS_MACCATALYST" = "NO";
+				"ENABLE_TESTABILITY" = "YES";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+			};
+		};
+		"A0000000000000000000000C" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Release";
+			"buildSettings" = {
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios";
+				CODE_SIGN_ENTITLEMENTS = "$(CR_APP_ENTITLEMENTS)";
+				"PRODUCT_NAME" = "ClaudeRemote";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"INFOPLIST_FILE" = "Config/App.plist";
+				"INFOPLIST_KEY_CFBundleDisplayName" = "Claude Remote";
+				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.developer-tools";
+				"INFOPLIST_KEY_UILaunchStoryboardName" = "LaunchScreen";
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations" = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				"INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription" = "将你选择的远端图片保存到系统相册。";
+				"INFOPLIST_KEY_NSLocalNetworkUsageDescription" = "连接你添加的局域网 SSH 主机以访问 Claude 会话。";
+				"MARKETING_VERSION" = "1.0.0";
+				"CURRENT_PROJECT_VERSION" = "14";
+				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
+				"HEADER_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/include\"");
+				"LIBRARY_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/lib\"");
+				"OTHER_LDFLAGS" = ("$(inherited)", "-lssh", "-lcrypto", "-lz");
+				"CODE_SIGN_STYLE" = "Automatic";
+				"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+				"SUPPORTS_MACCATALYST" = "NO";
+			};
+		};
+		"A0000000000000000000000D" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = ("A0000000000000000000000B", "A0000000000000000000000C");
+			"defaultConfigurationIsVisible" = "0";
+			"defaultConfigurationName" = "Release";
+		};
+		"A00000000000000000000006" = {
+			"isa" = "PBXSourcesBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A00000000000000000000007" = {
+			"isa" = "PBXFrameworksBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A00000000000000000000008" = {
+			"isa" = "PBXResourcesBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A0000000000000000000000F" = {
+			"isa" = "PBXNativeTarget";
+			"name" = "ClaudeRemote";
+			"productName" = "ClaudeRemote";
+			"buildConfigurationList" = "A0000000000000000000000D";
+			"buildPhases" = ("A00000000000000000000005", "A00000000000000000000006", "A00000000000000000000007", "A00000000000000000000008", B00000000000000000000005);
+			"buildRules" = ();
+			"dependencies" = (B0000000000000000000000E);
+			"fileSystemSynchronizedGroups" = ("A00000000000000000000001", B00000000000000000000001);
+			"productReference" = "A00000000000000000000002";
+			"productType" = "com.apple.product-type.application";
+		};
+		"A00000000000000000000019" = {
+			"isa" = "PBXContainerItemProxy";
+			"containerPortal" = "A00000000000000000000014";
+			"proxyType" = "1";
+			"remoteGlobalIDString" = "A0000000000000000000000F";
+			"remoteInfo" = "ClaudeRemote";
+		};
+		"A00000000000000000000018" = {
+			"isa" = "PBXTargetDependency";
+			"target" = "A0000000000000000000000F";
+			"targetProxy" = "A00000000000000000000019";
+		};
+		"A0000000000000000000001F" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Debug";
+			"buildSettings" = {
+				"PRODUCT_NAME" = "ClaudeRemoteTests";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios.tests";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"BUNDLE_LOADER" = "$(TEST_HOST)";
+				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/ClaudeRemote.app/ClaudeRemote";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
+				"ENABLE_TESTABILITY" = "YES";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+			};
+		};
+		"A00000000000000000000020" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Release";
+			"buildSettings" = {
+				"PRODUCT_NAME" = "ClaudeRemoteTests";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios.tests";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"BUNDLE_LOADER" = "$(TEST_HOST)";
+				"TEST_HOST" = "$(BUILT_PRODUCTS_DIR)/ClaudeRemote.app/ClaudeRemote";
+				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
+			};
+		};
+		"A00000000000000000000021" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = ("A0000000000000000000001F", "A00000000000000000000020");
+			"defaultConfigurationIsVisible" = "0";
+			"defaultConfigurationName" = "Release";
+		};
+		"A00000000000000000000042" = {
+            "isa" = "PBXResourcesBuildPhase";
+            "buildActionMask" = "2147483647";
+            "files" = ();
+            "runOnlyForDeploymentPostprocessing" = "0";
+        };
+		"A0000000000000000000001A" = {
+			"isa" = "PBXSourcesBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A0000000000000000000001B" = {
+			"isa" = "PBXFrameworksBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A00000000000000000000017" = {
+			"isa" = "PBXNativeTarget";
+			"name" = "ClaudeRemoteTests";
+			"productName" = "ClaudeRemoteTests";
+			"buildConfigurationList" = "A00000000000000000000021";
+			"buildPhases" = ("A0000000000000000000001A", "A0000000000000000000001B", "A00000000000000000000042");
+			"buildRules" = ();
+			"dependencies" = ("A00000000000000000000018");
+			"fileSystemSynchronizedGroups" = ("A00000000000000000000015");
+			"productReference" = "A00000000000000000000016";
+			"productType" = "com.apple.product-type.bundle.unit-test";
+		};
+		"A0000000000000000000002D" = {
+			"isa" = "PBXContainerItemProxy";
+			"containerPortal" = "A00000000000000000000014";
+			"proxyType" = "1";
+			"remoteGlobalIDString" = "A0000000000000000000000F";
+			"remoteInfo" = "ClaudeRemote";
+		};
+		"A0000000000000000000002C" = {
+			"isa" = "PBXTargetDependency";
+			"target" = "A0000000000000000000000F";
+			"targetProxy" = "A0000000000000000000002D";
+		};
+		"A00000000000000000000033" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Debug";
+			"buildSettings" = {
+				"PRODUCT_NAME" = "ClaudeRemoteUITests";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios.uitests";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"TEST_TARGET_NAME" = "ClaudeRemote";
+				"ENABLE_TESTABILITY" = "YES";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+			};
+		};
+		"A00000000000000000000034" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Release";
+			"buildSettings" = {
+				"PRODUCT_NAME" = "ClaudeRemoteUITests";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.seasonsztan.clauderemote.ios.uitests";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"TEST_TARGET_NAME" = "ClaudeRemote";
+			};
+		};
+		"A00000000000000000000035" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = ("A00000000000000000000033", "A00000000000000000000034");
+			"defaultConfigurationIsVisible" = "0";
+			"defaultConfigurationName" = "Release";
+		};
+		"A0000000000000000000002E" = {
+			"isa" = "PBXSourcesBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A0000000000000000000002F" = {
+			"isa" = "PBXFrameworksBuildPhase";
+			"buildActionMask" = "2147483647";
+			"files" = ();
+			"runOnlyForDeploymentPostprocessing" = "0";
+		};
+		"A0000000000000000000002B" = {
+			"isa" = "PBXNativeTarget";
+			"name" = "ClaudeRemoteUITests";
+			"productName" = "ClaudeRemoteUITests";
+			"buildConfigurationList" = "A00000000000000000000035";
+			"buildPhases" = ("A0000000000000000000002E", "A0000000000000000000002F");
+			"buildRules" = ();
+			"dependencies" = ("A0000000000000000000002C");
+			"fileSystemSynchronizedGroups" = ("A00000000000000000000029");
+			"productReference" = "A0000000000000000000002A";
+			"productType" = "com.apple.product-type.bundle.ui-testing";
+		};
+		"A00000000000000000000010" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Debug";
+			"buildSettings" = {
+				"SDKROOT" = "iphoneos";
+				"IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CLANG_ENABLE_OBJC_ARC" = "YES";
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"SWIFT_VERSION" = "5.0";
+				"ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
+				"TARGETED_DEVICE_FAMILY" = "1,2";
+				"ARCHS" = "arm64";
+				"ENABLE_TESTABILITY" = "YES";
+				"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+			};
+		};
+		"A00000000000000000000011" = {
+			"isa" = "XCBuildConfiguration";
+			"name" = "Release";
+			"buildSettings" = {
+				"SDKROOT" = "iphoneos";
+				"IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CLANG_ENABLE_OBJC_ARC" = "YES";
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"SWIFT_VERSION" = "5.0";
+				"ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
+				"TARGETED_DEVICE_FAMILY" = "1,2";
+				"ARCHS" = "arm64";
+			};
+		};
+		"A00000000000000000000012" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = ("A00000000000000000000010", "A00000000000000000000011");
+			"defaultConfigurationIsVisible" = "0";
+			"defaultConfigurationName" = "Release";
+		};
+		"A00000000000000000000014" = {
+			"isa" = "PBXProject";
+			"attributes" = {
+				"LastUpgradeCheck" = "2650";
+			};
+			"buildConfigurationList" = "A00000000000000000000012";
+			"compatibilityVersion" = "Xcode 16.0";
+			"developmentRegion" = "zh-Hans";
+			"knownRegions" = ("zh-Hans", "en", "Base");
+			"mainGroup" = "A00000000000000000000004";
+			"productRefGroup" = "A00000000000000000000003";
+			"projectDirPath" = "";
+			"projectRoot" = "";
+			"targets" = ("A0000000000000000000000F", "A00000000000000000000017", "A0000000000000000000002B", B0000000000000000000000C);
+		};
+	};
+	"rootObject" = "A00000000000000000000014";
+}

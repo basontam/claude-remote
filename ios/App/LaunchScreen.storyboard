@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="23094" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" colorMatched="YES" initialViewController="vc-launch">
+    <device id="retina6_12" orientation="portrait" appearance="light"/>
+    <dependencies><deployment identifier="iOS"/><plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="23084"/><capability name="Named colors" minToolsVersion="9.0"/></dependencies>
+    <scenes><scene sceneID="scene-launch"><objects>
+        <viewController id="vc-launch" sceneMemberID="viewController">
+            <view key="view" contentMode="scaleToFill" id="cover-view">
+                <rect key="frame" x="0" y="0" width="393" height="852"/>
+                <subviews>
+                    <stackView opaque="NO" contentMode="scaleToFill" axis="vertical" alignment="center" spacing="16" translatesAutoresizingMaskIntoConstraints="NO" id="cover-stack">
+                        <rect key="frame" x="109" y="343" width="175" height="139"/>
+                        <subviews>
+                            <imageView userInteractionEnabled="NO" contentMode="scaleAspectFit" image="LaunchIcon" translatesAutoresizingMaskIntoConstraints="NO" id="cover-icon">
+                                <rect key="frame" x="39.5" y="0" width="96" height="96"/>
+                                <constraints><constraint firstAttribute="width" constant="96" id="icon-w"/><constraint firstAttribute="height" constant="96" id="icon-h"/></constraints>
+                            </imageView>
+                            <label opaque="NO" userInteractionEnabled="NO" contentMode="left" text="Claude Remote" textAlignment="center" translatesAutoresizingMaskIntoConstraints="NO" id="cover-title">
+                                <rect key="frame" x="0" y="112" width="175" height="27"/>
+                                <fontDescription key="fontDescription" type="system" weight="medium" pointSize="22"/>
+                                <color key="textColor" name="LaunchText"/>
+                            </label>
+                        </subviews>
+                    </stackView>
+                </subviews>
+                <color key="backgroundColor" name="LaunchBackground"/>
+                <constraints><constraint firstItem="cover-stack" firstAttribute="centerX" secondItem="cover-view" secondAttribute="centerX" id="center-x"/><constraint firstItem="cover-stack" firstAttribute="centerY" secondItem="cover-view" secondAttribute="centerY" constant="-14" id="center-y"/></constraints>
+            </view>
+        </viewController><placeholder placeholderIdentifier="IBFirstResponder" id="responder" sceneMemberID="firstResponder"/>
+    </objects></scene></scenes>
+    <resources><image name="LaunchIcon" width="96" height="96"/><namedColor name="LaunchBackground"><color white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/></namedColor><namedColor name="LaunchText"><color white="0" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/></namedColor></resources>
+</document>

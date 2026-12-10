@@ -1,0 +1,85 @@
+[
+  {
+    "id": "u",
+    "kind": "user",
+    "text": "请核对报告里的合计，并列出检查结果。",
+    "time": "2026-12-05T09:00:00Z"
+  },
+  {
+    "id": "t",
+    "kind": "thinking",
+    "text": "核对表格与生成的文件"
+  },
+  {
+    "id": "plan",
+    "kind": "assistant",
+    "text": "先检查报告中的合计。",
+    "usage": {
+      "input": 180,
+      "output": 42,
+      "messageId": "assistant-1"
+    }
+  },
+  {
+    "id": "edit",
+    "kind": "start",
+    "name": "Edit",
+    "tool": "edit1",
+    "path": "/workspace/claude/report.md",
+    "text": "更新合计",
+    "before": "total = 2",
+    "after": "total = 3",
+    "time": "2026-12-05T09:00:04Z",
+    "usage": {
+      "input": 180,
+      "output": 42,
+      "messageId": "assistant-1"
+    }
+  },
+  {
+    "id": "spawn",
+    "kind": "agent",
+    "text": "",
+    "agent": {
+      "key": "audit",
+      "phase": "queued",
+      "record": "spawn",
+      "name": "校验报告"
+    },
+    "time": "2026-12-05T09:00:05Z"
+  },
+  {
+    "id": "result",
+    "kind": "result",
+    "tool": "edit1",
+    "text": "已更新 report.md"
+  },
+  {
+    "id": "agentDone",
+    "kind": "agent",
+    "text": "",
+    "agent": {
+      "key": "audit",
+      "phase": "completed",
+      "record": "notice"
+    }
+  },
+  {
+    "id": "final",
+    "kind": "assistant",
+    "text": "## 校验结果\n\n已核对 **3 项**记录，明细与合计一致。\n\n| 检查项 | 通过数 |\n| --- | --- |\n| 输入记录 | 2 |\n| 合计 | 3 |\n\n```python\ntotal = 3\n```\n\n[下载校验明细](report.csv)",
+    "time": "2026-12-05T09:00:12Z",
+    "usage": {
+      "input": 120,
+      "output": 18,
+      "messageId": "assistant-2"
+    }
+  },
+  {
+    "id": "end",
+    "kind": "end",
+    "text": "",
+    "time": "2026-12-05T09:00:12Z",
+    "durationMs": 12000
+  }
+]
