@@ -5,6 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parents[1] / "resources" / "remote" / "huawei-push-notify.py"
 SPEC = importlib.util.spec_from_file_location("huawei_push_notify", SCRIPT_PATH)
@@ -14,6 +15,39 @@ SPEC.loader.exec_module(MOD)
 
 
 class HuaweiPushNotifyTests(unittest.TestCase):
+    def test_live_end_is_limited_to_current_phone_session_and_activity(self):
+        sid = "2eb994a0-1111-2222-3333-444455556666"
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            devices = root / "remote-push-devices.json"
+            devices.write_text(json.dumps({"devices": [
+                {"deviceId": "phone", "platform": "harmonyos", "token": "qa-token"},
+                {"deviceId": "other", "platform": "harmonyos", "token": "other-token"}]}))
+            req = {"deviceId": "phone", "activityId": 11, "active": True}
+            self.assertFalse(MOD.live_binding(root, sid, req))
+            (root / "huawei-liveview-device.json").write_text('{"deviceId":"phone"}')
+            self.assertFalse(MOD.live_binding(root, sid, dict(req, deviceId="other")))
+            first = MOD.live_binding(root, sid, req)
+            current = MOD.live_binding(root, sid, dict(req, activityId=12))
+            MOD.live_binding(root, sid, dict(req, active=False))
+            self.assertEqual(MOD.live_binding(root, sid), current)
+            self.assertFalse(MOD.live_binding(root, sid.replace("2222", "3333")))
+            cfg = {"devices_file": str(devices), "test_message": True, "log_file": str(root / "test.log")}
+            with patch.object(MOD, "send_push_v3", return_value=(200, {"code": "80000000"})) as send:
+                MOD.finish_live_view(cfg, first)
+                send.assert_not_called()
+                with patch.object(MOD.time, "time", return_value=current["expires"] + 1):
+                    MOD.finish_live_view(cfg, current)
+                    send.assert_not_called()
+                MOD.finish_live_view(cfg, current)
+                send.assert_called_once()
+                body = send.call_args.args[1]
+                self.assertEqual(send.call_args.kwargs["push_type"], "7")
+                self.assertEqual(body["payload"]["activityData"]["notificationData"]["clickAction"], {"actionType": 0})
+                self.assertEqual(body["target"]["token"], ["qa-token"])
+                self.assertEqual((body["payload"]["operation"], body["payload"]["activityId"]), (2, 12))
+                self.assertFalse(MOD.live_binding(root, sid))
+
     def test_hash_notification_id_matches_harmonyos_fnv1a(self):
         # Deterministic positive range [10000, 809999]
         nid1 = MOD.hash_notification_id("2eb994a0-1111-2222-3333-444455556666")

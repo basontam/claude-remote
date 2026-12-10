@@ -1085,6 +1085,12 @@ export class Remote {
     }
     throw Error('远端问题仍未变化，请核对结果');
   }
+  async bindLiveView(deviceId: string, sid: string, activityId: number, active: boolean): Promise<void> {
+    const script = '/opt/claude-code/home/.ttmux/huawei-push-notify.py';
+    const cmd = 'if [ -f ' + quote(script) + ' ]; then CLAUDE_CONFIG_DIR=' + quote(CONFIG) +
+      ' python3 -I -B ' + quote(script) + ' --live-binding; fi';
+    await this.exec(cmd, JSON.stringify({ deviceId: deviceId, sid: sid, activityId: activityId, active: active }));
+  }
   async registerPushDevice(deviceId: string, pushToken: string): Promise<PushRegisterResult> {
     const cleanId = (deviceId || '').trim();
     const cleanToken = (pushToken || '').trim();

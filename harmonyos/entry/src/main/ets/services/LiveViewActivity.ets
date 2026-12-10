@@ -78,7 +78,21 @@ export function describeLiveTool(name?: string, rawSummary?: string, path?: stri
 }
 
 class LiveViewActivityService {
-  private readonly liveId: number = 20261;
+  private liveId: number = 0;
+  onBinding?: (sid: string, activityId: number, active: boolean) => Promise<void>;
+  private bindingPending: boolean = false;
+  private bindingRetryAt: number = 0;
+
+  private async publishBinding(sid: string, active: boolean): Promise<void> {
+    if (!this.onBinding) return;
+    try {
+      await this.onBinding(sid, this.liveId, active);
+      this.bindingPending = false;
+    } catch {
+      this.bindingPending = active;
+      this.bindingRetryAt = Date.now() + 10_000;
+    }
+  }
   private context?: common.UIAbilityContext;
   private buddyStand?: image.PixelMap;
   private buddyStride?: image.PixelMap;
@@ -87,12 +101,9 @@ class LiveViewActivityService {
   private activeSid: string = '';
   private sequence: number = 0;
   private stride: number = 0;
-  private lastActionId: string = '';
-  private actionStartedAtMs: number = 0;
   private lastSignature: string = '';
   private lastPushAtMs: number = 0;
   private backoffUntilMs: number = 0;
-  private entitlementBlocked: boolean = false;
   private consecutiveParamErrors: number = 0;
   private lastErrorLogKey: string = '';
   private lastErrorCode: number = 0;
@@ -194,19 +205,9 @@ class LiveViewActivityService {
       return;
     }
 
-    if (this.entitlementBlocked || now < this.backoffUntilMs) return;
+    if (now < this.backoffUntilMs) return;
 
     const working = isWorkingLivePhase(input.phase);
-    const sidChanged = Boolean(this.activeSid && input.sid !== this.activeSid);
-    if (sidChanged || input.actionId !== this.lastActionId || this.actionStartedAtMs <= 0) {
-      this.lastActionId = input.actionId;
-      const maxAgeMs = (input.phase === 'agents' || input.phase === 'shells') ? 12 * 3600 * 1000 : 30 * 60 * 1000;
-      const candidate = input.startedAtMs && input.startedAtMs > 0 && input.startedAtMs <= now + 5000 && (now - input.startedAtMs) <= maxAgeMs
-        ? Math.min(input.startedAtMs, now)
-        : now;
-      this.actionStartedAtMs = candidate;
-    }
-
     const activeShells = input.activeShells ?? 0;
     const sig = input.sid + '|' + input.phase + '|' + input.shortTitle + '|' + input.detail + '|' + input.sessionTitle + '|' + String(input.stepCount) + '|' + String(input.activeSubagents) + '|' + String(activeShells);
     const changed = sig !== this.lastSignature || !this.active;
@@ -225,7 +226,6 @@ class LiveViewActivityService {
       detail: input.detail,
       shortTitle: input.shortTitle,
       actionId: input.actionId,
-      startedAtMs: this.actionStartedAtMs,
       stepCount: input.stepCount,
       activeSubagents: input.activeSubagents,
       activeShells: activeShells
@@ -237,8 +237,6 @@ class LiveViewActivityService {
   clear(): void {
     this.clearIdleTimer();
     this.lastSignature = '';
-    this.lastActionId = '';
-    this.actionStartedAtMs = 0;
     if (!this.active) return;
     const sid = this.activeSid;
     this.enqueue(() => this.stopNow(sid, 'Claude Remote', '已断开会话', 0));
@@ -263,47 +261,16 @@ class LiveViewActivityService {
     const working = isWorkingLivePhase(input.phase);
     const attention = input.phase === 'approval' || input.phase === 'question';
     const finished = input.phase === 'finished';
-    const now = Date.now();
-    const elapsedMs = working && input.startedAtMs && input.startedAtMs > 0
-      ? Math.max(0, now - input.startedAtMs)
-      : 0;
     const buddyIcon = (working && strideFrame === 1 ? this.buddyStride : this.buddyStand) || this.buddyStand;
-
-    const titleText = (input.detail || '').trim().slice(0, 64) || livePhaseTitle(input.phase);
-    const cleanSession = (input.sessionTitle || '').trim().slice(0, 40) || 'Claude Remote';
-    const accentHex = attention ? '#FFF5A33D' : (finished ? '#FF4CCC8F' : '#FFE28C68');
-    const activeShells = input.activeShells ?? 0;
-    const shortTitle = (input.shortTitle || livePhaseTitle(input.phase)).trim().slice(0, 8) || '工作中';
-    const statusLabel = input.activeSubagents > 1
-      ? shortTitle + ' ×' + String(input.activeSubagents)
-      : (activeShells > 1
-        ? shortTitle + ' ×' + String(activeShells)
-        : (input.stepCount > 0 && working ? shortTitle + ' · 第' + String(input.stepCount) + '步' : shortTitle));
-    const cleanStatus = statusLabel.trim().slice(0, 40) || livePhaseTitle(input.phase);
-
-    // HarmonyOS LiveView Kit requires all textColor values inside primary.content to be identical;
-    // keep the leading session label in default color and apply a single highlight textColor.
-    const contentLines: Array<liveViewManager.RichText> = [
-      { text: cleanSession },
-      { text: ' · ' + cleanStatus, textColor: accentHex }
-    ];
-
-    const progressVal = finished ? 100 : (attention ? 82 : Math.min(92, Math.max(15, 18 + input.stepCount * 8)));
-    const layoutData: liveViewManager.ProgressLayout = {
-      layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_PROGRESS,
-      progress: progressVal,
-      color: accentHex,
-      backgroundColor: '#33FFFFFF',
-      indicatorType: liveViewManager.IndicatorType.INDICATOR_TYPE_UNDISPLAYED,
-      lineType: liveViewManager.LineType.LINE_TYPE_NORMAL_SOLID_LINE,
-      nodeIcons: []
-    };
-
+    const shortTitle = (input.shortTitle || livePhaseTitle(input.phase)).slice(0, 8);
+    // Only show task stages on system surfaces. Command lines, prompts and file names stay in the session.
     const primaryData: liveViewManager.PrimaryData = {
-      title: titleText,
-      content: contentLines,
+      title: livePhaseTitle(input.phase),
+      content: [{ text: working && input.stepCount > 0 ? '第' + String(input.stepCount) + '步 · ' + shortTitle : shortTitle }],
       keepTime: keepMinutes,
-      layoutData: layoutData
+      layoutData: {
+        layoutType: liveViewManager.LayoutType.LAYOUT_TYPE_DEFAULT
+      }
     };
     if (clickAgent) {
       primaryData.clickAction = clickAgent;
@@ -315,38 +282,18 @@ class LiveViewActivityService {
       };
     }
 
-    const capsuleData: liveViewManager.TimerCapsule | liveViewManager.TextCapsule = working
-      ? ({
-          type: liveViewManager.CapsuleType.CAPSULE_TYPE_TIMER,
-          status: 1,
-          icon: buddyIcon,
-          backgroundColor: '#FF2A1D18',
-          content: shortTitle,
-          time: elapsedMs,
-          isCountdown: false,
-          isPaused: false
-        } as liveViewManager.TimerCapsule)
-      : ({
-          type: liveViewManager.CapsuleType.CAPSULE_TYPE_TEXT,
-          status: 1,
-          icon: buddyIcon,
-          backgroundColor: attention ? '#FFB54708' : '#FF1F5C43',
-          title: shortTitle,
-          content: titleText.slice(0, 14)
-        } as liveViewManager.TextCapsule);
-
-    const timerConfig: liveViewManager.LiveViewTimer = {
-      time: elapsedMs,
-      isCountdown: false,
-      isPaused: !working
+    const capsuleData: liveViewManager.TextCapsule = {
+      type: liveViewManager.CapsuleType.CAPSULE_TYPE_TEXT,
+      status: 1,
+      icon: buddyIcon,
+      backgroundColor: attention ? '#FFB54708' : (finished ? '#FF1F5C43' : '#FF2A1D18'),
+      title: shortTitle
     };
-
     const view: liveViewManager.LiveView = {
       id: this.liveId,
-      event: 'TIMER',
+      event: 'PROGRESS',
       sequence: this.sequence,
       isMute: !attention && !finished,
-      timer: timerConfig,
       liveViewData: {
         primary: primaryData,
         capsule: capsuleData
@@ -356,7 +303,7 @@ class LiveViewActivityService {
   }
 
   private async pushActive(input: LiveViewSyncInput, strideFrame: number): Promise<void> {
-    if (!this.context || this.entitlementBlocked || Date.now() < this.backoffUntilMs) return;
+    if (!this.context || Date.now() < this.backoffUntilMs) return;
     try {
       const enabled = await liveViewManager.isLiveViewEnabled();
       if (!enabled) {
@@ -375,6 +322,14 @@ class LiveViewActivityService {
       return;
     }
 
+    if (this.active && this.activeSid !== input.sid) {
+      await this.stopNow(this.activeSid, 'Claude Remote', '已切换会话', 0);
+    }
+    if (!this.active) {
+      const nextId = Math.floor(Date.now() % 2147483646) + 1;
+      this.liveId = nextId === this.liveId ? (nextId % 2147483646) + 1 : nextId;
+      this.bindingPending = false;
+    }
     await this.ensureIcons();
     const clickAgent = await this.buildClickAgent(input.sid);
 
@@ -382,31 +337,17 @@ class LiveViewActivityService {
       this.sequence = 1;
       const view = this.buildLiveView(input, strideFrame, clickAgent, 1);
       try {
-        await liveViewManager.startLiveView(view);
+        const result = await liveViewManager.startLiveView(view);
+        if (!this.checkResult('startLiveView', result)) return;
         this.active = true;
         this.activeSid = input.sid;
         this.lastErrorCode = 0;
         this.consecutiveParamErrors = 0;
         this.lastErrorLogKey = '';
+        await this.publishBinding(input.sid, true);
         appLog.info('LiveView', 'Started liveView phase=' + input.phase + ' sid=' + input.sid.slice(0, 8));
       } catch (e) {
         const err = e as BusinessError;
-        if (err.code === 1003500006) {
-          // LiveView already exists from an earlier session; adopt via updateLiveView.
-          this.active = true;
-          this.activeSid = input.sid;
-          this.sequence += 1;
-          view.sequence = this.sequence;
-          try {
-            await liveViewManager.updateLiveView(view);
-            this.lastErrorCode = 0;
-            this.consecutiveParamErrors = 0;
-            this.lastErrorLogKey = '';
-          } catch (e2) {
-            this.handleLiveViewError('updateAfterExists', e2 as BusinessError);
-          }
-          return;
-        }
         this.handleLiveViewError('startLiveView', err);
       }
       return;
@@ -415,7 +356,10 @@ class LiveViewActivityService {
     this.sequence += 1;
     const view = this.buildLiveView(input, strideFrame, clickAgent, 1);
     try {
-      await liveViewManager.updateLiveView(view);
+      const result = await liveViewManager.updateLiveView(view);
+      if (!this.checkResult('updateLiveView', result)) return;
+      if (this.bindingPending && Date.now() >= this.bindingRetryAt) await this.publishBinding(input.sid, true);
+      if (this.sequence === 2) appLog.info('LiveView', 'Updated liveView phase=' + input.phase);
       this.activeSid = input.sid;
       this.lastErrorCode = 0;
       this.consecutiveParamErrors = 0;
@@ -455,10 +399,10 @@ class LiveViewActivityService {
     this.active = false;
     this.activeSid = '';
     this.lastSignature = '';
-    this.lastActionId = '';
-    this.actionStartedAtMs = 0;
     try {
-      await liveViewManager.stopLiveView(view);
+      const result = await liveViewManager.stopLiveView(view);
+      if (!this.checkResult('stopLiveView', result)) return;
+      await this.publishBinding(sid, false);
       appLog.info('LiveView', 'Stopped liveView detail=' + detail.slice(0, 32));
     } catch (e) {
       const err = e as BusinessError;
@@ -466,6 +410,14 @@ class LiveViewActivityService {
         this.handleLiveViewError('stopLiveView', err);
       }
     }
+  }
+
+  private checkResult(op: string, result: liveViewManager.LiveViewResult): boolean {
+    if (result.resultCode === 0) return true;
+    this.lastErrorCode = result.resultCode;
+    this.backoffUntilMs = Date.now() + 30_000;
+    appLog.warn('LiveView', op + ' result=' + String(result.resultCode) + ' ' + result.message);
+    return false;
   }
 
   private handleLiveViewError(op: string, err: BusinessError): void {
@@ -476,9 +428,8 @@ class LiveViewActivityService {
     const shouldLog = this.lastErrorLogKey !== logKey;
     this.lastErrorLogKey = logKey;
     if (code === 1003500005) {
-      // AGC LiveView entitlement not active yet; stop retrying for this launch to avoid log spam.
-      this.entitlementBlocked = true;
-      this.backoffUntilMs = Date.now() + 24 * 3600_000;
+      // Device entitlement may propagate while the app is still running.
+      this.backoffUntilMs = Date.now() + 300_000;
       if (shouldLog) {
         appLog.info('LiveView', op + ' disabled until AGC LiveView entitlement is enabled (1003500005)');
       }

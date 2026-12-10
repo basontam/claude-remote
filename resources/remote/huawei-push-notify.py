@@ -24,6 +24,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import pathlib
@@ -246,7 +248,7 @@ def build_push_v3_body(
     }
 
 
-def send_push_v3(cfg: dict, req_body: dict, timeout: float = DEFAULT_TIMEOUT_SEC) -> tuple[int, dict]:
+def send_push_v3(cfg: dict, req_body: dict, timeout: float = DEFAULT_TIMEOUT_SEC, push_type: str = "0") -> tuple[int, dict]:
     project_id = cfg.get("project_id") or ""
     if not project_id:
         raise ValueError("Missing project_id")
@@ -260,7 +262,7 @@ def send_push_v3(cfg: dict, req_body: dict, timeout: float = DEFAULT_TIMEOUT_SEC
         headers={
             "Content-Type": "application/json; charset=UTF-8",
             "Authorization": f"Bearer {jwt_token}",
-            "push-type": "0",
+            "push-type": push_type,
         },
     )
     try:
@@ -621,6 +623,70 @@ def install_claude_hooks(script_path: pathlib.Path, include_permission: bool = F
     return settings_path
 
 
+def live_binding(root: pathlib.Path, sid: str, change: dict | None = None) -> dict:
+    """One opted-in phone, one locally created activity. Clear only the matching instance."""
+    allowed = load_json_file(root / "huawei-liveview-device.json").get("deviceId")
+    if not allowed or not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", sid):
+        return {}
+    if change is not None and (
+        change.get("deviceId") != allowed or type(change.get("active")) is not bool
+        or type(change.get("activityId")) is not int or not 0 < change["activityId"] <= 2147483647
+    ):
+        return {}
+    import fcntl
+    state = root / ".huawei-liveview-active.json"
+    # Lock the stable lockfile; replace the state file atomically across SSH and container processes.
+    with (root / ".huawei-liveview.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = load_json_file(state)
+        if change is None:
+            if (current.get("deviceId") == allowed and current.get("sid") == sid
+                    and current.get("expires", 0) > time.time()):
+                return current
+            return {}
+        if not change["active"]:
+            if current.get("sid") == sid and current.get("activityId") == change["activityId"]:
+                state.unlink(missing_ok=True)
+            return {}
+        registered = device_token(root / "remote-push-devices.json", allowed)
+        if not registered:
+            raise ValueError("Device registration pending")
+        marker = {"sid": sid, "deviceId": allowed, "activityId": change["activityId"],
+                  "expires": int(time.time()) + 4 * 3600, "tokenHash": hashlib.sha256(registered.encode()).hexdigest()}
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as tmp:
+            json.dump(marker, tmp)
+        os.replace(tmp.name, state)
+        return marker
+
+
+def device_token(devices_file: pathlib.Path, device_id: str) -> str:
+    for device in load_json_file(devices_file).get("devices", []):
+        if isinstance(device, dict) and device.get("deviceId") == device_id and device.get("platform") == "harmonyos":
+            return str(device.get("token") or "")
+    return ""
+
+
+def finish_live_view(cfg: dict, marker: dict) -> None:
+    devices_file = pathlib.Path(cfg["devices_file"])
+    sid = marker["sid"]
+    try:
+        if live_binding(devices_file.parent, sid) != marker:
+            return
+        token = device_token(devices_file, marker["deviceId"])
+        if not token or hashlib.sha256(token.encode()).hexdigest() != marker["tokenHash"]:
+            return
+        body = {"payload": {"activityId": marker["activityId"], "operation": 2, "event": "PROGRESS",
+                            "version": 2147483647, "activityData": {"notificationData": {
+                                "type": -1, "contentTitle": "任务已完成", "keepTime": 0, "clickAction": {"actionType": 0}}}},
+                "pushOptions": {"ttl": 60, "testMessage": cfg["test_message"]}, "target": {"token": [token]}}
+        status, response = send_push_v3(cfg, body, push_type="7")
+        append_log(cfg["log_file"], f"liveEnd sid={sid[:8]} id={marker['activityId']} status={status} code={response.get('code')} requestId={response.get('requestId')}")
+        if status == 200 and str(response.get("code")) == "80000000":
+            live_binding(devices_file.parent, sid, dict(marker, active=False))
+    except Exception as err:
+        append_log(cfg["log_file"], f"liveEnd sid={sid[:8]} error={type(err).__name__}")
+
+
 def run_hook(event: str, cfg: dict) -> int:
     raw_stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
     hook_data = {}
@@ -697,6 +763,15 @@ def run_hook(event: str, cfg: dict) -> int:
         category=cfg["category"],
         ttl=cfg["ttl"],
     )
+    worker = None
+    if event == "Stop":
+        try:
+            marker = live_binding(pathlib.Path(cfg["devices_file"]).parent, sid)
+            if marker:
+                worker = ThreadPoolExecutor(max_workers=1)
+                worker.submit(finish_live_view, cfg, marker)
+        except Exception as err:
+            append_log(cfg["log_file"], f"liveEnd sid={sid[:8]} lookupError={type(err).__name__}")
     try:
         status, resp = send_push_v3(cfg, req_body)
         append_log(
@@ -705,6 +780,9 @@ def run_hook(event: str, cfg: dict) -> int:
         )
     except Exception as e:
         append_log(cfg["log_file"], f"hook={event} sid={sid[:8]} error={e}")
+    finally:
+        if worker:
+            worker.shutdown()
     return 0
 
 
@@ -722,7 +800,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--body", default="任务已完成，点击返回对应会话", help="Notification body")
     parser.add_argument("--add-num", type=int, default=1, help="Badge increment (default 1)")
     parser.add_argument("--install-hooks", action="store_true", help="Register hooks into settings.json")
+    parser.add_argument("--live-binding", action="store_true", help="Register or retire a locally created phone activity via stdin")
     args = parser.parse_args(argv)
+    if args.live_binding:
+        data = json.load(sys.stdin)
+        live_binding(resolve_config_dir(), str(data.get("sid") or ""), data)
+        return 0
 
     if args.install_hooks:
         target = install_claude_hooks(pathlib.Path(__file__).resolve())

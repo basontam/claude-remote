@@ -1281,6 +1281,9 @@ struct Index {
     void this.core.save(this.storage('last-selected'), sid);
   }
   aboutToAppear(): void {
+    liveViewActivity.onBinding = async (sid: string, activityId: number, active: boolean): Promise<void> => {
+      await this.core.bindLiveView(harmonyPush.getDeviceId(), sid, activityId, active);
+    };
     this.core.onBackgroundDetached = (events: BackgroundDetachEvent[]) => {
       for (let i = 0; i < events.length; i++) {
         const ev = events[i];
