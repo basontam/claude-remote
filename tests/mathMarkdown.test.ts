@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import ChatMarkdown from '../src/renderer/components/ChatMarkdown'
+import ChatMarkdown,{linkedText} from '../src/renderer/components/ChatMarkdown'
 import { preprocessMathMarkdown } from '../src/renderer/utils/mathMarkdown'
 import { parseUserAttachments } from '../src/renderer/utils/userAttachments'
 
@@ -139,7 +139,16 @@ describe('用户消息附件解析：图片按序号命名、文件保留原名'
 })
 
 describe('会话 Markdown 网页链接渲染与协议安全过滤', () => {
-  it('将 Markdown 链接、紧邻中文的裸网址和行内代码网址渲染为可点击外链，并屏蔽危险协议', () => {
+  it('用户消息内仅链接网址，不改变文件名和换行，也不要求打开外部窗口', () => {
+    const text = '草稿 ./report.html\n网址：https://example.com/result。'
+    const html = renderToStaticMarkup(createElement('div', null, linkedText(text)))
+    expect(html).toContain('草稿 ./report.html\n网址：<a')
+    expect(html).toContain('href="https://example.com/result"')
+    expect(html).toContain('</a>。')
+    expect(html).not.toContain('target="_blank"')
+  })
+
+  it('将 Markdown 链接、紧邻中文的裸网址和行内代码网址渲染为可点击网页链接，并屏蔽危险协议', () => {
     const md = [
       '请参考 [官方文档](https://docs.example.com/guide?tab=1) 或直接访问https://example.com/path_(v2)。',
       '接口地址：`https://api.example.com/v1/status`，危险链接 [点我](javascript:alert(1))。',

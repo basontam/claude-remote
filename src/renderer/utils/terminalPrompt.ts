@@ -760,7 +760,7 @@ export function readTerminalPrompt(
   inputState?: LocalTerminalInput,
 ): TerminalInteractivePrompt | undefined {
   const state = inputState ?? readTerminalInputState(term)
-  if (state.phase === 'idle' || state.phase === 'draft' || state.phase === 'busy') return undefined
+  if (state.backgroundOverlay || state.phase === 'idle' || state.phase === 'draft' || state.phase === 'busy') return undefined
   const buf = term.buffer.active
 
   const logicalLines: string[] = []
@@ -802,6 +802,50 @@ export function readTerminalPrompt(
     }
   }
   return parseTerminalPromptLines(logicalLines, styledLines)
+}
+
+export class TerminalPromptDisplay {
+  private shown?: TerminalInteractivePrompt
+  private active = false
+  private timer?: ReturnType<typeof setTimeout>
+  private candidate?: string
+
+  constructor(private change: (prompt: TerminalInteractivePrompt | undefined, active: boolean) => void) {}
+
+  private cancel() {
+    clearTimeout(this.timer)
+    this.timer = undefined
+    this.candidate = undefined
+  }
+
+  private show(prompt: TerminalInteractivePrompt | undefined, active: boolean) {
+    if (this.shown?.signature === prompt?.signature && this.active === active) return
+    this.shown = prompt
+    this.active = active
+    this.change(prompt, active)
+  }
+
+  reset() {
+    this.cancel()
+    this.show(undefined, false)
+  }
+
+  sample(next: TerminalInteractivePrompt | undefined, phase: LocalTerminalInput['phase']) {
+    if (next && next.id === this.shown?.id) {
+      this.cancel()
+      this.show(next, true)
+      return
+    }
+    this.show(this.shown, false)
+    if (!next && !this.shown) { this.cancel(); return }
+    const native = phase === 'idle' || phase === 'draft' || phase === 'busy'
+    const candidate = next?.signature ?? (native ? 'native-input' : 'incomplete')
+    if (this.candidate === candidate) return
+    this.cancel()
+    this.candidate = candidate
+    // A partial redraw is not a dismissal; bound the hold if the CLI never paints a recognizable screen again.
+    this.timer = setTimeout(() => { this.cancel(); this.show(next, !!next) }, next ? 120 : native ? 200 : 2500)
+  }
 }
 
 function navigationSteps(from: number, to: number): KeystrokeStep[] {
@@ -918,6 +962,52 @@ export function buildPromptKeystrokes(prompt: TerminalInteractivePrompt, action:
   }
 
   return []
+}
+
+function matchesTextEcho(original: TerminalInteractivePrompt, live: TerminalInteractivePrompt, index: number, text: string) {
+  const field = original.options[index], echo = live.options[index]
+  if (!field?.freeText || !echo?.selected || echo.label !== text) return false
+  const options = live.options.slice()
+  options[index] = { ...echo, label: field.label, freeText: true, isSubmit: field.isSubmit }
+  return buildIds(live.kind, live.title, live.tabs, options, live.contextLines, live.selectedIndex).id === original.id
+}
+
+export async function dispatchPromptAction(
+  prompt: TerminalInteractivePrompt, action: PromptAction,
+  active: () => boolean, read: () => TerminalInteractivePrompt | undefined, write: (data: string) => Promise<boolean>,
+) {
+  if (!active() || read()?.signature !== prompt.signature) throw Error('stale prompt')
+  const steps = buildPromptKeystrokes(prompt, action)
+  if (!steps.length) throw Error('invalid prompt action')
+  const tab = prompt.activeTabIndex ?? -1
+  let expectedTab = tab, expectedOption = prompt.selectedIndex, echo: string | undefined
+  const tabs = (p: TerminalInteractivePrompt) => JSON.stringify(p.tabs?.map(t => [t.label, t.done]))
+  await dispatchPromptKeystrokes(steps, async data => {
+    const deadline = Date.now() + 2000
+    for (;;) {
+      if (!active()) throw Error('stale connection')
+      const live = read()
+      if (live) {
+        if (expectedTab !== tab) {
+          if (action.type !== 'gotoTab' || live.kind !== 'question' || tabs(live) !== tabs(prompt)) throw Error('unexpected questionnaire')
+          if (live.activeTabIndex === expectedTab) break
+          if (live.activeTabIndex !== expectedTab - Math.sign(action.index - tab)) throw Error('unexpected tab')
+        } else {
+          const same = live.id === prompt.id || (echo !== undefined && action.type === 'text' && matchesTextEcho(prompt, live, action.index, echo))
+          if (!same || JSON.stringify(live.contextLines) !== JSON.stringify(prompt.contextLines)) throw Error('unexpected prompt')
+          if (live.selectedIndex === expectedOption) break
+        }
+      }
+      if (Date.now() >= deadline) throw Error('prompt did not redraw')
+      await new Promise<void>(resolve => setTimeout(resolve, 24))
+    }
+    if (!await write(data)) throw Error('stale connection')
+    if (data === '\x1b[B') expectedOption++
+    else if (data === '\x1b[A') expectedOption--
+    else if (data === '\x1b[C') expectedTab++
+    else if (data === '\x1b[D') expectedTab--
+    else if (action.type === 'text') echo = data
+  })
 }
 
 export async function dispatchPromptKeystrokes(

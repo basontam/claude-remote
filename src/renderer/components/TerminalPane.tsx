@@ -65,7 +65,8 @@ import {terminalReady} from '../../shared/remoteWorkspace'
 import RemoteComposer,{type TerminalPaste} from './RemoteComposer'
 import {outputDrewMode,readTerminalInputState,readTerminalQuota,readTerminalRuntimeState,sessionFooter,type LocalTerminalInput,type ScreenMode,type TerminalRuntimeState} from '../utils/sessionFooter'
 import {readTerminalPreviewScreen,TerminalPreviewTracker,type TerminalPreview} from '../utils/terminalPreview'
-import {readTerminalPrompt,type TerminalInteractivePrompt} from '../utils/terminalPrompt'
+import {dispatchPromptAction,readTerminalPrompt,TerminalPromptDisplay} from '../utils/terminalPrompt'
+import type {TerminalPromptView} from './TerminalPromptCard'
 import {useRemoteApprovals} from './useRemoteApprovals'
 import type {ControlTarget} from '../../shared/sessionControls'
 
@@ -112,7 +113,8 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
   const previewSource=useRef({connection,tracker:previewTracker})
   previewSource.current={connection,tracker:previewTracker}
   const [preview,setPreview]=useState<{tracker:TerminalPreviewTracker;value:TerminalPreview}>()
-  const [terminalPrompt,setTerminalPrompt]=useState<TerminalInteractivePrompt>()
+  const [promptView,setPromptView]=useState<TerminalPromptView>()
+  const terminalPrompt=promptView?.prompt
   const [terminalRuntime,setTerminalRuntime]=useState<TerminalRuntimeState>()
   const [approvalActivity,setApprovalActivity]=useState(false)
   const syncPromptRef=useRef<(reset?:boolean)=>void>()
@@ -147,14 +149,14 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
     setPreview(previous=>previous?.tracker===previewTracker?previous:undefined)
     previewBind.current?.()
   },[previewTracker])
-  useEffect(()=>{
-    if(!connection){
-      syncPromptRef.current?.(true)
-      setApprovalActivity(false)
-      return
-    }
-    if(visible&&conversation)syncPromptRef.current?.(false)
-  },[connection,visible,conversation])
+  useLayoutEffect(()=>{
+    syncPromptRef.current?.(true)
+    notifiedPromptId.current=''
+    setApprovalActivity(false)
+  },[previewTracker])
+  useLayoutEffect(()=>{
+    if(connection && conversation)requestAnimationFrame(()=>syncPromptRef.current?.())
+  },[previewTracker,connection,conversation])
   useLayoutEffect(()=>{
     if(!connection)return
     let writing:number|undefined
@@ -328,48 +330,41 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
     let disposed = false
     let terminalOpened = false
     let footerTimer:ReturnType<typeof setTimeout>|undefined
-    let promptTimer:ReturnType<typeof setTimeout>|undefined
-    let publishedPrompt:TerminalInteractivePrompt|undefined
-    let pendingPrompt:TerminalInteractivePrompt|undefined
     let liveOutputToken:string|undefined
     let modeOutput=''
     let observedMode:ScreenMode|undefined
     let previousFooter=''
-    const publishPrompt=(next:TerminalInteractivePrompt|undefined)=>{
-      if(!next){
-        clearTimeout(promptTimer)
-        promptTimer=undefined
-        pendingPrompt=undefined
-        if(publishedPrompt){
-          publishedPrompt=undefined
-          setTerminalPrompt(undefined)
-        }
+    const promptSourceMatches=()=>!!liveOutputToken && previewSource.current.connection===liveOutputToken
+    const display=new TerminalPromptDisplay((prompt,confirmed)=>{
+      if(disposed)return
+      const current=activePane.current, {connection,tracker}=previewSource.current
+      if(!prompt || !promptSourceMatches() || !connection || current.ptyId==null || !current.remote?.claudeSessionId || !current.remoteStatus?.identity){
+        setPromptView(undefined)
         return
       }
-      if(publishedPrompt && publishedPrompt.id===next.id){
-        clearTimeout(promptTimer)
-        promptTimer=undefined
-        pendingPrompt=undefined
-        if(publishedPrompt.signature!==next.signature){
-          publishedPrompt=next
-          setTerminalPrompt(next)
-        }
-        return
+      const target={id:current.ptyId,sid:current.remote.claudeSessionId,token:connection,identity:current.remoteStatus.identity}
+      const readPrompt=()=>{
+        if(disposed || pendingOutput || nativeInput.current || !activeSelected.current ||
+          activePane.current.remoteStatus?.clientToken!==connection ||
+          previewSource.current.tracker!==tracker || !promptSourceMatches())return
+        return readTerminalPrompt(term)
       }
-      if(pendingPrompt?.signature===next.signature)return
-      pendingPrompt=next
-      clearTimeout(promptTimer)
-      promptTimer=setTimeout(()=>{
-        promptTimer=undefined
-        if(disposed || !pendingPrompt)return
-        publishedPrompt=pendingPrompt
-        pendingPrompt=undefined
-        setTerminalPrompt(publishedPrompt)
-        if((!activeSelected.current || document.hidden) && notifiedPromptId.current!==publishedPrompt.id){
-          notifiedPromptId.current=publishedPrompt.id
-          onNotification?.(`${publishedPrompt.badge} · Claude Code`,publishedPrompt.title,'Claude Code','attention')
-        }
-      },120)
+      setPromptView({prompt,confirmed,target,readCurrent:()=>confirmed?readPrompt():undefined,sendSteps:action=>{
+        if(disposed || !confirmed || !activeSelected.current || previewSource.current.tracker!==tracker ||
+          activePane.current.remote?.claudeSessionId!==current.remote?.claudeSessionId ||
+          activePane.current.remoteStatus?.identity!==current.remoteStatus?.identity)throw Error('stale connection')
+        return dispatchPromptAction(prompt,action,()=>!disposed && previewSource.current.tracker===tracker &&
+          activePane.current.remoteStatus?.clientToken===connection && !nativeInput.current && activeSelected.current,
+        readPrompt,data=>window.ttmux.pty.writePromptKey(target,data))
+      }})
+      if(confirmed && (!activeSelected.current || document.hidden) && notifiedPromptId.current!==prompt.id){
+        notifiedPromptId.current=prompt.id
+        onNotification?.(`${prompt.badge} · Claude Code`,prompt.title,'Claude Code','attention')
+      }
+    })
+    const samplePrompt=(input:LocalTerminalInput)=>{
+      if(!promptSourceMatches())display.reset()
+      else display.sample(readTerminalPrompt(term,input),input.phase)
     }
     let lastScreenQuota:{token:string;fiveHourPct?:number;sevenDayPct?:number;at:number}|undefined
     const reportScreenQuota=(paneId:number,token:string,at:number)=>{
@@ -389,20 +384,31 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
     const publishRuntime=(next:TerminalRuntimeState|undefined)=>{
       setTerminalRuntime(prev=>{
         if(!next)return prev?undefined:prev
-        if(prev&&prev.phase===next.phase&&prev.screenBusy===next.screenBusy&&prev.backgroundRunning===next.backgroundRunning&&prev.statusText===next.statusText)return prev
+        if(
+          prev &&
+          prev.phase===next.phase &&
+          prev.screenBusy===next.screenBusy &&
+          prev.backgroundRunning===next.backgroundRunning &&
+          prev.backgroundShellCount===next.backgroundShellCount &&
+          prev.backgroundShellLabel===next.backgroundShellLabel &&
+          prev.backgroundOverlay?.kind===next.backgroundOverlay?.kind &&
+          prev.backgroundOverlay?.running===next.backgroundOverlay?.running &&
+          prev.backgroundOverlay?.title===next.backgroundOverlay?.title &&
+          prev.statusText===next.statusText
+        )return prev
         return next
       })
     }
     syncPromptRef.current=(reset=false)=>{
       if(reset){
-        publishPrompt(undefined)
+        display.reset()
         publishRuntime(undefined)
         return
       }
       const current=activePane.current
       if(disposed || !current.remote?.claudeSessionId || current.remoteStatus?.phase!=='connected')return
       const inputState=readTerminalInputState(term)
-      publishPrompt(readTerminalPrompt(term,inputState))
+      samplePrompt(inputState)
       if(liveOutputToken && current.remoteStatus.clientToken===liveOutputToken){
         const at=Date.now()
         const footer=sessionFooter(term)
@@ -415,12 +421,14 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       footerTimer=undefined
       const current=activePane.current, token=liveOutputToken
       if(disposed || !token || !current.remote?.claudeSessionId)return
+      // 预览源硬重置后，旧连接的未解析输出不能驱动新连接的问卷采样。
+      if(previewSource.current.connection && token!==previewSource.current.connection){display.reset();return}
       const output=modeOutput
       modeOutput=output.slice(-128)
       const footer=sessionFooter(term)
       const inputState=readTerminalInputState(term)
       const connectedMatch=current.remoteStatus?.phase==='connected' && current.remoteStatus.clientToken===token
-      publishPrompt(connectedMatch ? readTerminalPrompt(term,inputState) : undefined)
+      samplePrompt(inputState)
       publishRuntime(connectedMatch ? readTerminalRuntimeState(term,footer,inputState) : undefined)
       if(connectedMatch)reportScreenQuota(current.id,token,Date.now())
       if(!footer){
@@ -561,6 +569,10 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
 
     const writeOutput = (data: string, token?:string) => {
       if (!data) return
+      // 当前连接已确认后，旧连接迟到的帧不得改写隐藏终端或输出令牌。
+      const currentConnection=previewSource.current.connection
+      if(token && currentConnection && token!==currentConnection &&
+        activePane.current.remoteStatus?.clientToken===currentConnection)return
       pendingOutput++
       try {
         term.write(data, () => {
@@ -926,12 +938,13 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         t.onData((data) => {
           if(nativeInput.current&&data==='\r'){
             const inputState=readTerminalInputState(t)
-            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'||inputState.slashCompletionOpen||inputState.backgroundOverlay
               ?undefined
               :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
-            if(submitted){
+            if(submitted && !/^\/[^\s]*$/.test(submitted)){
               previewInput.current?.(submitted)
               const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId:targetPaneId}}))
               window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
               setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
             }
@@ -999,12 +1012,13 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         t.onData((data) => {
           if(nativeInput.current&&data==='\r'){
             const inputState=readTerminalInputState(t)
-            const submitted=inputState.phase==='approval'||inputState.phase==='menu'
+            const submitted=inputState.phase==='approval'||inputState.phase==='menu'||inputState.slashCompletionOpen||inputState.backgroundOverlay
               ?undefined
               :(!inputState.emptyPrompt&&inputState.draftText?.trim())||(!inputState.emptyPrompt?readCurrentInput(t).trim()||undefined:undefined)
-            if(submitted){
+            if(submitted && !/^\/[^\s]*$/.test(submitted)){
               previewInput.current?.(submitted)
               const targetPaneId=activePane.current.id
+              window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId:targetPaneId}}))
               window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}}))
               setTimeout(()=>window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:targetPaneId}})),220)
             }
@@ -1146,7 +1160,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       catch (error) { console.error('[Session] 暂存终端缓冲失败:', error) }
       disposed = true
       clearTimeout(footerTimer)
-      clearTimeout(promptTimer)
+      display.reset()
       syncPromptRef.current=undefined
       clearTimeout(previewTimer)
       renderPreview.dispose()
@@ -1330,17 +1344,17 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       </div>}
       {managed&&visible&&active&&toolbarSlot&&createPortal(<div className="chat-mode" aria-label="会话视图"><button aria-pressed={!raw} onClick={()=>selectView(false)}>会话模式</button><button aria-pressed={raw} onClick={()=>selectView(true)}>终端模式</button></div>,toolbarSlot)}
       <div className="chat-main-column relative flex-1 min-h-0">
-        <div ref={termRef} className="absolute inset-0" onPasteCapture={e=>{
+        <div ref={termRef} className="terminal-surface absolute inset-0" onPasteCapture={e=>{
           if(!nativeInput.current)return
           e.preventDefault();e.stopPropagation()
           nativePaste.current?.({source:'clipboard'})
         }} style={{visibility:conversation?'hidden':'visible'}}/>
-        {managed&&<div className="absolute inset-0" hidden={raw}><ConversationPane terminalBusy={controlBusy} terminalRuntime={ready?terminalRuntime:undefined} hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} syncActive={visible} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
+        {managed&&<div className="conversation-surface absolute inset-0" hidden={raw}><ConversationPane terminalBusy={controlBusy} terminalRuntime={ready?terminalRuntime:undefined} hasDockedPrompt={approvals.length>0||Boolean(terminalPrompt)} hasQuestionPrompt={Boolean(terminalPrompt)} outbox={outbox} onHistoryEvents={onHistoryEvents} livePreview={connection&&preview?.tracker===previewTracker?preview.value:undefined} inspector={inspector} heading={sessionHeading||pane.title||'Claude 会话'} visible={visible && !raw} syncActive={visible} key={[pane.remote?.host,pane.remote?.claudeSessionId,pane.remote?.root].join('|')} pane={pane} terminal={()=>selectView(true)}/></div>}
       </div>
       {(managed||pane.ptyId!=null) && <RemoteComposer key={[pane.remote?.host,pane.remote?.claudeSessionId||pane.id].join('|')}
         inputRef={composerInput} pasteHandler={nativePaste} pasteTerminal={text=>{if(nativeInput.current)xtermRef.current?.paste(text)}} raw={managed && raw} visible={selected} status={pane.remoteStatus} openTerminal={()=>selectView(true)}
         readLocalInput={readLocalInput} readTerminalLines={readTerminalLines} onExtendedKeys={handleExtendedKeys} onControlBusy={setControlBusy}
-        terminalPrompt={terminalPrompt} approvals={approvals} onRespondApproval={respondApproval}
+        terminalPrompt={promptView} approvals={approvals} onRespondApproval={respondApproval} terminalRuntime={ready?terminalRuntime:undefined}
         outbox={outbox} connected={ready} remote={pane.remote} paneId={pane.id} pty={pane.ptyId} screenMode={screenMode}
         send={text=>{previewInput.current?.(text);xtermRef.current?.paste(text);void window.ttmux.pty.write(pane.ptyId!,'\r')}}/>}
       {managed&&<div className="chat-inspector-slot" hidden={!conversation} ref={setInspector}/>}

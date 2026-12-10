@@ -1,6 +1,6 @@
 // 文件系统 IPC — 提供给渲染进程的文件浏览能力
 import { ipcMain, dialog, BrowserWindow } from 'electron'
-import { readdirSync, statSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'fs'
+import { readdirSync, statSync, readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync } from 'fs'
 import { join, basename, resolve, relative, isAbsolute, dirname, parse } from 'path'
 import { homedir } from 'os'
 import { execFile } from 'node:child_process'
@@ -41,6 +41,19 @@ function runGit(cwd: string, args: string[], timeout: number, maxBuffer = 1024 *
  */
 let allowedRoots: string[] = []
 const runtimeGrantedRoots = new Set<string>()
+const previewGrants = new Map<string, [string, string]>()
+
+export function grantedPreviewPath(file: string): string | undefined {
+  if (!isAbsolute(file)) return
+  const normalized = resolve(file)
+  if (process.platform === 'win32' ? normalized.toLowerCase() !== file.toLowerCase() : normalized !== file) return
+  for (const [selected, canonical] of previewGrants.values()) {
+    for (const base of [selected, canonical]) {
+      const rel = relative(base, normalized)
+      if (rel && !isAbsolute(rel) && !rel.split(/[\\/]/).includes('..')) return join(canonical, rel)
+    }
+  }
+}
 // 用户通过文件树实际浏览过的目录（仅授权其直属文件的读取，不含子树递归）
 const browsedDirs = new Set<string>()
 
@@ -100,7 +113,10 @@ export function refreshAllowedRoots(): void {
 
 /** 用户主动通过对话框选目录 → 运行时授权（含其子树） */
 export function grantRuntimeRoot(dir: string): void {
-  runtimeGrantedRoots.add(normalizeRoot(dir))
+  const key = normalizeRoot(dir)
+  runtimeGrantedRoots.add(key)
+  const selected = resolve(dir)
+  try { previewGrants.set(key, [selected, realpathSync.native(selected)]) } catch { previewGrants.delete(key) }
   refreshAllowedRoots()
 }
 

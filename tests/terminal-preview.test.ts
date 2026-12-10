@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
-import {readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
+import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,readTerminalPreviewScreen,reconcileTerminalPreview,splitLiveAssistantParts,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
 import type {ConversationEvent} from '../src/shared/conversation'
 
 const esc='\x1b['
@@ -221,6 +221,139 @@ describe('终端对话预览',()=>{
         event('a2','assistant','正在重出分镜图并检查小字。'),
       ])
       expect(reconciled?.filter(p=>p.kind==='assistant')).toEqual([])
+    }finally{term.dispose()}
+  })
+
+  it('正文下接 Resuming agent 不误杀正文，续跑重锚与 Markdown 差异不会导致正文重复渲染',async()=>{
+    const {term,draw,tracker}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      tracker.arm(false,'继续校验')
+      const preview=await draw(content([
+        '● 历史',
+        '❯ 继续校验',
+        '● Agent "Data review" finished · 2m 3s',
+        '● 第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。',
+        '  ⎿  Resuming agent a19491e',
+        '  ⎿  Resuming agent a60c7b8',
+        '● Regression passes. Merging into main.',
+        status('Working… (5s…)'),
+      ],'esc to interrupt'))
+      expect(preview?.parts).toEqual([
+        {kind:'tool',name:'Agent'},
+        {kind:'assistant',text:'第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。'},
+        {kind:'assistant',text:'Regression passes. Merging into main.'},
+      ])
+
+      // 模拟后台回归测试完毕后 preview.round 重建，after 落在上一句正文的 end_turn 处：
+      // 已落盘的上一句（即使带 Markdown 标记）也必须被精准去重，仅保留最新续跑正文！
+      const u1=event('u1','user','继续校验')
+      const a1=event('a1','assistant','第 1 页的四条说明现在都对准了各自那一行。请两位**复核人**确认最终版。')
+      const e1=event('e1','end')
+      const reconciledAfterResume=reconcileTerminalPreview(preview!,[u1,a1,e1],e1)
+      expect(reconciledAfterResume?.filter(p=>p.kind==='assistant')).toEqual([
+        {kind:'assistant',text:'Regression passes. Merging into main.'},
+      ])
+
+      // 中间 end_turn 后若已有续写正文，reconcile 不提前终止预览
+      const a2=event('a2','assistant','Regression passes. Merging into main.')
+      const continued=reconcileTerminalPreview(
+        {...preview!,parts:[{kind:'assistant',text:'Regression passes. Merging into main.'},{kind:'assistant',text:'正在打包发布。'}]},
+        [u1,a1,e1,a2],
+        e1,
+      )
+      expect(continued).toEqual([{kind:'assistant',text:'正在打包发布。'}])
+
+      // 渲染层最后防线：已出现在当前轮次中的正文和连续重复片段全部过滤
+      const filtered=filterDuplicateLiveAssistantParts(
+        [
+          {kind:'assistant',text:'第 1 页的四条说明现在都对准了各自那一行。请两位复核人确认最终版。'},
+          {kind:'assistant',text:'Regression passes. Merging into main.'},
+          {kind:'assistant',text:'Regression passes. Merging into main.'},
+        ],
+        [u1,a1],
+      )
+      expect(filtered).toEqual([{kind:'assistant',text:'Regression passes. Merging into main.'}])
+
+      // 终端行尾附带 `· summary` 的摘要正文在预览中自动剥离标记，并与 .jsonl thinkingSummary 无缝去重
+      const summaryPreview=await draw(content([
+        '● 历史',
+        '❯ 继续校验',
+        '● 浅色改版效果符合预期，接下来跑回归。   · summary',
+        status('Working… (6s…)'),
+      ],'esc to interrupt'))
+      expect(summaryPreview?.parts).toEqual([
+        {kind:'assistant',text:'浅色改版效果符合预期，接下来跑回归。'},
+      ])
+      expect(reconcileTerminalPreview(summaryPreview!,[
+        u1,
+        {...event('s1','assistant','浅色改版效果符合预期，接下来跑回归。'),thinkingSummary:true},
+      ])).toEqual([])
+    }finally{term.dispose()}
+  })
+
+  it('识别瞬时英文进度短语并收敛到单行原位聚焦胶囊，不误伤正式中英文回复',()=>{
+    expect(isTransientFocusPhrase('Locating MR path and imports')).toBe(true)
+    expect(isTransientFocusPhrase('Inspecting macOS fullscreen glass bridge, CSS, and git history')).toBe(true)
+    expect(isTransientFocusPhrase('Reading src/main/index.ts and macos/Glass.swift...')).toBe(true)
+    expect(isTransientFocusPhrase('Checking existing tests…')).toBe(true)
+
+    expect(isTransientFocusPhrase('Everything looks good')).toBe(false)
+    expect(isTransientFocusPhrase('Testing is complete.')).toBe(false)
+    expect(isTransientFocusPhrase('Regression passes. Merging into main.')).toBe(false)
+    expect(isTransientFocusPhrase('浅色改版效果符合预期，接下来跑回归。')).toBe(false)
+    expect(isTransientFocusPhrase('Locating MR path\nChecking next line')).toBe(false)
+    expect(isTransientFocusPhrase('Debugging')).toBe(false)
+
+    const split=splitLiveAssistantParts([
+      {kind:'assistant',text:'我先定位一下相关实现。'},
+      {kind:'assistant',text:'Locating MR path and imports'},
+      {kind:'assistant',text:'Inspecting route imports and exports'},
+    ])
+    expect(split).toEqual({
+      prose:[{kind:'assistant',text:'我先定位一下相关实现。'}],
+      focus:'Inspecting route imports and exports',
+    })
+
+    // 带实时计时后缀的任务行归入聚焦短语并剥离跳动计时，避免每秒重绘引发窗口抖动
+    expect(isTransientFocusPhrase('Inventory shared temp directory · 14s')).toBe(true)
+    expect(isTransientFocusPhrase('Run full regression · 1m 23s · ↓ 14.2k tokens')).toBe(true)
+    expect(isTransientFocusPhrase('Explore repo · 5 tool uses · 1.4k tokens · 23s')).toBe(true)
+    expect(isTransientFocusPhrase('本轮说明 · 3.6k tokens')).toBe(false)
+    expect(isTransientFocusPhrase('结论已确认 · 请查看文档')).toBe(false)
+    expect(splitLiveAssistantParts([
+      {kind:'assistant',text:'Inventory shared temp directory · 14s'},
+    ])).toEqual({
+      prose:[],
+      focus:'Inventory shared temp directory',
+    })
+  })
+
+  it('带实时计时后缀的终端任务行（如 · 14s）在中性色与呼吸帧均归为 tool，绝不漏入正文流引发闪跳',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 旧记录','❯ 旧问题','● 旧回答'],'? for shortcuts'))
+      const p1=await draw(content([
+        '● 旧回答',
+        '❯ 检查临时目录',
+        '● Inventory shared temp directory · 14s',
+        '  ◯ general-purpose  Checking temp files · 18s · ↓ 245.8k tokens',
+        status('Working… (14s)'),
+      ],'esc to interrupt'))
+      expect(p1?.parts.filter(p=>p.kind==='assistant')).toEqual([])
+      expect(p1?.parts.filter(p=>p.kind==='tool').length).toBeGreaterThanOrEqual(2)
+
+      // 下一秒计时跳变为 · 15s，且穿插真正助手正文时，仅正式正文进入 assistant
+      const p2=await draw(content([
+        '● 旧回答',
+        '❯ 检查临时目录',
+        '● 我先盘点共享临时目录。',
+        '● Inventory shared temp directory · 15s',
+        status('Working… (15s)'),
+      ],'esc to interrupt'))
+      expect(p2?.parts.filter(p=>p.kind==='assistant')).toEqual([
+        {kind:'assistant',text:'我先盘点共享临时目录。'},
+      ])
     }finally{term.dispose()}
   })
 })

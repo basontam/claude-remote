@@ -2,6 +2,7 @@ import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
 import type {ControlPhase} from '../src/shared/sessionControls'
 import {outputDrewMode,queueIdleFromRead,queueInputMatches,readTerminalInputState,readTerminalQuota,readTerminalRuntimeState,sessionFooter,steerSequenceForHint,terminalPhase,usableQueueIdle} from '../src/renderer/utils/sessionFooter'
+import {readTerminalPrompt} from '../src/renderer/utils/terminalPrompt'
 
 function viewport(rows:string[],cursorY:number,cursorX=2,cols=150) {
   return {rows:rows.length,cols,buffer:{active:{cursorY,cursorX,baseY:7,getLine:(index:number)=>({
@@ -348,6 +349,147 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
       expect(readTerminalRuntimeState(term)).toMatchObject({
         phase:'approval',
         screenBusy:false,
+      })
+    }finally{term.dispose()}
+  })
+
+  it('后台 shell 详情浮层不被误判为 AskUserQuestion 菜单，且未点开时识别 1 shell still running',async()=>{
+    const term=new Terminal({allowProposedApi:true,cols:110,rows:18})
+    const write=(s:string)=>new Promise<void>(resolve=>term.write(s,resolve))
+    try{
+      // 场景 1：点开后台 shell 详情浮层
+      const overlayLines=[
+        '● 两条记忆都已更新。现在等回归测试跑完。',
+        '* Crunched for 46m 40s · done 1:12 PM · 1 shell still running',
+        '─'.repeat(110),
+        'Run full regression suite',
+        'shell',
+        '',
+        'Status:   running',
+        'Runtime:  2m 37s',
+        'Command:  pytest tests/regression',
+        '',
+        'Output',
+        'No output yet',
+        '',
+        '← to go back · x to stop · Enter/Space to close · Esc to close',
+      ]
+      await write('\x1b[2J\x1b[H'+overlayLines.join('\r\n'))
+      const inp=readTerminalInputState(term)
+      expect(inp.phase).not.toBe('menu')
+      expect(inp.backgroundOverlay).toMatchObject({
+        kind:'shell',
+        running:true,
+        title:'Run full regression suite',
+        runtime:'2m 37s',
+      })
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        backgroundRunning:true,
+        backgroundShellCount:1,
+        backgroundShellLabel:'Run full regression suite',
+      })
+      expect(readTerminalPrompt(term)).toBeUndefined()
+
+      // 场景 2：未点开浮层，仅在提示框上方显示 1 shell still running
+      const normalFrame='\x1b[2J\x1b[H'+[
+        '● 两条记忆都已更新。现在等回归测试跑完。',
+        '* Crunched for 46m 40s · done 1:12 PM · 1 shell still running',
+        '─'.repeat(110),
+        '❯ ',
+        '─'.repeat(110),
+        '  ⏵⏵ bypass permissions on · ? for shortcuts',
+      ].join('\r\n')
+      await write(normalFrame)
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        backgroundRunning:true,
+        backgroundShellCount:1,
+      })
+
+      // 场景 3：输入 /us 弹出斜杠补全列表时，标记 slashCompletionOpen=true
+      const slashFrame='\x1b[2J\x1b[H'+[
+        '─'.repeat(110),
+        '❯ /us',
+        '─'.repeat(110),
+        '  ❯ /usage   Show plan usage limits',
+        '    /user    Manage user config',
+      ].join('\r\n')
+      await write(slashFrame)
+      expect(readTerminalInputState(term)).toMatchObject({
+        draftText:'/us',
+        slashCompletionOpen:true,
+      })
+
+      // 场景 4：1% until auto-compact 挡在提示框上方 + 底栏 `· 1 shell · ↓ to manage`
+      const liveShellFrame='\x1b[2J\x1b[H'+[
+        '● 回归测试正在后台运行。',
+        '✻ Sautéed for 2m 34s · done 3:01 PM · 1 shell still running',
+        '                                                                                1% until auto-compact',
+        '─'.repeat(110),
+        '\x1b[39m❯ \x1b[2m好的，等测试完成后继续\x1b[0m',
+        '─'.repeat(110),
+        '  opus-5-5 · ctx 96% · $92.85 · 5h 19%',
+        '  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage',
+      ].join('\r\n')+'\x1b[5;3H'
+      await write(liveShellFrame)
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        screenBusy:false,
+        backgroundRunning:true,
+        backgroundShellCount:1,
+      })
+
+      // 场景 5：仅底栏出现 `· 2 shells · ↓ to manage`（正文已滚出或无 still running）也准确识别
+      const footerOnlyShell='\x1b[2J\x1b[H'+[
+        '● 后台任务已启动。',
+        '─'.repeat(110),
+        '❯ ',
+        '─'.repeat(110),
+        '  opus-5-5 · ctx 40%',
+        '  ⏵⏵ bypass permissions on · 2 shells · ↓ to manage',
+      ].join('\r\n')+'\x1b[3;3H'
+      await write(footerOnlyShell)
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        backgroundRunning:true,
+        backgroundShellCount:2,
+      })
+
+      // 场景 6：仅提示框上方有 1% until auto-compact + 1 shell still running（无底栏 shell 提示）也能穿透识别
+      const autoCompactAboveShell='\x1b[2J\x1b[H'+[
+        '✻ Sautéed for 2m 34s · done 3:01 PM · 1 shell still running',
+        '                                                                                1% until auto-compact',
+        '─'.repeat(110),
+        '❯ ',
+        '─'.repeat(110),
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      ].join('\r\n')+'\x1b[4;3H'
+      await write(autoCompactAboveShell)
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',
+        backgroundRunning:true,
+        backgroundShellCount:1,
+      })
+
+      // 场景 7：后续轮次已干净结束时，不向上穿透误读旧轮次的 1 shell still running，也不误读 tmux 底部状态栏
+      const settledAfterOldShell='\x1b[2J\x1b[H'+[
+        '✻ Sautéed for 2m 34s · done 3:01 PM · 1 shell still running',
+        '● 回归全部通过。',
+        '✻ Crunched for 8s · done 3:06 PM',
+        '                                                                                1% until auto-compact',
+        '─'.repeat(110),
+        '❯ ',
+        '─'.repeat(110),
+        '  opus-5-5 · ctx 97%',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+        '[ttmux-cla0:bash*                                                    "1 shell demo" 23:06 08-12月-26',
+      ].join('\r\n')+'\x1b[6;3H'
+      await write(settledAfterOldShell)
+      expect(readTerminalRuntimeState(term)).toEqual({
+        phase:'idle',
+        screenBusy:false,
+        backgroundRunning:false,
       })
     }finally{term.dispose()}
   })

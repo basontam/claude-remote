@@ -164,7 +164,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             {
                 var tar = ToolLocator.FindTar() ?? throw new IOException("未找到本地 tar");
                 Report(progress, BootstrapPhase.Probing, "核对工作树及 Git 元数据，检查归档缓存…");
-                var snapshot = await RunFirstPackageStageAsync(ReadVerifiedTree(ws, source, !upload, ws.ExcludeRules, ct),
+                var snapshot = await RunFirstPackageStageAsync(ReadVerifiedTree(ws, source, !upload, ws.ExcludeRules, ct, skipSymlinks: true),
                     BootstrapPhase.Probing, "核对来源内容", progress, ct).ConfigureAwait(false);
                 var sourceBytes = snapshot.Values.Sum(e => e.Size);
                 var budget = FirstPackageBudget(sourceBytes, snapshot.Count);
@@ -209,9 +209,9 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             }
 
             Report(progress,BootstrapPhase.Verifying,"核对暂存内容、来源和已确认的清单…");
-            var staged = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,stage,upload,null,ct),
+            var staged = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,stage,upload,null,ct,skipSymlinks:false),
                 BootstrapPhase.Verifying, "复核暂存内容", progress, ct).ConfigureAwait(false);
-            var current = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,source,!upload,ws.ExcludeRules,ct),
+            var current = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,source,!upload,ws.ExcludeRules,ct,skipSymlinks:true),
                 BootstrapPhase.Verifying, "复核来源内容", progress, ct).ConfigureAwait(false);
             var gitNameComparer = upload ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var worktree = current.Where(p=>!p.Key.Split('/').Contains(".git",gitNameComparer)).ToDictionary(StringComparer.Ordinal);
@@ -232,7 +232,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
                     throw new IOException("来源 Git 分支或引用已变化，请重新预览");
             }
             // 哈希可能持续数分钟。再核对来源目录清单，捕获读取期间的新增、删除和改写。
-            var finalSource=await ScanBootstrapTree(ws,source,!upload,ws.ExcludeRules,ct).ConfigureAwait(false);
+            var finalSource=await ScanBootstrapTree(ws,source,!upload,ws.ExcludeRules,ct,skipSymlinks:true).ConfigureAwait(false);
             if (current.Count!=finalSource.Count || current.Any(p=>
                 !finalSource.TryGetValue(p.Key,out var last) || (p.Value with {Hash=null})!=last))
                 throw new IOException("来源在首包校验期间已变化，请重新预览");
@@ -306,10 +306,10 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
     }
 
     private async Task<Dictionary<string,Entry>> ReadVerifiedTree(Workspace ws,string path,bool remote,
-        IReadOnlyList<string>? rules,CancellationToken ct)
+        IReadOnlyList<string>? rules,CancellationToken ct,bool skipSymlinks=false)
     {
-        var entries=await ScanBootstrapTree(ws,path,remote,rules,ct).ConfigureAwait(false);
-        if (entries.Values.Any(e=>e.IsSymlink)) throw new IOException("首包发现链接，请重新核对路径");
+        var entries=await ScanBootstrapTree(ws,path,remote,rules,ct,skipSymlinks).ConfigureAwait(false);
+        if (!skipSymlinks && entries.Values.Any(e=>e.IsSymlink)) throw new IOException("首包暂存目录发现未预期的符号链接，请重新预览");
         var files=entries.Values.Where(e=>!e.IsDir).Select(e=>e.Path).ToArray();
         var hashes=remote ? await new RemoteScanner(_runner).HashAsync(ws.SshHost,path,files,ct:ct,useManifest:true).ConfigureAwait(false)
             : await Task.Run(() => LocalScanner.HashEntries(path,entries,files,ct),ct).ConfigureAwait(false);
@@ -319,17 +319,27 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
     }
 
     private async Task<Dictionary<string,Entry>> ScanBootstrapTree(Workspace ws,string path,bool remote,
-        IReadOnlyList<string>? rules,CancellationToken ct)
+        IReadOnlyList<string>? rules,CancellationToken ct,bool skipSymlinks=false)
     {
+        Dictionary<string,Entry> entries;
         if (remote)
         {
             var scan=await new RemoteScanner(_runner).ScanAsync(ws.SshHost,path,rules,ct:ct).ConfigureAwait(false);
             if (!scan.RootExists) throw new IOException("远端首包目录已消失");
-            return scan.Entries;
+            entries=scan.Entries;
         }
-        var local=new LocalScanner().Scan(path,rules,longPathsEnabled:true,ct:ct);
-        if (!local.RootExists || local.Invalid.Count+local.Skipped.Count>0) throw new IOException("本地首包目录无法完整扫描");
-        return local.Entries;
+        else
+        {
+            var local=new LocalScanner().Scan(path,rules,longPathsEnabled:true,ct:ct);
+            if (!local.RootExists || local.Invalid.Count+local.Skipped.Count>0) throw new IOException("本地首包目录无法完整扫描");
+            entries=local.Entries;
+        }
+        if (skipSymlinks)
+        {
+            foreach (var linkPath in entries.Values.Where(e => e.IsSymlink).Select(e => e.Path).ToArray())
+                entries.Remove(linkPath);
+        }
+        return entries;
     }
 
     private static void VerifyEmptyTargetTree(IReadOnlyDictionary<string,Entry> expected,

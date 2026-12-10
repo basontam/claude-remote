@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { linkAgentPage, type AgentHistory } from '../src/main/agentHistory'
-import type { AgentPhase, ConversationEvent } from '../src/shared/conversation'
+import { linkAgentPage, seedKnownShell, type AgentHistory } from '../src/main/agentHistory'
+import { collectKnownAgentHints, type AgentPhase, type ConversationEvent } from '../src/shared/conversation'
 
 const state = (): AgentHistory => ({ agents: new Map(), agentStops: new Set(), pendingAgentNotices: new Map(), pendingAgentUpdates: new Map() })
 const row = (id: string, fields: Partial<ConversationEvent>): ConversationEvent =>
@@ -70,5 +70,57 @@ describe('父会话子任务状态关联', () => {
     expect(linked.find(e => e.agent?.childId)?.agent?.childId).toBe('child1')
     expect(capture.agents.get('first')).toBe('child1')
     expect(linkAgentPage(capture, [])).toEqual([])
+  })
+
+  it('后台 Bash 终端完成通知透传为 shell-notice 不被吞掉，且不污染子智能体列表；SendMessage 恢复的子智能体正常关联完成', () => {
+    const capture = state()
+    const bashStart = row('b1', { kind: 'start', tool: 'toolu_bash_bg', name: 'Bash', background: true, text: 'pytest' })
+    const bashRes = row('b2', { kind: 'result', tool: 'toolu_bash_bg', backgroundTaskId: 'bg_shell_99' })
+    const shellDone = row('b3', {
+      agent: { key: 'toolu_bash_bg', taskId: 'bg_shell_99', record: 'notice', phase: 'completed', activity: 'Background command "pytest" completed (exit code 0)' },
+    })
+    const out = linkAgentPage(capture, [bashStart, bashRes, shellDone])
+    expect(out.filter(e => e.kind === 'agent')).toEqual([])
+    expect(out.find(e => e.kind === 'shell-notice')).toMatchObject({
+      kind: 'shell-notice',
+      shellNotice: { key: 'toolu_bash_bg', taskId: 'bg_shell_99', phase: 'completed' },
+    })
+
+    // SendMessage 恢复既有子智能体（同时有 start(SendMessage)、agent(spawn) 与 result）：
+    // 必须保留原始 result 供 isTurnCompleted 配对，且不影响子智能体 running -> completed 状态流转
+    const smStart = row('sm0', { kind: 'start', tool: 'toolu_resume_1', name: 'SendMessage', text: 'SendMessage' })
+    const resumed = row('r1:agent', { agent: { key: 'toolu_resume_1', childId: 'agent_c1', record: 'spawn', phase: 'running', name: 'Resuming agent c1' } })
+    const smResult = row('r1', { kind: 'result', tool: 'toolu_resume_1', text: '{"success":true}' })
+    const resumedDone = notice('agent_c1', 'completed', 'toolu_resume_1')
+    const out2 = linkAgentPage(capture, [smStart, resumed, smResult, resumedDone])
+    expect(out2.find(e => e.kind === 'result' && e.tool === 'toolu_resume_1')).toBeDefined()
+    expect(out2.filter(e => e.kind === 'agent').map(e => [e.agent?.key, e.agent?.phase])).toEqual([
+      ['toolu_resume_1', 'running'],
+      ['toolu_resume_1', 'completed'],
+    ])
+
+    // 跨分页/重连时未见过 start(SendMessage)，仅靠 `:agent` 派生 spawn 也保留原始 result
+    const crossPage = state()
+    const resumed2 = row('r2:agent', { agent: { key: 'toolu_resume_2', childId: 'agent_c2', record: 'spawn', phase: 'running', name: 'Resuming agent c2' } })
+    const smResult2 = row('r2', { kind: 'result', tool: 'toolu_resume_2', text: '{"success":true}' })
+    const outCross = linkAgentPage(crossPage, [resumed2, smResult2])
+    expect(outCross.find(e => e.kind === 'result' && e.tool === 'toolu_resume_2')).toBeDefined()
+    expect(outCross.filter(e => e.kind === 'agent').map(e => [e.agent?.key, e.agent?.phase])).toEqual([
+      ['toolu_resume_2', 'running'],
+    ])
+
+    // 缓存恢复场景：仅有未完成的后台 Bash 记录时，collectKnownAgentHints 产出 shell 提示，
+    // 主进程 seedKnownShell 后收到补扫完成通知即可转为 shell-notice 自愈
+    const cachedRecords = [bashStart, bashRes]
+    expect(collectKnownAgentHints(cachedRecords)).toEqual([
+      { key: 'toolu_bash_bg', childId: 'bg_shell_99', active: true, shell: true },
+    ])
+    const freshCapture = state()
+    seedKnownShell(freshCapture, 'toolu_bash_bg', 'bg_shell_99')
+    const reconciled = linkAgentPage(freshCapture, [shellDone])
+    expect(reconciled).toMatchObject([
+      { kind: 'shell-notice', shellNotice: { key: 'toolu_bash_bg', taskId: 'bg_shell_99', phase: 'completed' } },
+    ])
+    expect(collectKnownAgentHints([...cachedRecords, ...reconciled])).toEqual([])
   })
 })

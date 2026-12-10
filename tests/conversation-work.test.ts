@@ -6,11 +6,13 @@ import ConversationTurn from '../src/renderer/components/ConversationTurn'
 import { deliveryMessage } from '../src/renderer/components/fileReference'
 import {
   blocksContainEvent,
+  collectBackgroundShells,
   computeTurnStats,
   formatTurnStats,
   formatWorkDuration,
   groupConversationRecords,
   isTurnCompleted,
+  mergeContinuationTurns,
   parseLiveStatusText,
   partitionTurnBlocks,
   summarizeWorkProcess,
@@ -372,5 +374,99 @@ describe('ConversationTurn 折叠渲染行为', () => {
     expect(trailPart.collapsible).toBe(true)
     expect(blocksContainEvent(trailPart.process, 't5')).toBe(true)
     expect(blocksContainEvent(trailPart.final, 'fin')).toBe(true)
+  })
+
+  it('后台子代理或后台 shell 未结束时不提前判为完成，展示层合并续写并穿插可折叠工作状态，同时过滤相邻重复正文', () => {
+    const records: Event[] = [
+      ev('u1', 'user', { text: '修复对齐并跑回归', time: '2026-12-08T13:00:00.000Z' }),
+      ev('a1', 'assistant', { text: '已修改第 1 页，先启动后台回归测试。', time: '2026-12-08T13:01:00.000Z' }),
+      ev('a1-dup', 'assistant', { text: '已修改第 1 页，先启动后台回归测试。', time: '2026-12-08T13:01:00.500Z' }),
+      ev('t1', 'start', { tool: 'bash1', name: 'Bash', text: 'pytest regression', background: true, description: 'Run regression suite', time: '2026-12-08T13:01:05.000Z' }),
+      ev('r1', 'result', { tool: 'bash1', backgroundTaskId: 'b12345', time: '2026-12-08T13:01:06.000Z' }),
+      ev('e1', 'end', { history: 'end_turn', time: '2026-12-08T13:01:07.000Z' }),
+      ev('a2', 'assistant', { text: '回归测试通过，正在收尾。', time: '2026-12-08T13:05:00.000Z' }),
+    ]
+    const grouped = groupConversationRecords(records)
+    const display = mergeContinuationTurns(grouped)
+    expect(display).toHaveLength(1)
+    expect(display[0].ended).toBe(false)
+
+    // 后台 shell 追踪
+    const runningShells = collectBackgroundShells(records)
+    expect(runningShells).toHaveLength(1)
+    expect(runningShells[0]).toMatchObject({ key: 'bash1', taskId: 'b12345', label: 'Run regression suite', phase: 'running' })
+
+    // 即使 ended=true，只要仍有运行中的后台 shell 或子代理，isTurnCompleted 必须为 false
+    expect(isTurnCompleted({
+      turn: display[0].turn,
+      turnIndex: 0,
+      totalTurns: 1,
+      ended: true,
+      results: grouped.results,
+      hasLiveActivity: false,
+      activeBackgroundShellCount: 1,
+    })).toBe(false)
+    expect(isTurnCompleted({
+      turn: display[0].turn,
+      turnIndex: 0,
+      totalTurns: 1,
+      ended: true,
+      results: grouped.results,
+      hasLiveActivity: false,
+      activeSubagentCount: 1,
+    })).toBe(false)
+
+    // 任务进行中（liveHandledByBar=true）渲染：正文全部可见、相邻重复只渲染一次、中间穿插可折叠状态胶囊
+    const html = renderToStaticMarkup(createElement(ConversationTurn, {
+      turn: display[0].turn,
+      results: grouped.results,
+      root: '/workspace/claude/demo',
+      connected: true,
+      completed: false,
+      liveHandledByBar: true,
+      messageFor: (e: Event) => deliveryMessage(e.text, e.cwd, '/workspace/claude/demo'),
+      open: vi.fn(),
+      openTerminal: vi.fn(),
+      nodes: new Map(),
+    }))
+    expect(html.split('已修改第 1 页，先启动后台回归测试。').length - 1).toBe(1)
+    expect(html).toContain('回归测试通过，正在收尾。')
+    expect(html).toContain('chat-inline-work')
+    expect(html).toContain('后台终端')
+
+    // 收到结束通知后，后台 shell 退出运行态
+    const finishedShells = collectBackgroundShells([
+      ...records,
+      ev('n1', 'agent', { agent: { key: 'bash1', record: 'notice', taskId: 'b12345', phase: 'completed' } }),
+    ])
+    expect(finishedShells[0].phase).toBe('completed')
+
+    // 多段续写最终完成后，之前等待子代理期间的中间播报全部收进「工作过程」，外层只保留最终总结
+    const finalRecords: Event[] = [
+      ev('u2', 'user', { text: '重做这一部分并三路复核', time: '2026-12-08T14:00:00.000Z' }),
+      ev('t_sm', 'start', { tool: 'sm1', name: 'SendMessage', text: 'review', time: '2026-12-08T14:01:00.000Z' }),
+      ev('r_sm', 'result', { tool: 'sm1', time: '2026-12-08T14:01:01.000Z' }),
+      ev('mid1', 'assistant', { text: 'v4 已构建完成，正在请两位复核人做最后确认。', time: '2026-12-08T14:01:05.000Z' }),
+      ev('end1', 'end', { history: 'end_turn', time: '2026-12-08T14:01:06.000Z' }),
+      ev('mid2', 'assistant', { text: '数据勾稽复核确认 v4 通过。还在等版式复核人的确认。', time: '2026-12-08T14:03:00.000Z' }),
+      ev('end2', 'end', { history: 'end_turn', time: '2026-12-08T14:03:01.000Z' }),
+      ev('final1', 'assistant', { text: '这部分已重做完成，三路复核都已通过。', time: '2026-12-08T14:05:00.000Z' }),
+      ev('end3', 'end', { history: 'end_turn', time: '2026-12-08T14:05:01.000Z' }),
+    ]
+    const finalGrouped = groupConversationRecords(finalRecords)
+    const finalDisplay = mergeContinuationTurns(finalGrouped)
+    expect(finalDisplay).toHaveLength(1)
+    expect(finalDisplay[0].ended).toBe(true)
+    expect(finalDisplay[0].finalPhaseStartId).toBe('final1')
+    const finalPart = partitionTurnBlocks(
+      finalDisplay[0].turn.map(event => ({ type: 'event' as const, event })),
+      finalGrouped.results,
+      finalDisplay[0].finalPhaseStartId,
+    )
+    expect(finalPart.collapsible).toBe(true)
+    expect(blocksContainEvent(finalPart.process, 'mid1')).toBe(true)
+    expect(blocksContainEvent(finalPart.process, 'mid2')).toBe(true)
+    expect(blocksContainEvent(finalPart.final, 'final1')).toBe(true)
+    expect(blocksContainEvent(finalPart.final, 'mid2')).toBe(false)
   })
 })

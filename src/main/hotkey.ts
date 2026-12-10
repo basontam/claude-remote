@@ -10,6 +10,7 @@
 import { app, globalShortcut, BrowserWindow, ipcMain } from 'electron'
 import { loadConfig, saveConfig } from './config'
 import { mlog, mwarn } from './log'
+import { revealWorkspaceWindow } from './tray'
 
 const DEFAULT_ACCELERATOR = 'Alt+Space'
 
@@ -35,18 +36,7 @@ function toggleMainWindow(): void {
   if (win.isVisible() && win.isFocused()) {
     win.hide()
   } else {
-    try {
-      if (win.isMinimized()) win.restore()
-      // 与托盘一致：短暂置顶绕开 Windows 限制后台进程抢焦点的行为，
-      // 否则热键呼出常常只是任务栏闪一下、窗口不到前台
-      win.setAlwaysOnTop(true)
-      win.show()
-      win.focus()
-      win.setAlwaysOnTop(false)
-      win.moveTop()
-    } catch (e) {
-      mwarn('Hotkey', 'failed to reveal window: ' + e)
-    }
+    revealWorkspaceWindow(win)
   }
 }
 

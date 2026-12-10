@@ -131,6 +131,8 @@ internal static partial class Program
                         var before=await Inspect(ws,flow,commitToken,baseline);
                         if (before.Token!=Field("token")) throw new IOException("文件已变化，请重新预览");
                         if (before.BlockedReason!=null) throw new IOException(before.BlockedReason);
+                        if (before.SkippedSymlinks.Length > 0)
+                            warnings.Add($"已自动跳过 {before.SkippedSymlinks.Length} 个符号链接（不跨端同步）：{string.Join("、", before.SkippedSymlinks.Take(5))}{(before.SkippedSymlinks.Length > 5 ? " 等" : "")}");
                         bool Confirmed(string name) => root.TryGetProperty(name,out var v) && v.ValueKind==JsonValueKind.True;
                         if (before.Changes.Any(c=>c.Kind==ChangeKind.Delete) && !Confirmed("confirmDelete"))
                             throw new IOException("请确认删除目标端清单中的文件，再执行同步");
@@ -199,6 +201,7 @@ internal static partial class Program
             RemoteRefs.Keys.Except(LocalRefs.Keys,StringComparer.Ordinal).ToArray(),
             LocalRefs.Where(p=>RemoteRefs.TryGetValue(p.Key,out var oid) && oid!=p.Value).Select(p=>p.Key).ToArray());
         public string[] NeedsOverwrite { get; init; } = [];
+        public string[] SkippedSymlinks { get; init; } = [];
         [JsonIgnore] public bool BothRootsExist { get; init; }
         [JsonIgnore] public Dictionary<string,Entry> Local {get;init;} = new();
         [JsonIgnore] public Dictionary<string,Entry> Remote {get;init;} = new();
@@ -237,17 +240,29 @@ internal static partial class Program
         }
         var source = upload ? local.Entries : remote.Entries;
         var target = upload ? remote.Entries : local.Entries;
-        foreach(var (path,entry) in source)
-            if(target.TryGetValue(path,out var match) && (entry.IsSymlink!=match.IsSymlink ||
-                entry.IsSymlink && entry.LinkTarget!=match.LinkTarget))
-                throw new IOException("路径类型或链接需要确认："+path);
+        // 仅当同一路径在一端是符号链接、另一端是常规文件或目录时才阻断；
+        // 其余单端/双端符号链接（如容器内工具软链）统一跳过，不跨端同步也不阻断下载与后台同步。
+        foreach (var (path, entry) in source)
+            if (target.TryGetValue(path, out var match) && entry.IsSymlink != match.IsSymlink)
+                throw new IOException("路径类型冲突（一端为符号链接，另一端为常规文件或目录）：" + path);
+        var skippedSymlinks = local.Entries.Values.Concat(remote.Entries.Values)
+            .Where(e => e.IsSymlink)
+            .Select(e => e.Path)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToArray();
+        foreach (var path in skippedSymlinks)
+        {
+            local.Entries.Remove(path);
+            remote.Entries.Remove(path);
+        }
         var plan = new DiffScanner(ws.Options).PlanMirror(source,target,flow);
         foreach (var change in plan.Changes)
         {
             source.TryGetValue(change.Path,out var a);
             target.TryGetValue(change.Path,out var b);
-            if (a?.IsSymlink == true || b?.IsSymlink == true || a != null && b != null && a.IsDir != b.IsDir)
-                throw new IOException("路径类型或链接需要确认：" + change.Path);
+            if (a != null && b != null && a.IsDir != b.IsDir)
+                throw new IOException("路径类型冲突（文件与目录类型不一致）：" + change.Path);
         }
         if (LocalScanner.FindCaseConflicts(remote.Entries).Count != 0)
             throw new IOException("远端文件名在 Windows 上有大小写冲突");
@@ -275,7 +290,8 @@ internal static partial class Program
             NeedsOverwrite=plan.Changes.Where(c=>c.Kind!=ChangeKind.Delete && (
                 baseline==null ? target.ContainsKey(c.Path) :
                 Stamp(target.GetValueOrDefault(c.Path))!=baseline.Files.GetValueOrDefault(c.Path)))
-                .Select(c=>c.Path).ToArray()
+                .Select(c=>c.Path).ToArray(),
+            SkippedSymlinks=skippedSymlinks
         };
     }
 

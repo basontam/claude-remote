@@ -9,7 +9,7 @@ import SyncWorkbench from './components/SyncWorkbench'
 import TitleBar from './components/TitleBar'
 import { ProductTabs, ThemeButtons, WorkbenchSidebarRail } from './components/WorkbenchSidebarControls'
 import Sidebar from './components/Sidebar'
-import SplitContainer from './components/SplitContainer'
+import WorkspaceBrowser, {collectLeafPaneIds, type WorkspaceBrowserHandle} from './components/WorkspaceBrowser'
 import NotificationPanel from './components/NotificationPanel'
 import RightPanel, { RightPaneType, type WorkspaceOpenRequest } from './components/RightPanel'
 import { ProjectFilesVisible } from './utils/projectFilesVisible'
@@ -957,42 +957,9 @@ export default function App() {
     })
   }, [])
 
-  // ─── 自动打开浏览器分屏（OAuth/localhost）───
-  const openBrowserPane = useCallback((sourcePaneId: number, url: string) => {
-    // 查找当前工作区是否已有浏览器 pane
-    const existingBrowserPane = Array.from(panes.values()).find(p => p.type === 'browser')
-    if (existingBrowserPane) {
-      // 更新现有浏览器的 URL
-      setPanes(prev => {
-        const next = new Map(prev)
-        const p = next.get(existingBrowserPane.id)
-        if (p) next.set(p.id, { ...p, url })
-        return next
-      })
-      return
-    }
-
-    // 没有浏览器 pane → 在源 pane 右侧创建一个
-    const paneId = nextPaneId++
-    const browserPane: PaneInfo = {
-      id: paneId,
-      ptyId: null,
-      title: 'Browser',
-      cwd: '',
-      type: 'browser',
-      url,
-    }
-    setPanes(prev => new Map(prev).set(paneId, browserPane))
-    setWorkspaces(prev => prev.map(ws => {
-      if (ws.id !== activeWorkspaceId) return ws
-      return { ...ws, splits: splitNodeAt(ws.splits, sourcePaneId, 'horizontal', paneId) }
-    }))
-  }, [activeWorkspaceId, panes])
-
-  // 手动打开浏览器（PaneHeader 🌐 按钮）
-  const openBrowserManually = useCallback((sourcePaneId: number) => {
-    openBrowserPane(sourcePaneId, 'about:blank')
-  }, [openBrowserPane])
+  const workspaceBrowsers=useRef(new Map<number,WorkspaceBrowserHandle>())
+  const openBrowserPane=useCallback((ws:Workspace,url?:string)=>
+    workspaceBrowsers.current.get(ws.id)?.open(ws.activePaneId,url?{kind:'web',url}:undefined)??false,[])
 
   // ─── 通知 ───
   const addNotification = useCallback((paneId: number, title: string, detail: string, agent?: string, type: BallEventType = 'attention') => {
@@ -1111,14 +1078,44 @@ export default function App() {
   })
 
   // ─── 文件选择 → 自动切到 preview（延迟 300ms，避免双击时抢先切换面板导致 onDoubleClick 失效）───
-  const fileSelectTimerRef = useRef<any>(null)
-  const handleFileSelect = useCallback((path: string) => {
-    setSelectedFile(path)
-    if (fileSelectTimerRef.current) clearTimeout(fileSelectTimerRef.current)
-    fileSelectTimerRef.current = setTimeout(() => {
-      setRightPaneType('preview')
-    }, 300)
-  }, [])
+  const fileSelectTimerRef = useRef<ReturnType<typeof setTimeout>|null>(null)
+  const fileSelectionSeq=useRef(0)
+  const [filePreviewError,setFilePreviewError]=useState('')
+  useEffect(()=>{
+    setFilePreviewError('')
+    return ()=>{if(fileSelectTimerRef.current)clearTimeout(fileSelectTimerRef.current)}
+  },[activeWorkspaceId,filePaneId])
+  const handleFileSelect = useCallback((path:string) => {
+    if(!activeWorkspace)return
+    const {id,activePaneId}=activeWorkspace
+    const seq=++fileSelectionSeq.current
+    const isCurrent=()=>activeWorkspaceIdRef.current===id && workspacesRef.current.find(w=>w.id===id)?.activePaneId===activePaneId
+    setFilePreviewError('')
+    if(fileSelectTimerRef.current)clearTimeout(fileSelectTimerRef.current)
+    fileSelectTimerRef.current=setTimeout(async()=>{
+      fileSelectTimerRef.current=null
+      if(!isCurrent())return
+      if(!/\.html?$/i.test(path)){setSelectedFile(path);setRightPaneType('preview');return}
+      const showSource=()=>{
+        if(!workspacesRef.current.some(ws=>ws.id===id&&collectLeafPaneIds(ws.splits).includes(activePaneId)))return
+        selectWorkspace(id,activePaneId)
+        setFocusMode(false);setPaletteOpen(false);setSelectedFile(path)
+        setWorkspaceOpen({seq:++fileSelectionSeq.current,path:path.replace(/[^/\\]+$/,''),scope:'local'})
+        setRightPaneType('preview')
+      }
+      try{
+        const preview=await window.ttmux.browser.previewLocal(path)
+        const normalizedIdentity=navigator.platform.toLowerCase().includes('win')?path.toLowerCase():path
+        const accepted=seq===fileSelectionSeq.current && workspaceBrowsers.current.get(id)?.open(activePaneId,{
+          kind:'html',preview,title:path.split(/[\\/]/).pop()||path,identity:JSON.stringify(['local',normalizedIdentity]),showSource,
+        })
+        if(!accepted)await window.ttmux.browser.releasePreview(preview.id)
+        else if(isCurrent())setRightPaneType(null)
+      }catch(err){
+        if(isCurrent()&&seq===fileSelectionSeq.current)setFilePreviewError(err instanceof Error?err.message:'无法预览本地 HTML')
+      }
+    },300)
+  },[activeWorkspace,selectWorkspace])
 
   // ─── 双击 Vault 会话 → 新开/复用 workspace + 销毁重建 PTY + 恢复会话 ───
   const handleResumeSession = useCallback((session: any) => {
@@ -1530,8 +1527,7 @@ export default function App() {
               reply({ error: { code: -32003, message: 'no active workspace' } })
               break
             }
-            openBrowserPane(ws.activePaneId, url)
-            reply({ ok: true })
+            reply(openBrowserPane(ws,url)?{ok:true}:{error:{code:-32602,message:'browser requires an available workspace and HTTP(S) URL'}})
             break
           }
 
@@ -1639,7 +1635,7 @@ export default function App() {
     <CommandPalette
       mode={paletteOpen} onClose={() => setPaletteOpen(false)}
       actions={[
-        { id:'browse', group: 'development',label:'浏览器窗格',shortcut:'',run:()=>{if(activeWorkspace)openBrowserManually(activeWorkspace.activePaneId)} },
+        { id:'browse', group: 'development',label:'浏览器窗格',shortcut:'',run:()=>{if(activeWorkspace)openBrowserPane(activeWorkspace)} },
         { id:'preview', group: 'files',label:'文件预览',shortcut:'',run:()=>openTool('preview') },
         { id:'connect', group: 'sessions',label:'选择远端会话',shortcut:'',run:()=>setModule('ServerSync') },
         { id: 'new-ws', group: 'sessions', label: '新建会话', shortcut: 'Ctrl+Shift+T', run: addWorkspace },
@@ -1763,10 +1759,12 @@ export default function App() {
           selectedFile={selectedFile}
           activePaneId={activeWorkspace.activePaneId}
           onSelectFile={handleFileSelect}
+          filePreviewError={filePreviewError}
           onChangeType={setRightPaneType}
           onClearSelectedFile={() => setSelectedFile('')}
           onFileInsert={(path) => {
             // 双击插入 → 取消单击触发的预览切换
+            ++fileSelectionSeq.current
             if (fileSelectTimerRef.current) {
               clearTimeout(fileSelectTimerRef.current)
               fileSelectTimerRef.current = null
@@ -1807,7 +1805,8 @@ export default function App() {
               className="absolute inset-0 overflow-hidden"
               style={{ display: isReady ? 'flex' : 'none', zIndex: isActive ? 10 : 0, pointerEvents: isActive ? 'auto' : 'none' }}
             >
-              {isReady && <SplitContainer
+              {isReady && <WorkspaceBrowser
+                ref={handle=>{if(handle)workspaceBrowsers.current.set(ws.id,handle);else workspaceBrowsers.current.delete(ws.id)}}
                 visible={isActive && module==='ttmux'}
                 sessionHeading={workspaceLabel(ws,panes.get(ws.activePaneId)?.remote?.root)}
                 node={ws.splits}
@@ -1821,12 +1820,6 @@ export default function App() {
                   ))
                 }}
                 onNotification={addNotification}
-                onUrlDetected={(paneId, url, reason) => {
-                  if (ws.id === activeWorkspaceId) openBrowserPane(paneId, url)
-                }}
-                onOpenBrowser={(paneId) => {
-                  if (ws.id === activeWorkspaceId) openBrowserManually(paneId)
-                }}
                 onSplitPane={(paneId, dir) => {
                   if (ws.id === activeWorkspaceId) splitPaneFrom(paneId, dir)
                 }}
@@ -1927,11 +1920,6 @@ function createWorkspace(name: string, uuid?: string): Workspace {
  * 外部 Socket API 可被脚本高频调用，必须有这道闸。
  */
 const MAX_WORKSPACES = 32
-
-function collectLeafPaneIds(node: SplitNode): number[] {
-  if (node.type === 'leaf') return [node.paneId]
-  return [...collectLeafPaneIds(node.first), ...collectLeafPaneIds(node.second)]
-}
 
 /**
  * V6-2：生成滚动缓冲的持久化键。

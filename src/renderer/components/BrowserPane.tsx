@@ -1,316 +1,214 @@
-﻿import React, { useState, useRef, useEffect } from 'react'
+﻿import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
+import type {BrowserRequest, BrowserTarget} from './BrowserActions'
+import Icon from './WorkbenchIcon'
 
+type HtmlTarget = Extract<BrowserTarget, {kind:'html'}>
 interface BrowserTab {
   id: number
+  src: string
   url: string
   title: string
-  loading: boolean
+  loading?: boolean
+  back?: boolean
+  forward?: boolean
+  html?: HtmlTarget
+  error?: string
 }
-
 interface Props {
   url: string
+  requests?: readonly BrowserRequest[]
+  onConsumed?: (through:number)=>void
 }
 
 const HOMEPAGE = 'about:blank'
 const ZOOM_KEY = 'ttmux.browser.zoom'
 const ZOOM_LEVELS = [0.5, 0.67, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+const toolButton='h-7 min-w-7 px-1 flex items-center justify-center text-text-muted hover:text-text-primary disabled:opacity-30 rounded hover:bg-sidebar-hover'
 
-export default function BrowserPane({ url: initialUrl }: Props) {
-  const [tabs, setTabs] = useState<BrowserTab[]>([
-    { id: 1, url: initialUrl || HOMEPAGE, title: '新标签页', loading: false }
-  ])
-  const [activeTabId, setActiveTabId] = useState(1)
-  const [inputUrl, setInputUrl] = useState(initialUrl || HOMEPAGE)
-  const [canGoBack, setCanGoBack] = useState(false)
-  const [canGoForward, setCanGoForward] = useState(false)
-  const [zoom, setZoom] = useState<number>(() => {
-    const saved = localStorage.getItem(ZOOM_KEY)
-    return saved ? Number(saved) : 1.0
-  })
-  const webviewRefs = useRef<Map<number, any>>(new Map())
-  const nextIdRef = useRef(2)
+function webUrl(value:string) {
+  try {
+    const u=new URL(value)
+    return u.protocol==='http:' || u.protocol==='https:' ? u.href : undefined
+  } catch { return undefined }
+}
+function page(id:number,url=HOMEPAGE,html?:HtmlTarget):BrowserTab {
+  return {id, src:url, url, title:html?.title || '新标签页', html}
+}
+function release(id:string){ void window.ttmux?.browser?.releasePreview(id).catch(()=>{}) }
 
-  const activeTab = tabs.find(t => t.id === activeTabId) || tabs[0]
-
-  // 持久化缩放
-  useEffect(() => {
-    localStorage.setItem(ZOOM_KEY, String(zoom))
-    // 应用缩放到所有 webview
-    webviewRefs.current.forEach(wv => {
+function TabGuest({tab,active,zoom,guests,update}:{
+  tab:BrowserTab;active:boolean;zoom:number;guests:Map<number,Electron.WebviewTag>;update:(id:number,patch:Partial<BrowserTab>)=>void
+}) {
+  const ref=useRef<HTMLWebViewElement>(null)
+  const {id,html}=tab
+  const isolated=!!html
+  useLayoutEffect(()=>{
+    const guest=ref.current as Electron.WebviewTag
+    guests.set(id,guest)
+    const sync=()=>{
       try {
-        if (typeof wv.setZoomFactor === 'function') {
-          wv.setZoomFactor(zoom)
+        const url=guest.getURL(),title=guest.getTitle()
+        update(id,{loading:guest.isLoading(),...(!isolated && {back:guest.canGoBack(),forward:guest.canGoForward(),...(url && {url}),...(title && {title})})})
+      } catch { /* A guest is unavailable until its first dom-ready. */ }
+    }
+    const ready=()=>{guest.setZoomFactor(zoom);sync()}
+    const start=()=>update(id,{loading:true,error:undefined})
+    const fail=(e:Electron.DidFailLoadEvent)=>{if(e.isMainFrame && e.errorCode!==-3)update(id,{error:e.errorDescription || '页面加载失败',loading:false})}
+    const response=(e:Electron.DidFrameNavigateEvent)=>{
+      if(isolated && e.isMainFrame && e.httpResponseCode>=400)update(id,{error:e.httpResponseCode===410?'预览已失效，请从原会话重新打开':`无法读取交付物（${e.httpResponseCode}）`})
+    }
+    guest.addEventListener('did-frame-navigate',response)
+    guest.addEventListener('dom-ready',ready)
+    guest.addEventListener('did-start-loading',start)
+    guest.addEventListener('did-stop-loading',sync)
+    guest.addEventListener('did-navigate',sync)
+    guest.addEventListener('did-navigate-in-page',sync)
+    guest.addEventListener('page-title-updated',sync)
+    guest.addEventListener('did-fail-load',fail)
+    try { guest.setZoomFactor(zoom) } catch { /* dom-ready applies it for new guests. */ }
+    return ()=>{
+      guests.delete(id)
+      guest.removeEventListener('did-frame-navigate',response)
+      guest.removeEventListener('dom-ready',ready)
+      guest.removeEventListener('did-start-loading',start)
+      guest.removeEventListener('did-stop-loading',sync)
+      guest.removeEventListener('did-navigate',sync)
+      guest.removeEventListener('did-navigate-in-page',sync)
+      guest.removeEventListener('page-title-updated',sync)
+      guest.removeEventListener('did-fail-load',fail)
+    }
+  },[id,isolated,guests,update,zoom])
+  return <webview ref={ref} partition={html?.preview.partition || 'persist:ttmux-browser'}
+    webpreferences={isolated?'sandbox=yes,contextIsolation=yes,javascript=no,nodeIntegration=no':undefined}
+    // @ts-expect-error Electron uses attribute presence; React 18 drops unknown boolean attributes.
+    allowpopups={isolated?undefined:'true'} src={tab.src}
+    style={{position:'absolute',inset:0,width:'100%',height:'100%',display:active?'flex':'none'}}/>
+}
+
+export default function BrowserPane({url:initialUrl,requests,onConsumed}:Props){
+  const [tabs,setTabs]=useState(()=>[page(1,webUrl(initialUrl) || HOMEPAGE)])
+  const tabList=useRef(tabs),nextId=useRef(2),lastSeq=useRef(-1)
+  const [activeTabId,setActiveTabId]=useState(1),selected=useRef(1)
+  const [inputUrl,setInputUrl]=useState(tabs[0].url)
+  const address=useRef<HTMLInputElement>(null)
+  const [zoom,setZoom]=useState(()=>Number(localStorage.getItem(ZOOM_KEY)) || 1)
+  const guests=useRef(new Map<number,Electron.WebviewTag>()).current
+  const active=tabs.find(t=>t.id===activeTabId) || tabs[0]
+
+  const replaceTabs=useCallback((next:BrowserTab[])=>{tabList.current=next;setTabs(next)},[])
+  const select=useCallback((tab:BrowserTab)=>{
+    selected.current=tab.id;setActiveTabId(tab.id);setInputUrl(tab.html?.title || tab.url)
+    address.current?.setCustomValidity('')
+  },[])
+  const update=useCallback((id:number,patch:Partial<BrowserTab>)=>{
+    const prev=tabList.current.find(t=>t.id===id)
+    if(!prev)return
+    replaceTabs(tabList.current.map(t=>t.id===id?{...t,...patch}:t))
+    if(selected.current===id && !prev.html && patch.url && patch.url!==prev.url)setInputUrl(patch.url)
+  },[replaceTabs])
+  const openTarget=useCallback((target?:BrowserTarget)=>{
+    const html=target?.kind==='html'?target:undefined
+    const url=target?.kind==='web'?webUrl(target.url):html?.preview.url || HOMEPAGE
+    if(!url)return
+    const found=target && tabList.current.find(t=>html?t.html?.identity===html.identity:!t.html && webUrl(t.url)===url)
+    if(found){
+      if(html && found.html){
+        if(found.error && found.html.preview.id!==html.preview.id){
+          const renewed=page(nextId.current++,url,html)
+          replaceTabs(tabList.current.map(t=>t.id===found.id?renewed:t));select(renewed);release(found.html.preview.id);return
         }
-      } catch {}
-    })
-  }, [zoom])
-
-  // 当外部传入新 url 时，更新当前标签页
-  useEffect(() => {
-    if (initialUrl && initialUrl !== activeTab.url) {
-      setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, url: initialUrl } : t))
-      setInputUrl(initialUrl)
-    }
-  }, [initialUrl])
-
-  // 同步当前 webview 的事件
-  useEffect(() => {
-    const wv = webviewRefs.current.get(activeTabId)
-    if (!wv) return
-
-    const updateNavState = () => {
-      try {
-        setCanGoBack(wv.canGoBack())
-        setCanGoForward(wv.canGoForward())
-        const newUrl = wv.getURL()
-        if (newUrl) setInputUrl(newUrl)
-        const newTitle = wv.getTitle() || ''
-        setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, url: newUrl || t.url, title: newTitle || t.title } : t))
-      } catch {}
-    }
-    const onStart = () => {
-      setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, loading: true } : t))
-    }
-    const onStop = () => {
-      setTabs(prev => prev.map(t => t.id === activeTabId ? { ...t, loading: false } : t))
-      updateNavState()
-      // 应用 zoom
-      try { wv.setZoomFactor?.(zoom) } catch {}
-    }
-    const onDomReady = () => {
-      try { wv.setZoomFactor?.(zoom) } catch {}
-    }
-
-    wv.addEventListener('did-navigate', updateNavState)
-    wv.addEventListener('did-navigate-in-page', updateNavState)
-    wv.addEventListener('did-start-loading', onStart)
-    wv.addEventListener('did-stop-loading', onStop)
-    wv.addEventListener('page-title-updated', updateNavState)
-    wv.addEventListener('dom-ready', onDomReady)
-
-    return () => {
-      try {
-        wv.removeEventListener('did-navigate', updateNavState)
-        wv.removeEventListener('did-navigate-in-page', updateNavState)
-        wv.removeEventListener('did-start-loading', onStart)
-        wv.removeEventListener('did-stop-loading', onStop)
-        wv.removeEventListener('page-title-updated', updateNavState)
-        wv.removeEventListener('dom-ready', onDomReady)
-      } catch {}
-    }
-  }, [activeTabId, zoom])
-
-  // 对所有 webview 拦截 new-window / will-navigate（target=_blank、window.open、Ctrl+点击等）
-  // 改为在当前浏览器面板的新标签页中打开，而不是弹出系统浏览器或独立窗口
-  useEffect(() => {
-    const cleanups: Array<() => void> = []
-    tabs.forEach(t => {
-      const wv = webviewRefs.current.get(t.id)
-      if (!wv) return
-      const onNewWindow = (e: any) => {
-        try { e.preventDefault?.() } catch {}
-        const target = e?.url
-        if (target && typeof target === 'string' && !/^about:blank$/i.test(target)) {
-          newTab(target)
-        }
+        if(found.html.preview.id!==html.preview.id)release(html.preview.id)
+        update(found.id,{html:{...found.html,showSource:html.showSource}})
       }
-      try {
-        wv.addEventListener('new-window', onNewWindow)
-        cleanups.push(() => { try { wv.removeEventListener('new-window', onNewWindow) } catch {} })
-      } catch {}
-    })
-    return () => { cleanups.forEach(fn => fn()) }
-  }, [tabs.length])
-
-  // 主进程兜底：webview 内 window.open 被 setWindowOpenHandler 拦截后，URL 通过此事件回传
-  useEffect(() => {
-    const api = (window as any).ttmux?.browser
-    if (!api?.onOpenTab) return
-    const unsub = api.onOpenTab((url: string) => {
-      if (url && !/^about:blank$/i.test(url)) newTab(url)
-    })
-    return unsub
-  }, [])
-
-  const navigate = (target: string, tabId?: number) => {
-    let normalized = target.trim()
-    if (!normalized) return
-    if (!/^(https?|file|about):/i.test(normalized)) {
-      normalized = normalized.includes('.') && !normalized.includes(' ')
-        ? `https://${normalized}`
-        : `https://www.bing.com/search?q=${encodeURIComponent(normalized)}`
+      select(found);return
     }
-    const target_id = tabId ?? activeTabId
-    setTabs(prev => prev.map(t => t.id === target_id ? { ...t, url: normalized } : t))
-    if (target_id === activeTabId) setInputUrl(normalized)
-    const wv = webviewRefs.current.get(target_id)
-    if (wv) {
-      try { wv.loadURL(normalized) } catch {}
+    const tab=page(nextId.current++,url,html)
+    const first=tabList.current[0]
+    const reuseEmpty=target && tabList.current.length===1 && !first.html && first.url===HOMEPAGE && first.src===HOMEPAGE
+    replaceTabs(reuseEmpty?[tab]:[...tabList.current,tab]);select(tab)
+  },[replaceTabs,select,update])
+
+  useLayoutEffect(()=>{
+    let through:number|undefined
+    for(const request of requests || []){
+      if(request.seq<=lastSeq.current)continue
+      if(request.target)openTarget(request.target)
+      else address.current?.focus({preventScroll:true})
+      lastSeq.current=through=request.seq
     }
+    if(through!==undefined)onConsumed?.(through)
+  },[requests,onConsumed,openTarget])
+
+  const mounted=useRef(false)
+  useLayoutEffect(()=>{
+    mounted.current=true
+    return ()=>{
+      mounted.current=false
+      // StrictMode replays mount effects synchronously; revoke only after a real unmount.
+      queueMicrotask(()=>{if(!mounted.current)for(const t of tabList.current)if(t.html)release(t.html.preview.id)})
+    }
+  },[])
+  useEffect(()=>window.ttmux?.browser?.onOpenTab(({guestId,url})=>{
+    if(!Number.isInteger(guestId) || !webUrl(url))return
+    for(const t of tabList.current){
+      if(t.html)continue
+      try { if(guests.get(t.id)?.getWebContentsId()!==guestId)continue } catch { continue }
+      openTarget({kind:'web',url});return
+    }
+  }),[guests,openTarget])
+  useEffect(()=>{localStorage.setItem(ZOOM_KEY,String(zoom))},[zoom])
+  const closeTab=(id:number)=>{
+    const old=tabList.current.find(t=>t.id===id)
+    if(!old)return
+    const remaining=tabList.current.filter(t=>t.id!==id)
+    if(!remaining.length)remaining.push(page(nextId.current++))
+    replaceTabs(remaining)
+    if(id===selected.current)select(remaining[remaining.length-1])
+    if(old.html)release(old.html.preview.id)
   }
-
-  const newTab = (targetUrl?: string) => {
-    const id = nextIdRef.current++
-    setTabs(prev => [...prev, { id, url: targetUrl || HOMEPAGE, title: '新标签页', loading: false }])
-    setActiveTabId(id)
-    setInputUrl(targetUrl || HOMEPAGE)
+  const navigate=(value:string)=>{
+    if(active.html)return
+    const text=value.trim()
+    if(!text)return
+    const url=webUrl(text) || (text===HOMEPAGE ? HOMEPAGE
+      : /^[\w.-]+:\d+(?:\/|$)/.test(text) ? webUrl(`http://${text}`)
+      : /^[a-z][a-z\d+.-]*:|^(?:[~/]|\\)/i.test(text) ? undefined
+      : text.includes('.') && !/\s/.test(text) ? webUrl(`https://${text}`)
+      : `https://www.bing.com/search?q=${encodeURIComponent(text)}`)
+    if(!url){address.current?.setCustomValidity('请输入 HTTP(S) 网页地址；本地 HTML 请从文件面板打开。');address.current?.reportValidity();return}
+    if(active.src===url){try{void guests.get(active.id)?.loadURL(url).catch(()=>{})}catch{}}
+    update(active.id,{src:url,url,error:undefined});setInputUrl(url)
   }
-
-  const closeTab = (id: number) => {
-    setTabs(prev => {
-      const filtered = prev.filter(t => t.id !== id)
-      if (filtered.length === 0) {
-        // 至少保留一个空白标签
-        return [{ id: nextIdRef.current++, url: HOMEPAGE, title: '新标签页', loading: false }]
-      }
-      if (id === activeTabId) {
-        setActiveTabId(filtered[filtered.length - 1].id)
-      }
-      return filtered
-    })
-    webviewRefs.current.delete(id)
-  }
-
-  return (
-    <div className="absolute inset-0 flex flex-col bg-term-bg">
-      {/* 标签栏 */}
-      <div className="h-9 flex items-center bg-sidebar-bg border-b border-border-subtle overflow-x-auto flex-shrink-0">
-        {tabs.map(t => (
-          <div
-            key={t.id}
-            onClick={() => { setActiveTabId(t.id); setInputUrl(t.url) }}
-            className={`group flex items-center gap-1.5 px-3 h-full cursor-pointer border-r border-border-subtle max-w-[200px] min-w-[100px] ${
-              t.id === activeTabId ? 'bg-term-bg text-text-primary' : 'text-text-muted hover:bg-sidebar-hover hover:text-text-secondary'
-            }`}
-          >
-            <span className="text-xs flex-shrink-0">
-              {t.loading ? (
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="animate-spin">
-                  <path d="M21 12a9 9 0 11-6.219-8.56" />
-                </svg>
-              ) : '🌐'}
-            </span>
-            <span className="text-xs truncate flex-1" title={t.title || t.url}>{t.title || '新标签页'}</span>
-            {tabs.length > 1 && (
-              <button
-                onClick={(e) => { e.stopPropagation(); closeTab(t.id) }}
-                className="text-text-placeholder hover:text-text-primary opacity-0 group-hover:opacity-100 text-xs flex-shrink-0"
-              >✕</button>
-            )}
-          </div>
-        ))}
-        <button
-          onClick={() => newTab()}
-          className="w-9 h-full flex items-center justify-center text-text-muted hover:text-text-primary hover:bg-sidebar-hover flex-shrink-0"
-          title="新标签页（Ctrl+T）" aria-label="新标签页"
-        >+</button>
-      </div>
-
-      {/* 工具栏 */}
-      <div className="h-9 flex items-center gap-1 px-2 bg-sidebar-bg border-b border-border-subtle flex-shrink-0">
-        <button
-          onClick={() => webviewRefs.current.get(activeTabId)?.goBack?.()}
-          disabled={!canGoBack}
-          className="w-7 h-7 flex items-center justify-center text-text-muted hover:text-text-primary disabled:opacity-30 rounded hover:bg-sidebar-hover"
-          title="后退" aria-label="后退"
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="15 18 9 12 15 6" />
-          </svg>
+  return <div className="absolute inset-0 flex flex-col bg-term-bg">
+    <div className="h-9 flex items-center bg-sidebar-bg border-b border-border-subtle overflow-x-auto flex-shrink-0">
+      {tabs.map(tab=><div key={tab.id} className={'group flex items-center gap-1 px-2 h-full border-r border-border-subtle max-w-[200px] min-w-[100px] '+(tab.id===active.id?'bg-term-bg text-text-primary':'text-text-muted hover:bg-sidebar-hover')}>
+        <button className="flex flex-1 min-w-0 items-center gap-1" type="button" aria-pressed={active.id===tab.id} onClick={()=>select(tab)} title={tab.title}>
+          <span className={tab.loading?'animate-spin':''}><Icon name={tab.loading?'reload':tab.html?'lock':'orb'}/></span><span className="text-xs truncate">{tab.title}</span>
         </button>
-        <button
-          onClick={() => webviewRefs.current.get(activeTabId)?.goForward?.()}
-          disabled={!canGoForward}
-          className="w-7 h-7 flex items-center justify-center text-text-muted hover:text-text-primary disabled:opacity-30 rounded hover:bg-sidebar-hover"
-          title="前进" aria-label="前进"
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="9 18 15 12 9 6" />
-          </svg>
-        </button>
-        <button
-          onClick={() => webviewRefs.current.get(activeTabId)?.reload?.()}
-          className="w-7 h-7 flex items-center justify-center text-text-muted hover:text-text-primary rounded hover:bg-sidebar-hover"
-          title="刷新页面" aria-label="刷新页面"
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <polyline points="23 4 23 10 17 10" />
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-          </svg>
-        </button>
-
-        <input
-          type="text"
-          value={inputUrl}
-          onChange={e => setInputUrl(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') navigate(inputUrl) }}
-          onFocus={(e) => e.currentTarget.select()}
-          className="flex-1 bg-surface text-sm text-text-primary px-3 py-1 rounded mx-2 outline-none focus:ring-1 focus:ring-accent"
-          placeholder="搜索或输入网址…" aria-label="网址"
-        />
-
-        {/* 缩放控制 */}
-        <div className="flex items-center gap-0.5 bg-surface/50 rounded mr-1">
-          <button
-            onClick={() => {
-              const idx = ZOOM_LEVELS.findIndex(z => z >= zoom)
-              const newIdx = Math.max(0, (idx === -1 ? ZOOM_LEVELS.length - 1 : idx) - 1)
-              setZoom(ZOOM_LEVELS[newIdx])
-            }}
-            className="w-6 h-6 flex items-center justify-center text-text-muted hover:text-text-primary rounded text-sm leading-none"
-            title="缩小（Ctrl+-）" aria-label="缩小"
-          >−</button>
-          <button
-            onClick={() => setZoom(1.0)}
-            className="px-1 h-6 flex items-center justify-center text-[10px] text-text-muted hover:text-text-primary min-w-[36px]"
-            title="重置缩放（Ctrl+0）" aria-label="重置缩放"
-          >{Math.round(zoom * 100)}%</button>
-          <button
-            onClick={() => {
-              const idx = ZOOM_LEVELS.findIndex(z => z > zoom)
-              const newIdx = idx === -1 ? ZOOM_LEVELS.length - 1 : idx
-              setZoom(ZOOM_LEVELS[newIdx])
-            }}
-            className="w-6 h-6 flex items-center justify-center text-text-muted hover:text-text-primary rounded text-sm leading-none"
-            title="放大（Ctrl++）" aria-label="放大"
-          >+</button>
-        </div>
-
-        <button
-          onClick={() => webviewRefs.current.get(activeTabId)?.openDevTools?.()}
-          className="w-7 h-7 flex items-center justify-center text-text-muted hover:text-text-primary rounded hover:bg-sidebar-hover"
-          title="开发者工具" aria-label="开发者工具"
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          </svg>
-        </button>
-      </div>
-
-      {/* WebView 容器 — 所有标签同时存在但只显示活跃的 */}
-      <div className="flex-1 relative bg-white">
-        {tabs.map(t => (
-          <webview
-            key={t.id}
-            ref={(el: any) => {
-              if (el) webviewRefs.current.set(t.id, el)
-              else webviewRefs.current.delete(t.id)
-            }}
-            src={t.url}
-            // @ts-ignore
-            allowpopups="true"
-            partition="persist:ttmux-browser"
-            style={{
-              position: 'absolute',
-              inset: 0,
-              display: t.id === activeTabId ? 'flex' : 'none',
-              width: '100%',
-              height: '100%',
-            }}
-          />
-        ))}
-      </div>
+        <button type="button" onClick={()=>closeTab(tab.id)} aria-label={'关闭标签：'+tab.title} className="text-xs text-text-muted hover:text-text-primary opacity-0 group-hover:opacity-100 focus:opacity-100">×</button>
+      </div>)}
+      <button onClick={()=>openTarget()} className={toolButton} type="button" title="新标签页" aria-label="新标签页"><Icon name="plus"/></button>
     </div>
-  )
+    <div className="h-9 flex items-center gap-1 px-2 bg-sidebar-bg border-b border-border-subtle flex-shrink-0">
+      {!active.html && <>
+        <button type="button" className={toolButton} onClick={()=>guests.get(active.id)?.goBack()} disabled={!active.back} title="后退" aria-label="后退"><Icon name="back"/></button>
+        <button type="button" className={toolButton} onClick={()=>guests.get(active.id)?.goForward()} disabled={!active.forward} title="前进" aria-label="前进"><span className="rotate-180"><Icon name="back"/></span></button>
+      </>}
+      <button type="button" className={toolButton} onClick={()=>{try{guests.get(active.id)?.reload()}catch{}}} title="刷新页面" aria-label="刷新页面"><Icon name="reload"/></button>
+      <input ref={address} type="text" value={inputUrl} readOnly={!!active.html}
+        onChange={e=>{e.currentTarget.setCustomValidity('');setInputUrl(e.target.value)}} onKeyDown={e=>{if(e.key==='Enter')navigate(inputUrl)}} onFocus={e=>e.currentTarget.select()}
+        className="min-w-0 flex-1 bg-surface text-sm text-text-primary px-2 py-1 rounded outline-none focus:ring-1 focus:ring-accent" placeholder="搜索或输入网址…" aria-label={active.html?'静态 HTML 预览':'网址'}/>
+      {active.html && <button className={toolButton+' text-xs whitespace-nowrap'} type="button" onClick={active.html.showSource}>查看源码</button>}
+      <div className="flex items-center text-xs bg-surface/50 rounded">
+        <button type="button" className={toolButton} onClick={()=>setZoom(ZOOM_LEVELS.filter(z=>z<zoom).at(-1) ?? ZOOM_LEVELS[0])} title="缩小" aria-label="缩小">−</button>
+        <button type="button" onClick={()=>setZoom(1)} title="重置缩放" aria-label="重置缩放">{Math.round(zoom*100)}%</button>
+        <button type="button" className={toolButton} onClick={()=>setZoom(ZOOM_LEVELS.find(z=>z>zoom) ?? ZOOM_LEVELS[ZOOM_LEVELS.length-1])} title="放大" aria-label="放大">+</button>
+      </div>
+      {!active.html && <button type="button" className={toolButton} onClick={()=>{try{guests.get(active.id)?.openDevTools()}catch{}}} title="开发者工具" aria-label="开发者工具"><Icon name="sliders"/></button>}
+    </div>
+    <div className="flex-1 min-h-0 relative bg-white">
+      {tabs.map(tab=><TabGuest key={tab.id} tab={tab} active={tab.id===active.id && !tab.error} zoom={zoom} guests={guests} update={update}/>)}
+      {active.error && <div role="status" className="absolute inset-0 grid place-content-center p-4 text-sm bg-term-bg text-text-muted">{active.html?'无法加载 HTML 预览':'无法加载网页'}：{active.error}</div>}
+    </div>
+  </div>
 }

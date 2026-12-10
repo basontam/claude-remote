@@ -1,15 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react'
-import {
-  buildPromptKeystrokes,
-  dispatchPromptKeystrokes,
-  type PromptAction,
-  type TerminalInteractivePrompt,
-  type TerminalPromptOption,
-} from '../utils/terminalPrompt'
+import React, { useLayoutEffect, useRef, useState } from 'react'
+import type { ControlTarget } from '../../shared/sessionControls'
+import type { PromptAction, TerminalInteractivePrompt, TerminalPromptOption } from '../utils/terminalPrompt'
 
-interface Props {
+export interface TerminalPromptView {
   prompt: TerminalInteractivePrompt
-  pty: number
+  confirmed: boolean
+  target: ControlTarget
+  readCurrent: () => TerminalInteractivePrompt | undefined
+  sendSteps: (action: PromptAction) => Promise<void>
+}
+
+interface Props extends TerminalPromptView {
   shared?: boolean
   onOpenTerminal: () => void
 }
@@ -38,50 +39,35 @@ function isRecommendedOption(
   return false
 }
 
-export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal }: Props) {
+export default function TerminalPromptCard({ prompt, confirmed, sendSteps, shared, onOpenTerminal }: Props) {
   const [customTexts, setCustomTexts] = useState<Record<number, string>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [contextExpanded, setContextExpanded] = useState(false)
   const busyTimer = useRef<ReturnType<typeof setTimeout>>()
   const submitting = useRef(false)
-  const prevId = useRef(prompt.id)
-  const prevSig = useRef(prompt.signature)
-
-  // 切换到新问题/新审批时重置输入草稿与展开状态；同一多选题内勾选变化只清掉发送态。
-  useEffect(() => {
-    if (prevId.current !== prompt.id) {
-      prevId.current = prompt.id
-      setCustomTexts({})
-      setContextExpanded(false)
-    }
-    if (prevSig.current !== prompt.signature) {
-      prevSig.current = prompt.signature
-      clearTimeout(busyTimer.current)
-      submitting.current = false
-      setBusyKey(null)
-      setError('')
-    }
-  }, [prompt.id, prompt.signature])
-
-  useEffect(() => () => clearTimeout(busyTimer.current), [])
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false; clearTimeout(busyTimer.current) }
+  }, [])
+  const blocked = !confirmed || busyKey !== null
 
   async function sendAction(key: string, action: PromptAction) {
-    if (submitting.current) return
-    const steps = buildPromptKeystrokes(prompt, action)
-    if (!steps.length) return
+    if (submitting.current || !confirmed) return
     submitting.current = true
     setBusyKey(key)
     setError('')
     try {
-      await dispatchPromptKeystrokes(steps, data => window.ttmux.pty.write(pty, data))
-      // 终端状态刷新后会在 useEffect 中立刻清零；兜底 900ms 释放防卡死。
+      await sendSteps(action)
+      if (!mounted.current) return
       clearTimeout(busyTimer.current)
       busyTimer.current = setTimeout(() => {
         submitting.current = false
         setBusyKey(null)
       }, 900)
     } catch {
+      if (!mounted.current) return
       submitting.current = false
       setBusyKey(null)
       setError('发送到远端终端失败，请重试或切换到终端模式处理')
@@ -138,6 +124,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
     <section
       className="terminal-prompt-card"
       data-kind={prompt.kind}
+      aria-busy={!confirmed || undefined}
       data-codex={isQuestionKind ? 'true' : undefined}
       role="region"
       aria-label={`终端交互询问：${prompt.title}`}
@@ -167,7 +154,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                 className="terminal-prompt-tab"
                 data-done={tab.done || undefined}
                 data-active={tab.active || undefined}
-                disabled={busyKey !== null || tab.active}
+                disabled={blocked || tab.active}
                 onClick={() => void sendAction(`tab-${i}`, { type: 'gotoTab', index: i })}
               >
                 <span className="terminal-prompt-tab-mark" aria-hidden="true">{tab.done ? '✓' : tab.active ? '●' : '○'}</span>
@@ -186,7 +173,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                 className="terminal-prompt-stepper-btn"
                 aria-label="上一题"
                 title="上一题 (←)"
-                disabled={busyKey !== null || activeTabIdx <= 0}
+                disabled={blocked || activeTabIdx <= 0}
                 onClick={() => void sendAction('prevTab', { type: 'prevTab' })}
               >
                 <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12.5 5 7.5 10l5 5"/></svg>
@@ -197,7 +184,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                 className="terminal-prompt-stepper-btn"
                 aria-label="下一题"
                 title="下一题 (→)"
-                disabled={busyKey !== null || activeTabIdx < 0 || activeTabIdx >= prompt.tabs.length - 1}
+                disabled={blocked || activeTabIdx < 0 || activeTabIdx >= prompt.tabs.length - 1}
                 onClick={() => void sendAction('nextTab', { type: 'nextTab' })}
               >
                 <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7.5 5 12.5 10l-5 5"/></svg>
@@ -209,7 +196,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
             <button
               type="button"
               className="terminal-prompt-esc"
-              disabled={busyKey !== null}
+              disabled={blocked}
               title="取消当前询问 (Esc)"
               onClick={() => void sendAction('cancel', { type: 'cancel' })}
             >
@@ -247,7 +234,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
           <button
             type="button"
             className="terminal-prompt-option"
-            disabled={busyKey !== null}
+            disabled={blocked}
             onClick={() => void sendAction('cancel', { type: 'cancel' })}
           >
             <span className="terminal-prompt-option-body"><strong>取消</strong></span>
@@ -256,7 +243,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
             type="button"
             className="terminal-prompt-option"
             data-selected={noOpt.selected || undefined}
-            disabled={busyKey !== null}
+            disabled={blocked}
             onClick={() => void sendAction(`opt-${noOpt.index}`, { type: 'select', index: noOpt.index })}
           >
             <span className="terminal-prompt-option-body"><strong>{noOpt.label}</strong></span>
@@ -266,7 +253,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
             className="terminal-prompt-option"
             data-selected={yesOpt.selected || undefined}
             data-recommended="true"
-            disabled={busyKey !== null}
+            disabled={blocked}
             onClick={() => void sendAction(`opt-${yesOpt.index}`, { type: 'select', index: yesOpt.index })}
           >
             <span className="terminal-prompt-option-body"><strong>{yesOpt.label}</strong></span>
@@ -290,7 +277,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                 data-selected={option.selected || undefined}
                 data-checked={option.checked || undefined}
                 data-recommended={recommended || undefined}
-                disabled={busyKey !== null}
+                disabled={blocked}
                 onClick={() =>
                   void sendAction(
                     `opt-${option.index}`,
@@ -343,7 +330,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                   type="text"
                   className="terminal-prompt-free-input"
                   value={value}
-                  disabled={busyKey !== null}
+                  readOnly={busyKey !== null}
                   placeholder={customPlaceholder(option)}
                   aria-label={option.label}
                   onChange={e => setCustomTexts(prev => ({ ...prev, [option.index]: e.target.value }))}
@@ -363,7 +350,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                   <button
                     type="button"
                     className="terminal-prompt-free-submit secondary"
-                    disabled={busyKey !== null}
+                    disabled={blocked}
                     onClick={() => void sendAction(`opt-${option.index}`, { type: 'select', index: option.index })}
                   >
                     {busyKey === `opt-${option.index}` ? '提交中…' : '拒绝'}
@@ -372,7 +359,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
                   <button
                     type="button"
                     className="terminal-prompt-free-submit"
-                    disabled={busyKey !== null || !value.trim()}
+                    disabled={blocked || !value.trim()}
                     onClick={() => void sendAction(`text-${option.index}`, { type: 'text', index: option.index, text: value })}
                   >
                     {busyKey === `text-${option.index}` ? '发送中…' : '发送'}
@@ -395,7 +382,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
               {(prompt.canCancel || hasMultiTabs) && (
                 <button
                   type="button"
-                  disabled={busyKey !== null}
+                  disabled={blocked}
                   onClick={() => void sendAction('skip', hasMultiTabs && !isLastPage ? { type: 'skip' } : { type: 'cancel' })}
                 >
                   {isQuestionKind && (!prompt.isSubmitTab || !isLastPage) ? '跳过' : '取消'}
@@ -404,7 +391,7 @@ export default function TerminalPromptCard({ prompt, pty, shared, onOpenTerminal
               <button
                 type="button"
                 className="primary"
-                disabled={busyKey !== null}
+                disabled={blocked}
                 onClick={handlePrimaryAction}
               >
                 {busyKey === 'submit' || busyKey === 'nextTab'

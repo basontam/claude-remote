@@ -1,18 +1,24 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { formatReleaseDate, parseReleaseNoteSections } from '../src/renderer/utils/releaseNotes'
-import AppIconUpdateOverlay, { iosRemainingSectorPath } from '../src/renderer/components/AppIconUpdateOverlay'
+import UpdateBar from '../src/renderer/components/UpdateBar'
+import TitleBar from '../src/renderer/components/TitleBar'
 import UpdateConfirmDialog from '../src/renderer/components/UpdateConfirmDialog'
+import { useAppUpdater } from '../src/renderer/utils/useAppUpdater'
 
-describe('客户端更新内容确认弹窗与 iOS 风格图标顺时针扇形进度', () => {
+vi.mock('../src/renderer/utils/useAppUpdater', () => ({ useAppUpdater: vi.fn() }))
+
+afterEach(() => vi.unstubAllGlobals())
+
+describe('客户端更新交互与弹窗渲染', () => {
   it('解析 GitHub Release 说明为结构化主要更新内容并跳过下载与校验段落', () => {
     const md = [
-      '# Claude Remote v1.0.23',
+      '# Claude Remote v1.0.24',
       '',
       '### 主要更新',
-      '- **执行流整合**：运行中直接展示 Claude 中间正文，结束后按方案 B 一并折叠',
-      '- 修复 `终端模式` 发消息时动作先于用户文字出现的问题',
+      '- **执行流整合**：结束后折叠',
+      '- 修复 `终端模式` 问题',
       '',
       '### 体验优化',
       '- 状态改为以[终端实时态](https://example.com)为准',
@@ -20,15 +26,15 @@ describe('客户端更新内容确认弹窗与 iOS 风格图标顺时针扇形�
       '### Checksums',
       '| File | SHA-256 |',
       '| --- | --- |',
-      '| Claude-Remote-1.0.23-x64-setup.exe | abc123 |',
+      '| Claude-Remote-1.0.24-x64-setup.exe | abc123 |',
     ].join('\n')
 
     expect(parseReleaseNoteSections(md)).toEqual([
       {
         heading: '主要更新',
         items: [
-          '执行流整合：运行中直接展示 Claude 中间正文，结束后按方案 B 一并折叠',
-          '修复 终端模式 发消息时动作先于用户文字出现的问题',
+          '执行流整合：结束后折叠',
+          '修复 终端模式 问题',
         ],
       },
       {
@@ -40,40 +46,62 @@ describe('客户端更新内容确认弹窗与 iOS 风格图标顺时针扇形�
     expect(formatReleaseDate('invalid')).toBe('')
   })
 
-  it('SVG 扇形路径按 12 点钟方向顺时针揭示并在 100% 时完全清空遮罩', () => {
-    const p0 = iosRemainingSectorPath(0, 50, 50, 25)
-    expect(p0).toContain('A 25 25 0 1 1')
+  it.each([
+    ['available', '新版本 v2.0', '更新', '↓ 更新 v2.0'],
+    ['downloading', '更新中', '45%', '下载更新 45%'],
+    ['downloaded', '重启以更新', '↻', '重启更新 v2.0'],
+    ['installing', '正在重启', '…', '正在静默更新…'],
+    ['error', '更新失败', '重试', ''],
+    ['idle', '', '', ''],
+  ] as const)('侧栏紧凑胶囊与标题栏在 %s 状态提供清晰反馈且无小图标遮罩', (status, label, meta, titleText) => {
+    vi.mocked(useAppUpdater).mockReturnValue({
+      status,
+      currentVersion: '1.0.24',
+      version: '2.0',
+      progress: 45,
+      justUpdated: status === 'idle',
+      dismissed: false,
+      waitingIdle: false,
+      confirmOpen: false,
+      error: status === 'error' ? '网络超时' : '',
+      requestUpdate: vi.fn(),
+      closeConfirm: vi.fn(),
+      confirmUpdate: vi.fn(),
+      startUpdate: vi.fn(),
+      installNow: vi.fn(),
+      dismiss: vi.fn(),
+      dismissJustUpdated: vi.fn(),
+    })
+    const title = renderToStaticMarkup(createElement(TitleBar))
+    expect(title).not.toContain('desk-mark-overlay')
+    expect(title).toContain('window-actions')
+    if (titleText) expect(title).toContain(titleText)
+    if (status === 'idle') expect(title).toContain('✓ 已更新至 v1.0.24')
 
-    // 25%：12 点到 3 点揭示，剩余暗区从 3 点 (75, 50) 顺时针扫回 12 点 (50, 25)（大弧=1）
-    const p25 = iosRemainingSectorPath(0.25, 50, 50, 25)
-    expect(p25).toBe('M 50 50 L 75.000 50.000 A 25 25 0 1 1 50.000 25.000 Z')
-
-    // 75%：12 点到 9 点揭示，剩余暗区从 9 点 (25, 50) 顺时针扫回 12 点 (50, 25)（大弧=0）
-    const p75 = iosRemainingSectorPath(0.75, 50, 50, 25)
-    expect(p75).toBe('M 50 50 L 25.000 50.000 A 25 25 0 0 1 50.000 25.000 Z')
-
-    // 100%：遮罩清空
-    expect(iosRemainingSectorPath(1, 50, 50, 25)).toBe('')
+    const bar = renderToStaticMarkup(createElement(UpdateBar))
+    if (status === 'idle') {
+      expect(bar).toBe('')
+      return
+    }
+    expect(bar).toContain('update-bar-pill')
+    expect(bar).toContain(label)
+    expect(bar).toContain(meta)
+    expect(bar.includes('disabled')).toBe(status === 'downloading' || status === 'installing')
   })
 
-  it('确认弹窗与图标扇形遮罩可正常渲染主要更新内容和状态属性', () => {
-    const dialogHtml = renderToStaticMarkup(createElement(UpdateConfirmDialog, {
+  it('确认弹窗保留外框、主要更新内容与取消/确认入口', () => {
+    const html = renderToStaticMarkup(createElement(UpdateConfirmDialog, {
       open: true,
-      currentVersion: '1.0.22',
-      version: '1.0.23',
-      releaseNotes: '### 新功能\n- 图标顺时针扇形更新进度',
+      currentVersion: '1.0.23',
+      version: '1.0.24',
+      releaseNotes: '### 新功能\n- 侧栏紧凑更新胶囊',
       releaseDate: '2026-12-08T04:00:00Z',
       onCancel: () => {},
       onConfirm: () => {},
     }))
-    expect(dialogHtml).toContain('发现新版本 v1.0.23')
-    expect(dialogHtml).toContain('主要更新内容')
-    expect(dialogHtml).toContain('图标顺时针扇形更新进度')
-    expect(dialogHtml).toContain('暂不更新')
-    expect(dialogHtml).toContain('确定更新')
-
-    const overlayHtml = renderToStaticMarkup(createElement(AppIconUpdateOverlay, { progress: 42 }))
-    expect(overlayHtml).toContain('desk-mark-overlay')
-    expect(overlayHtml).toContain('<path')
+    expect(html).toContain('update-confirm-notes-frame')
+    for (const text of ['发现新版本 v1.0.24', '主要更新内容', '侧栏紧凑更新胶囊', '暂不更新', '确定更新']) {
+      expect(html).toContain(text)
+    }
   })
 })

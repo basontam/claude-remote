@@ -2658,3 +2658,98 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
 
         with self.assertRaises(controls.NativeOnly):
             controls.host_probe({"op": "host-ensure", "runtime": "managed", "sid": sid, "directory": "/workspace/../etc"})
+
+    def test_analyze_screen_busy_parked_cursor_wrapped_interrupt_bg_shells_and_overlay(self):
+        # 1. Parked cursor on footer during busy streaming still locates framed empty prompt & nativeInput='busy'.
+        parked_rows = [
+            "✻ Schlepping… (23s · ↓ 948 tokens)",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  opus-5-5 · ctx 51% · $146.93 · 5h 4%",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+        ]
+        parked_view = controls.analyze_screen(parked_rows, 0, 5)
+        self.assertEqual(parked_view["phase"], "busy")
+        self.assertEqual(parked_view.get("nativeInput"), "busy")
+
+        # 2. Wrapped 'esc to interrupt' across 2 footer lines + sendNowHint & queuedOnScreen detection.
+        wrapped_rows = [
+            "Queued: earlier msg",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on · /tasks to see subagents · esc",
+            "  to interrupt · ctrl+enter to steer",
+        ]
+        wrapped_view = controls.analyze_screen(wrapped_rows, 2, 2)
+        self.assertEqual(wrapped_view["phase"], "busy")
+        self.assertEqual(wrapped_view.get("nativeInput"), "busy")
+        self.assertEqual(wrapped_view.get("sendNowHint"), "ctrl+enter")
+        self.assertTrue(wrapped_view.get("queuedOnScreen"))
+
+        # 3. Renamed (/rename) session with strong status/mode footer allows nativeInput='busy' without CLI --name.
+        top_named = "─" * 24 + " 演示任务 ─"
+        bot_named = "─" * controls.display_width(top_named)
+        renamed_busy = [
+            top_named,
+            "❯",
+            bot_named,
+            "  opus-5-5 · ctx 50% · $12.34 · 5h 3%",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+        ]
+        renamed_view = controls.analyze_screen(renamed_busy, 2, 1)
+        self.assertEqual(renamed_view["phase"], "busy")
+        self.assertEqual(renamed_view.get("nativeInput"), "busy")
+
+        # 4. '1 shell still running' above '1% until auto-compact' + '· 1 shell · ↓ to manage' footer.
+        shell_above = [
+            "✻ Sautéed for 2m 34s · done 3:01 PM · 1 shell still running",
+            "  1% until auto-compact",
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  opus-5-5 · ctx 94% · $90.29 · 5h 18%",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            "[ttmux-cla0:sudo* \"* demo\"]",
+        ]
+        shell_view = controls.analyze_screen(shell_above, 2, 3)
+        self.assertEqual(shell_view.get("backgroundTasks"), "1 个后台命令运行中")
+        self.assertEqual(shell_view.get("backgroundShellCount"), 1)
+
+        footer_shell = [
+            "────────────────────────────────────────",
+            "❯",
+            "────────────────────────────────────────",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · 2 shells · ↓ to manage",
+        ]
+        footer_shell_view = controls.analyze_screen(footer_shell, 2, 1)
+        self.assertEqual(footer_shell_view.get("backgroundTasks"), "2 个后台命令运行中")
+        self.assertEqual(footer_shell_view.get("backgroundShellCount"), 2)
+
+        # 5. Background shell detail overlay must NOT be misclassified as AskUserQuestion menu.
+        overlay_rows = [
+            "Run full regression suite",
+            "shell",
+            "Status: running",
+            "Runtime: 3m 12s",
+            "Command: ./run-tests.sh",
+            "← to go back · x to stop · Esc to close",
+        ]
+        overlay_view = controls.analyze_screen(overlay_rows, 0, 5)
+        self.assertEqual(overlay_view["phase"], "busy")
+        self.assertEqual(overlay_view.get("backgroundTasks"), "1 个后台命令运行中")
+        self.assertEqual(overlay_view.get("backgroundShellCount"), 1)
+
+        # 6. native_draft_matches accepts named top border with native footer evidence.
+        draft_named = [
+            "历史记录",
+            "",
+            "✻ 正在处理…",
+            top_named,
+            "❯ 补充说明",
+            bot_named,
+            "  opus-5-5 · ctx 50% · $12.34 · 5h 3%",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt",
+        ]
+        self.assertTrue(controls.native_draft_matches(draft_named, (10, 4), "补充说明"))

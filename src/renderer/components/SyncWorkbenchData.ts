@@ -41,7 +41,7 @@ export type Watcher = Pair & {host:string; mode?:Mode; paused:boolean; status:st
 export type Change = {kind:string; path:string; sourceBytes:number; isDir?:boolean}
 export type SourceCounts = {regularFiles:number; gitFiles:number; excludedFiles:number; unreadable:number; warnings:string[]}
 export type BackgroundEvent = Pair & {seq:number; at:string; host:string; direction:Direction|'compare'; kind:string; path:string; sourceBytes:number|null; isDir:boolean}
-export type Preview = {sourceCounts?:SourceCounts; token:string; bootstrap:boolean; blockedReason:string|null; needsOverwrite:string[]; changes:Change[]}
+export type Preview = {sourceCounts?:SourceCounts; token:string; bootstrap:boolean; blockedReason:string|null; needsOverwrite:string[]; skippedSymlinks?:string[]; changes:Change[]}
 export type EventLine = {at:string; text:string}
 export type Receipt = {at:string; host:string; message:string; id?:string; workspace?:string; session?:string; title?:string;
   local?:string; remote?:string; direction?:Direction|'compare'; file?:string; backgroundKind?:string; sourceCounts?:SourceCounts; byteBasis?:'archive'|'files'; result?:'成功'|'失败'|'已取消'|'已阻止'|'待处理'|'已变更';

@@ -106,6 +106,7 @@ contextBridge.exposeInMainWorld('ttmux', {
     clearDraft:(target:import('../shared/sessionControls').ControlTarget,lines?:number):Promise<boolean>=>ipcRenderer.invoke('pty:clear-draft',target,lines),
     create: (options: { cols: number; rows: number; cwd?: string }) =>
       ipcRenderer.invoke('pty:create', options),
+    writePromptKey: (target:import('../shared/sessionControls').ControlTarget,data:string):Promise<boolean> => ipcRenderer.invoke('pty:prompt-key',target,data),
     write: (id: number, data: string) =>
       ipcRenderer.invoke('pty:write', id, data),
     resize: (id: number, cols: number, rows: number) =>
@@ -271,8 +272,11 @@ contextBridge.exposeInMainWorld('ttmux', {
     openExternal: (url: string) => ipcRenderer.invoke('url:openExternal', url),
   },
   browser: {
-    onOpenTab: (cb: (url: string) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, url: string) => cb(url)
+    previewRemote: (ptyId: number, key: string, path: string, projectRoot?: string) => ipcRenderer.invoke('browser:preview-remote', ptyId, key, path, projectRoot),
+    previewLocal: (path: string) => ipcRenderer.invoke('browser:preview-local', path),
+    releasePreview: (id: string) => ipcRenderer.invoke('browser:preview-release', id),
+    onOpenTab: (cb: (request: {guestId: number; url: string}) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, request: {guestId: number; url: string}) => cb(request)
       ipcRenderer.on('browser:open-tab', handler)
       return () => ipcRenderer.removeListener('browser:open-tab', handler)
     },

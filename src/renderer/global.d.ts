@@ -55,6 +55,7 @@ declare global {
           Promise<{status:'written'|'unavailable'|'uncertain';reason?:string}>
         clearDraft?:(target:import('../shared/sessionControls').ControlTarget,lines?:number)=>Promise<boolean>
         create: (opts: { cols: number; rows: number; cwd?: string; paneId?:number; remote?:RemoteBinding; ticket?:string; ensureDirectory?:string; freshLaunch?:{ title?:string; directory?:string } }) => Promise<{ id: number; pid: number; cwd?: string; cwdFallback?: boolean }>
+        writePromptKey: (target:import('../shared/sessionControls').ControlTarget,data:string)=>Promise<boolean>
         write: (id: number, data: string) => Promise<void>
         resize: (id: number, cols: number, rows: number) => Promise<void>
         kill: (id: number) => Promise<void>
@@ -162,7 +163,10 @@ declare global {
         openExternal: (url: string) => Promise<void>
       }
       browser: {
-        onOpenTab: (cb: (url: string) => void) => () => void
+        previewRemote: (ptyId: number, key: string, path: string, projectRoot?: string) => Promise<{ id: string; url: string; partition: string }>
+        previewLocal: (path: string) => Promise<{ id: string; url: string; partition: string }>
+        releasePreview: (id: string) => Promise<void>
+        onOpenTab: (cb: (request: { guestId: number; url: string }) => void) => () => void
       }
       completion: {
         getCommands: () => Promise<string[]>
