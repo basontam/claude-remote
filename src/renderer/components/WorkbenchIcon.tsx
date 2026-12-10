@@ -1,6 +1,7 @@
 import React from 'react'
 const paths={
   sync:'M3 8h16l-4-4 M21 16H5l4 4',
+  syncVertical:'M7 21V3m-4 4 4-4 4 4 M17 3v18m-4-4 4 4 4-4',
   pulse:'M2 12h5l3-7 4 14 3-7h5',
   clock:'M12 3a9 9 0 1 0 .01 0 M12 7v6l4 2',
   server:'M3 4h18v7H3z M3 14h18v6H3z M6 7h2 M6 17h2',

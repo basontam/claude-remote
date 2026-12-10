@@ -1,6 +1,7 @@
+.directory-sync-slot { display:inline-flex; }
 .directory-sync-slot:empty { display:none; }
 .terminal-actions .directory-sync-trigger { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; }
-.directory-sync-trigger[aria-expanded=true], .directory-sync-trigger:hover { background:var(--desk-field); }
+.terminal-actions .directory-sync-trigger[aria-expanded=true] { background:var(--desk-selected); color:var(--desk-ink); }
 [data-platform=mac] .directory-sync-panel.wb { position:fixed; z-index:90; display:block; width:min(390px,calc(100vw - 16px)); border:1px solid var(--desk-line); border-radius:11px; background:var(--desk-plane); color:var(--desk-ink); box-shadow:var(--desk-shadow); outline:none; }
 .directory-sync-panel::before { content:''; position:absolute; left:var(--tip); top:-6px; width:11px; height:11px; border:solid var(--desk-line); border-width:1px 0 0 1px; background:var(--desk-plane); transform:translateX(-50%) rotate(45deg); }
 .directory-sync-content { position:relative; padding:15px; max-height:min(75vh,650px); overflow:auto; overflow-wrap:anywhere; }
@@ -14,8 +15,6 @@
 .directory-sync-panel.wb .directory-sync-record { display:block; margin:6px 0 0 auto; border:0; font-size:12px; }
 .directory-sync-panel progress::-webkit-progress-value { background:var(--desk-link); }
 [data-platform=mac] :is(.directory-sync-content,.wb .sssheetbody) :is(code,dd,.sslog,.ssfile) { font-family:ui-monospace,Menlo,"PingFang SC","Hiragino Sans GB",monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
-.terminal-actions:has(.directory-sync-trigger) { justify-self:stretch; }
-.directory-sync-slot:has(.directory-sync-trigger) { margin-inline-end:auto; }
 @container (max-width:740px) {
   .terminal-command:has(.directory-sync-trigger) .terminal-actions button:not(.directory-sync-trigger) span { display:none; }
 }

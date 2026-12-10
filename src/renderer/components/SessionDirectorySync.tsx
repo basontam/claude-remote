@@ -109,13 +109,13 @@ export default function SessionDirectorySync(props: Props) {
   }
 
   return <>
-    <button ref={button} type="button" className="directory-sync-trigger" aria-label="目录同步" aria-description={activeLabel ? activeLabel + percent : undefined} aria-haspopup="dialog"
+    <button ref={button} type="button" className="directory-sync-trigger" aria-label="同步" aria-description={activeLabel ? activeLabel + percent : undefined} aria-haspopup="dialog"
       aria-expanded={open} aria-controls={open ? id : undefined} title={activeLabel || '目录同步'}
       onClick={() => setOpen(value => !value)}>
       {activeLabel ? <svg className="directory-sync-ring" viewBox="0 0 16 16" aria-hidden="true">
         <circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="6" pathLength="100"
           strokeDasharray={((fraction ?? 0.25) * 100) + ' 100'} transform="rotate(-90 8 8)"/>
-      </svg> : <Icon name="sync"/>}<span>{activeLabel || '目录同步'}{activeLabel && percent && ' ' + percent}</span><Icon name="chev"/>
+      </svg> : <Icon name="syncVertical"/>}<span>{activeLabel || '同步'}{activeLabel && percent && ' ' + percent}</span><Icon name="chev"/>
     </button>
     {open && createPortal(<div ref={panel} id={id} role="dialog" aria-label="目录同步" tabIndex={-1} className="directory-sync-panel wb">
       <div className="directory-sync-content">
