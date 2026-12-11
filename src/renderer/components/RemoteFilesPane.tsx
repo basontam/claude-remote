@@ -1,5 +1,6 @@
 import {copyRemoteReference} from './fileReference'
-import WorkspaceTree from './WorkspaceTree'
+import WorkspaceTree, {type TreeEntry} from './WorkspaceTree'
+import RemoteFileDeleteDialog from './RemoteFileDeleteDialog'
 import RemoteFolderCreateDialog from './RemoteFolderCreateDialog'
 import Icon from './WorkbenchIcon'
 import DirectoryNavigation from './DirectoryNavigation'
@@ -56,6 +57,7 @@ function RemoteDirectory({
   const [treeNeeded, setTreeNeeded] = useState(() => !initialFile || !!downloadReason)
   const [err,setErr]=useState('')
   const [creatingFolder,setCreatingFolder]=useState(false)
+  const [deleteEntry,setDeleteEntry]=useState<TreeEntry | null>(null)
   const [failedPreview, setFailedPreview] = useState('')
   const [cache, setCache] = useState<{ name: string; path: string } | null>(null)
   const [progress, setProgress] = useState(''),
@@ -149,8 +151,8 @@ function RemoteDirectory({
     <div className="remote-file-browser flex flex-col h-full min-h-0 text-xs">
       <div className="remote-location px-3 py-2 border-b border-border-subtle flex items-center gap-2">
         <nav ref={location} style={{scrollbarWidth:'thin'}} aria-label="远端文件位置" className="flex flex-1 items-center gap-1 overflow-x-auto" title={target.host + ':' + (effectiveRoot || '')}>
-          <button aria-current={inspectFile&&!locatedPath?'location':undefined} onClick={()=>move('')}>{effectiveRoot?.split('/').filter(Boolean).pop() || target.host}</button>
-          {path.split('/').filter(Boolean).map((name,i,items)=><React.Fragment key={i}><span aria-hidden="true">›</span><button onClick={()=>move(items.slice(0,i+1).join('/'))}>{name}</button></React.Fragment>)}
+          <button aria-current={!path&&!locatedPath?'location':undefined} onClick={()=>move('')}>{effectiveRoot?.split('/').filter(Boolean).pop() || target.host}</button>
+          {path.split('/').filter(Boolean).map((name,i,items)=><React.Fragment key={i}><span aria-hidden="true">›</span><button aria-current={i===items.length-1?'location':undefined} onClick={()=>move(items.slice(0,i+1).join('/'))}>{name}</button></React.Fragment>)}
         </nav>
         {onResetProjectRoot && projectRoot && <button className="shrink-0 whitespace-nowrap text-accent" onClick={onResetProjectRoot}>返回会话目录</button>}
         {inspectFile && previewMode && cache && <button className="shrink-0 whitespace-nowrap" onClick={()=>{setTreeNeeded(true);onPreview(false)}}>在文件树中定位</button>}
@@ -214,7 +216,7 @@ function RemoteDirectory({
               {!inspectFile && !previewMode && <>
                 <button type="button" title="新建文件夹" aria-label="新建文件夹" disabled={!online || task || pane.ptyId==null}
                   onClick={()=>setCreatingFolder(true)}><Icon name="folderPlus"/><span>新建文件夹</span></button>
-                <button type="button" title="上传" aria-label="上传" disabled={!online || task || pane.ptyId==null}
+                <button type="button" title={'上传到「'+((path || effectiveRoot)?.split('/').filter(Boolean).pop() || target.host)+'」'} aria-label="上传" disabled={!online || task || pane.ptyId==null}
                   onClick={()=>void transfer(path,'upload')}><Icon name="up"/><span>上传</span></button>
               </>}
             </DirectoryNavigation>
@@ -226,11 +228,21 @@ function RemoteDirectory({
                 else if(inspectFile)inspectFile(e.path)
                 else void transfer(e.path,'preview')
               }}
+              navigateFolders={!inspectFile} remove={!inspectFile && !previewMode ? setDeleteEntry : undefined}
               enter={e=>{if(e.kind==='dir')move(e.path)}}
               drag={(ev,e)=>{const full=reference(e.path);ev.dataTransfer.setData('application/x-ttmux-reference',JSON.stringify({host:target.host,path:full}));ev.dataTransfer.setData('text/plain',full)}}
               menu={(ev,e)=>{ev.preventDefault();void copyRemoteReference(target.host,reference(e.path))}}
               download={e=>void transfer(e.path,'download')}/>}
       </div>
+      {deleteEntry && online && effectiveRoot && pane.ptyId!=null && <RemoteFileDeleteDialog name={deleteEntry.name}
+        parent={[effectiveRoot.replace(/\/$/,''),...deleteEntry.path.split('/').slice(0,-1)].join('/') || '/'}
+        close={()=>setDeleteEntry(null)} remove={async ()=>{
+          await api.files(pane.ptyId!,target.key,crypto.randomUUID(),'delete-file',deleteEntry.path,0,projectRoot)
+          setProgress('')
+          setErr('')
+          if(cache?.name===deleteEntry.path)setCache(null)
+          reload(n=>n+1)
+        }}/>}
       {creatingFolder && effectiveRoot && pane.ptyId!=null && <RemoteFolderCreateDialog host={target.host}
         parent={[effectiveRoot.replace(/\/$/,''),path].filter(Boolean).join('/') || '/'} close={()=>setCreatingFolder(false)}
         create={async name=>{

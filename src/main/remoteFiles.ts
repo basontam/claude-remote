@@ -283,6 +283,22 @@ export function setupRemoteFiles(
       c.lifetime.signal.throwIfAborted()
       signal.throwIfAborted()
       c.lifetime.signal.addEventListener('abort', abort, { once: true })
+      if (op === 'delete-file') {
+        validatePathArgs(c, path)
+        if (!path) throw Error('请选择要删除的文件')
+        const slash = path.lastIndexOf('/')
+        const parent = writableDirectory(c, slash < 0 ? '' : path.slice(0, slash))
+        const command = 'python3 -I -B -c ' + [folderScript, parent, path.slice(slash + 1), 'delete-file'].map(quote).join(' ')
+        try {
+          await exec(sshExecutable, sshCommandArgs(c.target, command), { windowsHide:true, timeout:15000, signal })
+        } catch (error) {
+          throw Error((error as {stderr?:string}).stderr?.trim() || '未能确认删除结果，请刷新目录')
+        }
+        const key = previewKey(c.target, path)
+        previewCache.delete(key)
+        freshStats.delete(key)
+        return true
+      }
       if (op === 'upload') {
         const root = writableDirectory(c, path)
         const win = BrowserWindow.fromWebContents(e.sender)

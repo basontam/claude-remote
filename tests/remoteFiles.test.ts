@@ -71,7 +71,7 @@ describe('resolveClientForRoot 受管跨项目边界校验', () => {
 
 // A private SSH stub runs the bundled helpers against a disposable local directory.
 describe.skipIf(process.platform === 'win32')('remote file transfer through isolated stdio', () => {
-  it('lists the configured root, preserves binary bytes and rejects symlinks and partial downloads', async () => {
+  it('uploads and deletes in the opened directory, preserves binary bytes and rejects unsafe or partial transfers', async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'ttmux-files-test-')))
     const root = join(dir, 'project'),
       bin = join(dir, 'bin'),
@@ -136,6 +136,17 @@ describe.skipIf(process.platform === 'win32')('remote file transfer through isol
       await expect(call('upload', "设计's 📁")).rejects.toThrow('同名')
       expect(await readFile(uploaded)).toEqual(payload)
       expect(await readdir(join(root, "设计's 📁"))).toEqual(["测试's 📄.bin"])
+      expect(await readdir(root)).not.toContain("测试's 📄.bin")
+      await writeFile(join(root, "测试's 📄.bin"), 'root copy')
+      await expect(call('delete-file', "设计's 📁")).rejects.toThrow('普通文件')
+      await expect(call('delete-file', 'outside')).rejects.toThrow('普通文件')
+      await expect(call('delete-file', "outside/测试's 📄.bin")).rejects.toThrow()
+      await expect(call('delete-file', '')).rejects.toThrow()
+      await expect(call('delete-file', '../saved.bin')).rejects.toThrow()
+      expect(await call('delete-file', "设计's 📁/测试's 📄.bin")).toBe(true)
+      expect(await readdir(join(root, "设计's 📁"))).toEqual([])
+      expect(await readFile(join(root, "测试's 📄.bin"), 'utf8')).toBe('root copy')
+      await expect(call('delete-file', "设计's 📁/测试's 📄.bin")).rejects.toThrow('不存在')
       electron.pick.mockResolvedValueOnce({canceled:true,filePaths:[]})
       expect(await call('upload', '')).toBeNull()
       const page = await call('list', '')
@@ -179,5 +190,5 @@ describe.skipIf(process.platform === 'win32')('remote file transfer through isol
       vi.unstubAllEnvs()
       await rm(dir, { recursive: true, force: true })
     }
-  }, 20000)
+  }, 45000)
 })

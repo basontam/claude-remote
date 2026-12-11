@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import stat
 import sys
 
 
@@ -18,7 +19,8 @@ def main():
                     children=sorted(children, key=str.casefold), files=sorted(files, key=str.casefold))
 
     name = sys.argv[2]
-    if (not name.strip() or name in ('.', '..') or '/' in name
+    deleting = sys.argv[3:] == ['delete-file']
+    if (not name or (not deleting and not name.strip()) or name in ('.', '..') or '/' in name
             or any(ord(c) < 32 or ord(c) == 127 for c in name)):
         sys.exit('请输入单个文件夹名称，不能包含路径或控制字符')
     # The picker sends the canonical path that was displayed to the user.
@@ -32,7 +34,13 @@ def main():
                 child = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
                 fd = child
-        os.mkdir(name, dir_fd=fd)
+        if deleting:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                sys.exit('只能删除普通文件')
+            os.unlink(name, dir_fd=fd)
+        else:
+            os.mkdir(name, dir_fd=fd)
     finally:
         os.close(fd)
     return os.path.join(parent, name)
@@ -46,6 +54,6 @@ if __name__ == '__main__':
     except PermissionError:
         sys.exit('当前 SSH 用户没有操作此目录的权限')
     except FileNotFoundError:
-        sys.exit('远端目录不存在，请重新选择')
+        sys.exit('远端文件或目录不存在，请刷新')
     except OSError as error:
         sys.exit('文件夹名称过长' if error.errno == errno.ENAMETOOLONG else str(error))

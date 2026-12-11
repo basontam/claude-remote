@@ -1,4 +1,5 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react'
+import Icon from './WorkbenchIcon'
 import {FileEntryLabel} from './FileTypeIcon'
 import './WorkspaceTree.css'
 
@@ -8,6 +9,7 @@ interface Actions{
   load:(path:string,offset:number,signal:AbortSignal)=>Promise<Page>
   open:(file:TreeEntry)=>void; enter?:(file:TreeEntry)=>void
   drag?:(event:React.DragEvent,file:TreeEntry)=>void; menu?:(event:React.MouseEvent,file:TreeEntry)=>void
+  navigateFolders?:boolean; remove?:(file:TreeEntry)=>void
   download?:(file:TreeEntry)=>void; disabled?:boolean
 }
 type BranchActions=Actions&{revealPath?:string;revealRow:React.RefObject<HTMLButtonElement>}
@@ -47,12 +49,13 @@ function Branch({path,level,actions,selected,select}:{path:string;level:number;a
     {entries.map(e=>{
       const dir=e.kind==='dir',isOpen=expanded.has(e.path)
       return <div key={e.path}><div className="file-list-row" data-selected={selected===e.path} style={{paddingLeft:5+(level-1)*15}}>
-        <button ref={e.path===revealPath?revealRow:undefined} role="treeitem" className="file-list-item" aria-label={e.name} aria-level={level} aria-expanded={dir?isOpen:undefined} aria-selected={selected===e.path}
+        <button ref={e.path===revealPath?revealRow:undefined} role="treeitem" className="file-list-item" aria-label={e.name} aria-level={level} aria-expanded={dir&&!actions.navigateFolders?isOpen:undefined} aria-selected={selected===e.path}
           disabled={actions.disabled||e.kind==='unsupported'} title={e.path} draggable={!dir&&!!actions.drag}
           onDragStart={event=>actions.drag?.(event,e)} onContextMenu={event=>actions.menu?.(event,e)}
-          onClick={()=>{select(e.path);if(dir)toggle(e.path);else actions.open(e)}} onDoubleClick={()=>actions.enter?.(e)}
+          onClick={()=>{select(e.path);if(!dir)actions.open(e);else if(actions.navigateFolders)actions.enter?.(e);else toggle(e.path)}}
+          onDoubleClick={actions.navigateFolders?undefined:()=>actions.enter?.(e)}
           onKeyDown={ev=>{
-            if(ev.key==='ArrowRight'&&dir&&!isOpen){ev.preventDefault();toggle(e.path);return}
+            if(ev.key==='ArrowRight'&&dir&&!isOpen){ev.preventDefault();if(actions.navigateFolders)actions.enter?.(e);else toggle(e.path);return}
             if(ev.key==='ArrowLeft'&&dir&&isOpen){ev.preventDefault();toggle(e.path);return}
             const items=Array.from(ev.currentTarget.closest('[role=tree]')!.querySelectorAll<HTMLButtonElement>('[role=treeitem]:not(:disabled)'))
             const index=items.indexOf(ev.currentTarget)
@@ -66,7 +69,9 @@ function Branch({path,level,actions,selected,select}:{path:string;level:number;a
           }}>
           <FileEntryLabel name={e.name} kind={e.kind}/>
           {dir && <svg aria-hidden="true" className="file-chevron" data-open={isOpen} viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>}
-        </button>{actions.download&&e.kind==='file'&&<button className="file-download" aria-label={'下载 '+e.name} disabled={actions.disabled} onClick={()=>actions.download!(e)}>下载到…</button>}</div>
+        </button>{actions.download&&e.kind==='file'&&<button className="file-download" aria-label={'下载 '+e.name} disabled={actions.disabled} onClick={()=>actions.download!(e)}>下载到…</button>}
+        {actions.remove && e.kind==='file' && <button type="button" className="file-remove" aria-label={'删除 '+e.name} title={'删除 '+e.name}
+          disabled={actions.disabled} onClick={()=>actions.remove!(e)}><Icon name="trash"/></button>}</div>
         {dir&&isOpen&&<Branch path={e.path} level={level+1} actions={actions} selected={selected} select={select}/>}
       </div>})}
     {loading&&<small className="file-list-note">正在读取…</small>}

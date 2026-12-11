@@ -8,6 +8,7 @@ const paths={
   term:'M4 5h16v14H4z M7 9l3 3-3 3 M12 15h5',
   device:'M3 4h18v12H3z M9 20h6 M12 16v4',
   folder:'M3 7h7l2 2h9v10H3z M3 8V5h7l2 2h7v2',
+  trash:'M4 6h16 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7',
   folderPlus:'M3 19V5h7l2 3h9v11H3z M12 10v6m-3-3h6',
   down:'M12 3v11m-5-5 5 5 5-5 M4 15v5h16v-5',
   up:'M12 18V5 M7 10l5-5 5 5 M4 16v5h16v-5',
