@@ -1,7 +1,7 @@
 import React, {useEffect,useRef,useState} from 'react'
 import Icon from './WorkbenchIcon'
 import {directoryKey,directions,duration,errorText,kindName,plannedBytes,previewGate,size,when} from './SyncWorkbenchData'
-import type {Address,BackgroundEvent,Change,Detail,Direction,Preview,Receipt,Saved,SourceCounts} from './SyncWorkbenchData'
+import type {Address,BackgroundEvent,Change,Detail,Direction,NativeListing,Preview,Receipt,Saved,SourceCounts} from './SyncWorkbenchData'
 
 export function Sheet({title,close,children,footer,alert=false,inline=false}:{inline?:boolean;title:string;close:()=>void;children:React.ReactNode;footer?:React.ReactNode;alert?:boolean}){
   const ref=useRef<HTMLDialogElement>(null)
@@ -27,14 +27,40 @@ function Inventory({counts}:{counts:SourceCounts}){
   </div>
 }
 
+function PreviewRoute({pair,down}:{pair:Address;down:boolean}){
+  const target=down?'本机':'远端'
+  return <>
+    <b><Icon name={down?'down':'up'}/>{down?'远端 → 本机':'本机 → 远端'}</b>
+    <div className="ssroute"><small>读取</small><code>{down?pair.remote:pair.local}</code><small>写入 · {target}</small><code>{down?pair.local:pair.remote}</code></div>
+  </>
+}
+
+export function NativeListingSheet({listing,direction,pair,inline,close,proceed}:{listing:NativeListing;direction:Direction;pair:Address;inline?:boolean;close:()=>void;proceed:(approved:string[])=>void}){
+  const [confirmSensitive,setConfirmSensitive]=useState(false)
+  const count=listing.added+listing.updated+listing.deleted
+  const sensitive=listing.sensitive.length>0
+  if(confirmSensitive)return <Sheet inline={inline} alert title="本次传输敏感文件？" close={()=>setConfirmSensitive(false)} footer={<span className="dialog-action-group">
+    <button onClick={()=>setConfirmSensitive(false)}>取消</button><button className="ssprimary" onClick={()=>proceed(listing.sensitive)}>仅本次传输</button></span>}>
+    {listing.sensitive.map(path=><p key={path}><code>{path}</code></p>)}</Sheet>
+  return <Sheet inline={inline} title={directions[direction]+'预览'} close={close} footer={<span className="dialog-action-group">
+    <button onClick={close}>{count?'取消':'关闭'}</button>
+    {!!count && <button className="ssprimary" onClick={()=>proceed([])}>{sensitive?'跳过敏感文件并同步':directions[direction]}</button>}
+    {sensitive && <button onClick={()=>setConfirmSensitive(true)}>仅本次传输</button>}</span>}>
+    <PreviewRoute pair={pair} down={direction==='download'}/>
+    <p>{count ? `新增 ${listing.added}　修改 ${listing.updated}　删除 ${listing.deleted}` : '已是最新'}</p>
+    {sensitive && <div className="ssnotice"><b>可能含凭据或证书的文件</b>{listing.sensitive.map(path=><p key={path}><code>{path}</code></p>)}</div>}
+    {listing.warnings.map((warning,i)=><p key={i}>{warning}</p>)}
+    {!!listing.lines.length && <details><summary>变更明细（{listing.lines.length} 项）</summary><pre>{listing.lines.join('\n')}</pre></details>}
+  </Sheet>
+}
+
 export function PreviewSheet({plan,direction,pair,close,execute,inline}:{inline?:boolean;plan:Preview;direction:Direction;pair:Address;close:()=>void;execute:(del:boolean,overwrite:boolean)=>void}){
   const [del,setDel]=useState(false),[overwrite,setOverwrite]=useState(false)
   const gate=previewGate(plan,del,overwrite),down=direction==='download',target=down?'本机':'远端'
   const counts=new Map<string,number>()
   plan.changes.forEach(c=>counts.set(c.kind,(counts.get(c.kind)||0)+1))
   return <Sheet inline={inline} title={directions[direction]+'预览'} close={close} footer={<span className="dialog-action-group"><button onClick={close}>取消</button><button className="ssprimary" disabled={!gate.canExecute} onClick={()=>execute(del,overwrite)}>同步并验证</button></span>}>
-    <b><Icon name={down?'down':'up'}/>{down?'远端 → 本机':'本机 → 远端'}</b>
-    <div className="ssroute"><small>读取</small><code>{down?pair.remote:pair.local}</code><small>写入 · {target}</small><code>{down?pair.local:pair.remote}</code></div>
+    <PreviewRoute pair={pair} down={down}/>
     <p>{['Add','Modify','Delete',...Array.from(counts.keys()).filter(k=>!['Add','Modify','Delete'].includes(k))].map(k=>kindName(k)+' '+(counts.get(k)||0)).join('　')}　·　来源文件 {size(plannedBytes(plan.changes))}</p>
     {!!plan.skippedSymlinks?.length && <p className="subtle">已自动跳过 {plan.skippedSymlinks.length} 个符号链接（不跨端同步）：{plan.skippedSymlinks.slice(0,5).join('、')}{plan.skippedSymlinks.length>5?' 等':''}</p>}
     {plan.bootstrap && plan.sourceCounts && <Inventory counts={plan.sourceCounts}/>}
@@ -66,6 +92,7 @@ export function RecordSheet({row,detail,close,inline}:{inline?:boolean;row:Recei
     {row.byteBasis && <p className="subtle">{row.byteBasis==='archive'?'按实际压缩包字节计量，包含包内的 Git 元数据。':'按已传输并复核的普通文件字节计量。'}独立 Git bundle 与协议开销未计量。</p>}
     {row.backgroundKind==='git' && <p>Git 引用交接完成，独立 Git bundle 字节未计量。</p>}
     {row.stage && <p>{row.result==='失败'?'失败阶段':'阶段'}　{row.stage}</p>}{row.gitHead && <p>已核对 Git HEAD　<code>{row.gitHead}</code></p>}
+    {detail?.nativeLines && <details><summary>预览清单 · {detail.nativeLines.length} 项</summary><pre>{detail.nativeLines.join('\n')}</pre></details>}
     {detail?.changes && <details open><summary>计划清单 · {detail.changes.length} 项 · 来源文件 {size(plannedBytes(detail.changes))}</summary><Changes items={detail.changes}/></details>}
     {!!detail?.conflicts?.length && <details open><summary>冲突路径</summary>{detail.conflicts.map(p=><p key={p}><code>{p}</code></p>)}</details>}
     {!!detail?.events.length && <details open><summary>事件日志</summary>{detail.events.map((e,i)=><div className="sslog" key={i}><time>{new Date(e.at).toLocaleTimeString()}</time><span>{e.text}</span></div>)}</details>}

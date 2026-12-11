@@ -1,6 +1,6 @@
 import {createElement} from 'react'
 import {renderToStaticMarkup} from 'react-dom/server'
-import {PreviewSheet,RecordSheet} from '../src/renderer/components/SyncWorkbenchRecords'
+import {NativeListingSheet,PreviewSheet,RecordSheet} from '../src/renderer/components/SyncWorkbenchRecords'
 import {describe,expect,it} from 'vitest'
 import {activate,blank,hasSessionConversation,loadSaved,mergeLegacy,pairKey,plannedBytes,previewGate,sessionPreviewLine,sessionSubtitle} from '../src/renderer/components/SyncWorkbenchData'
 import type {Preview,RemoteSessionCandidate} from '../src/renderer/components/SyncWorkbenchData'
@@ -17,6 +17,14 @@ describe('工作台预览确认',()=>{
     expect(previewGate(old,true,true).canExecute).toBe(false)
     delete old.blockedReason
     expect(previewGate(old,true,true).canExecute).toBe(false)
+  })
+  it('原生预览直接提供下载，删除不再单独勾选；仅敏感文件显示跳过或单次传输',()=>{
+    const props={direction:'download' as const,pair:{host:'host',session:'s',local:'/local',remote:'/remote'},close:()=>{},proceed:()=>{}}
+    const listing={listing:true as const,added:1,updated:0,deleted:1,lines:[],warnings:[],sensitive:[] as string[]}
+    const render=(sensitive:string[])=>renderToStaticMarkup(createElement(NativeListingSheet,{...props,listing:{...listing,sensitive}}))
+    expect(render([])).toContain('>下载</button>')
+    expect(render([])).not.toContain('checkbox')
+    expect(render(['.env'])).toContain('跳过敏感文件并同步')
   })
   it('逐项区分删除、冲突和无风险的计划',()=>{
     expect(previewGate(plan,false,true).canExecute).toBe(false)

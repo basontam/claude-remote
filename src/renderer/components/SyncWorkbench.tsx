@@ -9,8 +9,8 @@ import SidebarToggle from './SidebarToggle'
 import UpdateBar from './UpdateBar'
 import {syncStorageKey as storage} from '../utils/sessionPair'
 import {activate,blank,directions,errorText,hasSessionConversation,knownAddresses,normalizedDirectoryPair,mergeLegacy,pairKey,previewGate,readDetail,readHistory,saveReceipt,sessionPreviewLine,size,when} from './SyncWorkbenchData'
-import type {Address,Bookmark,Detail,Direction,EventLine,Pair,Preview,Receipt,Saved,RemoteSessionCandidate as Session} from './SyncWorkbenchData'
-import {HistoryPage,PreviewSheet,RecordSheet,Sheet} from './SyncWorkbenchRecords'
+import type {Address,Bookmark,Detail,Direction,EventLine,Pair,NativeListing,Preview,Receipt,Saved,RemoteSessionCandidate as Session} from './SyncWorkbenchData'
+import {HistoryPage,NativeListingSheet,PreviewSheet,RecordSheet,Sheet} from './SyncWorkbenchRecords'
 import {diagnosisKey,type ConnectionCheck,type Diagnosis} from './SyncWorkbenchData'
 import {Background} from './SyncWorkbenchBackground'
 import {Runtime} from './SyncWorkbenchRuntime'
@@ -34,7 +34,7 @@ export default function SyncWorkbench({toolbarSlot,toolbarSession,onResume,onRes
   const [picking,pick]=useState(false),[search,find]=useState(''),[editor,edit]=useState<Pair|null>(null)
   const [workspaces,chooseWorkspace]=useState(false),[alias,nameWorkspace]=useState<string|null>(null)
   const [fullPath,showPath]=useState<{name:string;path:string}|null>(null)
-  const [plan,setPlan]=useState<Preview|null>(null),[direction,setDirection]=useState<Direction>('download')
+  const [plan,setPlan]=useState<Preview|NativeListing|null>(null),[direction,setDirection]=useState<Direction>('download')
   const [transferScope,setTransferScope]=useState<TransferScope>()
   const [busy,setBusy]=useState(''),[progress,setProgress]=useState<Progress|null>(null),[notice,setNotice]=useState({page:'sync' as Page,text:''})
   const [failure,fail]=useState(''),[diskError,setDiskError]=useState('')
@@ -158,11 +158,11 @@ export default function SyncWorkbench({toolbarSlot,toolbarSession,onResume,onRes
     try{await fn(t)}catch(e){setStatus(errorText(e))}
     finally{trace.current=null;setBusy('');setProgress(null)}
   }
-  function writeSync(scope:TransferScope,t:Trace,d:Direction,result:Receipt['result'],message:string,preview?:Preview,extra:Partial<Receipt>={}){
+  function writeSync(scope:TransferScope,t:Trace,d:Direction,result:Receipt['result'],message:string,preview?:Preview,extra:Partial<Receipt>={},nativeLines?:string[]){
     const at=stamp()
     record({...scope.address,at,title:scope.title,workspace:scope.workspace,direction:d,result,message,stage:t.stage,
       duration:Date.now()-t.started,sourceCounts:preview?.sourceCounts,bootstrap:preview?.bootstrap,reportedBytes:t.reportedBytes,...extra},
-      {changes:preview?.changes,conflicts:preview?.needsOverwrite,events:[...t.events,{at,text:message}]})
+      {nativeLines,changes:preview?.changes,conflicts:preview?.needsOverwrite,events:[...t.events,{at,text:message}]})
   }
   function syncError(scope:TransferScope,t:Trace,e:unknown,d:Direction,p?:Preview){
     const msg=errorText(e)
@@ -175,19 +175,30 @@ export default function SyncWorkbench({toolbarSlot,toolbarSession,onResume,onRes
     setTransferScope(scope);setPlan(null);setDirection(d);fail('')
     void run('扫描预览',async t=>{
       try{
-        const preview:Preview=await request({...scope.address,op:'preview',direction:d,key:t.key})
+        const preview:Preview|NativeListing=await request({...scope.address,op:'preview',previewMode:'native',direction:d,key:t.key})
+        if('listing' in preview){setPlan(preview);return}
         const {blocked}=previewGate(preview,false,false)
         if(blocked)writeSync(scope,t,d,'已阻止',blocked,preview)
         setPlan(preview)
       }catch(e){syncError(scope,t,e,d)}
     })
   }
-  function execute(confirmDelete:boolean,confirmOverwrite:boolean){
+  function execute(confirmDelete:boolean,confirmOverwrite:boolean,approvedPaths:string[]=[]){
     const scope=transferScope
-    if(trace.current || !scope || !plan || !previewGate(plan,confirmDelete,confirmOverwrite).canExecute)return
-    const preview=plan;setPlan(null)
+    if(trace.current || !scope || !plan)return
+    if(!('listing' in plan) && !previewGate(plan,confirmDelete,confirmOverwrite).canExecute)return
+    const selected=plan;setPlan(null)
     void run('执行同步',async t=>{
+      let preview:Preview|undefined
       try{
+        if('listing' in selected){
+          const r=await request({...scope.address,op:'execute',direction,previewMode:'native',approvedPaths,key:t.key})
+          const message=r.items ? directions[direction]+'完成 · '+r.items+' 项' : '已是最新'
+          writeSync(scope,t,direction,'成功',message,undefined,{warnings:r.warnings},selected.lines)
+          setStatus([message,...r.warnings].join(' · '))
+          return
+        }
+        preview=selected
         const r=await request({...scope.address,op:'execute',direction,token:preview.token,key:t.key,confirmDelete,confirmOverwrite})
         const message='同步并验证成功 · '+r.transferred+' 个文件 · 0 项差异'
         const warnings:string[]=r.warnings??[]
@@ -265,8 +276,10 @@ export default function SyncWorkbench({toolbarSlot,toolbarSession,onResume,onRes
   const toolbarActive=sameSession && transfer
   const toolbarPlan=sameSession && target?.local===toolbarAddress?.local && target?.remote===toolbarAddress?.remote && transferScope?.toolbar && plan
   const toolbarRecent=toolbarAddress && rows.find(r=>r.direction && r.host===toolbarAddress.host && r.session===toolbarAddress.session && r.local===toolbarAddress.local && r.remote===toolbarAddress.remote)
-  const previewView=plan && target && <PreviewSheet key={plan.token} inline={transferScope?.toolbar} plan={plan} direction={direction}
-    pair={target} close={()=>setPlan(null)} execute={execute}/>
+  const previewView=plan && target && ('listing' in plan
+    ? <NativeListingSheet listing={plan} direction={direction} pair={target} inline={transferScope?.toolbar} close={()=>setPlan(null)} proceed={approved=>execute(false,false,approved)}/>
+    : <PreviewSheet key={plan.token} inline={transferScope?.toolbar} plan={plan} direction={direction}
+    pair={target} close={()=>setPlan(null)} execute={execute}/>)
   return <div className="wb" ref={content}>{sidebarOpen ? <aside><div className="workbench-product-row">{products}</div><div className="wbnav-scroll"><div className="workspace-heading"><small>工作区</small><SidebarToggle expanded onClick={onSidebar}/></div><button className="ssworkspace" aria-label="切换工作区" disabled={submitting} onClick={()=>chooseWorkspace(true)}>
     <Icon name="server"/><b>{displayName}</b><Icon name="chev"/></button><small className="sshost">{bookmark?host:'SSH'}</small><small>同步</small>
     {(Object.keys(labels) as Page[]).map(p=><button key={p} aria-current={page===p?'page':undefined} onClick={()=>p==='history'?openHistory():setPage(p)}><Icon name={icons[p]}/>{labels[p]}</button>)}</div>{/Mac/.test(navigator.platform) && <UpdateBar/>}<div className="workbench-settings-row"><button onClick={onSettings}><Icon name="sliders"/>设置与更新</button>{themes}</div></aside>:sidebarRail}

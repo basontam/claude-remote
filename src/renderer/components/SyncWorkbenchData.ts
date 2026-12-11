@@ -41,12 +41,13 @@ export type Watcher = Pair & {host:string; mode?:Mode; paused:boolean; status:st
 export type Change = {kind:string; path:string; sourceBytes:number; isDir?:boolean}
 export type SourceCounts = {regularFiles:number; gitFiles:number; excludedFiles:number; unreadable:number; warnings:string[]}
 export type BackgroundEvent = Pair & {seq:number; at:string; host:string; direction:Direction|'compare'; kind:string; path:string; sourceBytes:number|null; isDir:boolean}
+export type NativeListing = {listing:true;added:number;updated:number;deleted:number;lines:string[];sensitive:string[];warnings:string[]}
 export type Preview = {sourceCounts?:SourceCounts; token:string; bootstrap:boolean; blockedReason:string|null; needsOverwrite:string[]; skippedSymlinks?:string[]; changes:Change[]}
 export type EventLine = {at:string; text:string}
 export type Receipt = {at:string; host:string; message:string; id?:string; workspace?:string; session?:string; title?:string;
   local?:string; remote?:string; direction?:Direction|'compare'; file?:string; backgroundKind?:string; sourceCounts?:SourceCounts; byteBasis?:'archive'|'files'; result?:'成功'|'失败'|'已取消'|'已阻止'|'待处理'|'已变更';
   stage?:string; duration?:number; transferred?:number; verifiedBytes?:number; transferredBytes?:number; archiveBytes?:number; reusedBytes?:number; warnings?:string[]; reportedBytes?:number; gitHead?:string; bootstrap?:boolean}
-export type Detail = {changes?:Change[]; events:EventLine[]; conflicts?:string[]}
+export type Detail = {nativeLines?:string[]; changes?:Change[]; events:EventLine[]; conflicts?:string[]}
 export type Diagnosis = {ssh:boolean; directory:boolean; claude:boolean; detail:string}
 export type ConnectionCheck = {at:string; result?:Diagnosis; error?:string}
 export const diagnosisKey=(host:string,remote:string)=>JSON.stringify([host,remote.replace(/\/+$/,'')])

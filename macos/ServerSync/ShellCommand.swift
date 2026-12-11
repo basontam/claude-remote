@@ -128,7 +128,7 @@ struct ShellCommand: Sendable {
                 let result = CommandResult(
                     executable: executable,
                     arguments: arguments,
-                    output: output.trimmingCharacters(in: .whitespacesAndNewlines),
+                    output: output.trimmingCharacters(in: .newlines),
                     errorOutput: errorOutput.trimmingCharacters(in: .whitespacesAndNewlines),
                     exitCode: finishedProcess.terminationStatus
                 )
@@ -233,6 +233,22 @@ private struct CommandProcessIdentity: Sendable {
         }
         return result
     }
+}
+
+// The Electron cancel button signals the same request-local file as the sync engine.
+func watchCancellation(_ path: String) -> DispatchSourceTimer {
+    let timer = DispatchSource.makeTimerSource(queue: .global())
+    timer.schedule(deadline: .now(), repeating: .milliseconds(150))
+    timer.setEventHandler {
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        for child in (CommandProcessIdentity(pid: getpid())?.ownedTree() ?? []).reversed() where child.pid != getpid() {
+            child.signal(SIGKILL)
+        }
+        FileHandle.standardError.write(Data("操作已取消\n".utf8))
+        _exit(1)
+    }
+    timer.resume()
+    return timer
 }
 
 struct CommandOutputDecoder {

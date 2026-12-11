@@ -77,10 +77,11 @@ public sealed class MacRsyncStage : IAsyncDisposable
     }
 
     public static async Task<JsonElement> Native(Workspace ws,string operation,bool upload,CancellationToken ct,
-        string? stage=null,string? list=null,string? identity=null,bool incremental=false,Action<JsonElement>? progress=null)
+        string? stage=null,string? list=null,string? identity=null,bool incremental=false,Action<JsonElement>? progress=null,string[]? approvedPaths=null)
     {
         var request=JsonSerializer.Serialize(new {operation,host=ws.SshHost,local=ws.LocalPath,remote=ws.RemotePath,
-            stage,list,identity,incremental,upload,rules=Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules),
+            stage,list,identity,incremental,upload,approvedPaths,
+            rules=operation is "preview" or "manual" ? null : Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules),
             socket=MacSyncConnection.Socket});
         var helper=Path.Combine(AppContext.BaseDirectory,"serversync-native");
         var result=await new ProcessRunner().RunAsync(helper,[],TimeSpan.FromHours(2),ct:ct,standardInput:request,

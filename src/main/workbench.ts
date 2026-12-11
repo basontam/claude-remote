@@ -7,7 +7,7 @@ import { app, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { createInterface } from 'node:readline'
 import {grantRuntimeRoot} from './filesystem'
 import { readPreviousWorkspace } from './legacyWorkspace'
@@ -267,6 +267,17 @@ export function registerWorkbench(guard:(e:IpcMainInvokeEvent)=>void) {
       if(cancellable){
         mkdirSync(cancelDir,{recursive:true})
         cancellations.set(request.key,cancelPath)
+      }
+      if(process.platform==='darwin' && op==='preview' && request.previewMode==='native'){
+        const {local,remote,direction}=request
+        if(![local,remote].every(path=>typeof path==='string' && posix.isAbsolute(path) &&
+            posix.normalize(path)!=='/' && !path.split('/').includes('..') && !/[\x00-\x1f]/.test(path)))
+          throw Error('请选择有效的本地和远端项目目录')
+        if(direction!=='upload' && direction!=='download')throw Error('方向无效')
+        const reply=await run(resource('engine/serversync-native'),[],JSON.stringify({
+          operation:'preview',host,local,remote,upload:direction==='upload',incremental:false,cancelPath
+        }))
+        return JSON.parse(reply)
       }
       const executable=process.platform === 'darwin' ? process.execPath : loadConfig().ttmuxExecutable || process.execPath
       if(op==='resume' && (!existsSync(executable) || (process.platform === 'win32' && !/\.exe$/i.test(executable))))throw Error('请在设置中重新选择 Claude Remote 程序')

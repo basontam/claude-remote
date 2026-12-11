@@ -42,6 +42,37 @@ class MacDirectorySyncTests(unittest.TestCase):
         result = self.request("execute", direction=direction, token=plan["token"])
         self.assertEqual(result["differences"], 0)
 
+    def test_native_manual_flow(self):
+        def native(op, direction, **kwargs):
+            return self.request(op, direction=direction, previewMode="native", **kwargs)
+
+        name = "子目录 中文.txt"
+        sample = self.local / name
+        sample.write_text("local contents")
+        (self.local / ".env").write_text("test fixture")
+        self.command("printf old > " + shlex.quote(self.remote + "/old.txt"))
+        plan = native("preview", "upload")
+        self.assertTrue(plan["listing"])
+        self.assertGreater(plan["deleted"], 0)
+        self.assertTrue(any(name in line for line in plan["lines"]))
+        self.assertEqual(plan["sensitive"], [".env"])
+        self.assertFalse(Path(self.database).exists())
+        native("execute", "upload")
+        remote_file = shlex.quote(self.remote + "/" + name)
+        self.assertEqual(self.command("cat -- " + remote_file), "local contents")
+        self.command("test ! -e " + shlex.quote(self.remote + "/.env") +
+                     " && test ! -e " + shlex.quote(self.remote + "/old.txt"))
+        native("execute", "upload", approvedPaths=[".env"])
+        self.assertEqual(self.command("cat -- " + shlex.quote(self.remote + "/.env")), "test fixture")
+        sample.write_text("locally changed")
+        self.command("printf 'choose remote' > " + remote_file)
+        self.assertGreater(native("preview", "download")["updated"], 0)
+        native("execute", "download")
+        self.assertEqual(sample.read_text(), "choose remote")
+        self.command("printf 'auto download' > " + remote_file)
+        self.request("tick")
+        self.assertEqual(sample.read_text(), "auto download")
+
     def test_empty_download_rechecks_source_and_destination_before_publish(self):
         source = shlex.quote(self.remote + "/source.txt")
         self.command("printf original > " + source)

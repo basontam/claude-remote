@@ -90,21 +90,22 @@ internal static partial class Program
                     throw new ArgumentException("请选择项目目录");
                 if(OperatingSystem.IsMacOS())
                     ws.ExcludeRules.AddRange([".build",".serversync-recovery",".serversync-incoming-*",".env",".env.*","*.pem","*.key","id_rsa","id_ed25519","*.p12","*.pfx"]);
+                var flow = Field("direction") == "upload" ? ChangeFlow.LocalToRemote : ChangeFlow.RemoteToLocal;
+                var manual = OperatingSystem.IsMacOS() && Field("previewMode")=="native";
+                if(manual && Field("direction") is not ("upload" or "download"))throw new ArgumentException("方向无效");
+                if(manual && op=="preview")
+                {
+                    Send("result",await MacRsyncStage.Native(ws,"preview",flow==ChangeFlow.LocalToRemote,ct));
+                    return 0;
+                }
                 await using var connection = MacSyncConnection.Begin(host);
                 using var pairs = new WorkspacePairs(Field("database"));
                 using var pairLock = await pairs.Lock(ws.Id,ct);
                 var (saved,baseline) = pairs.Read(ws.Id);
                 var state = saved ?? new PairState(ws.SshHost,ws.LocalPath,ws.RemotePath,"download","等待同步","等待校验");
-                var flow = Field("direction") == "upload" ? ChangeFlow.LocalToRemote : ChangeFlow.RemoteToLocal;
                 if (op=="preview")
                 {
-                    // Show the native dry-run while the content-based confirmation token is computed.
-                    var inspecting=Inspect(ws,flow,ct,baseline);
-                    var estimate=ReportNativeEstimate(ws,flow,ct);
-                    await Task.WhenAll(inspecting,estimate);
-                    var plan=await inspecting;
-                    if(await estimate is {} nativeError && (!plan.Bootstrap || plan.BothRootsExist))
-                        throw new IOException(nativeError);
+                    var plan=await Inspect(ws,flow,ct,baseline);
                     if(OperatingSystem.IsMacOS() && flow==ChangeFlow.RemoteToLocal && baseline==null &&
                         plan.Bootstrap && plan.BlockedReason==null && plan.Changes.Count is >0 and <=8000 &&
                         !plan.Git.Remote.IsRepository && plan.Changes.All(change=>change.Kind==ChangeKind.Add))
@@ -113,6 +114,46 @@ internal static partial class Program
                         if(encoded.Length<=4*1024*1024)pairs.RememberDownloadPreview(ws.Id,plan.Token,encoded);
                     }
                     result=plan.Bootstrap ? plan with { SourceCounts=await CountSource(ws,flow,ct) } : plan;
+                }
+                else if(manual && op=="execute")
+                {
+                    await using var lease=await RemoteProjectLock.TryAcquire(ws,ct)
+                        ?? throw new IOException("远端项目正在同步，请稍后再试");
+                    using(var registration=await pairs.Lock(Guid.Empty,ct))
+                    {
+                        pairs.CheckOverlap(ws);
+                        await RetireWatcher(ws,watcher,ct);
+                    }
+                    var approved=root.TryGetProperty("approvedPaths",out var paths)?paths.Deserialize<string[]>():null;
+                    JsonElement completed;
+                    try
+                    {
+                        completed=await MacRsyncStage.Native(ws,"manual",flow==ChangeFlow.LocalToRemote,lease.Token,
+                            approvedPaths:approved,progress:row=>{if(row.TryGetProperty("phase",out _))Send("progress",row);});
+                    }
+                    catch(Exception error)
+                    {
+                        pairs.Save(ws.Id,state with {Suspended=true,Status="同步未完成",LastError=error.Message});
+                        throw;
+                    }
+                    // Capture common versions after the transfer so later automatic sync can distinguish side edits.
+                    string? backgroundWarning=null;
+                    try
+                    {
+                        var after=await Inspect(ws,flow,lease.Token);
+                        Verify(after);
+                        var next=state with {Suspended=false,ConflictPaths=[],ProtectedDeletes=[],ConflictVersions=null,
+                            GitConflictVersion=null,LastError=null,RetryAt=0,RetryCount=0,
+                            Status=state.Mode=="paused"?"已暂停":"等待检查",GitStatus=GitLabel(after)};
+                        pairs.Save(ws.Id,next,FromAligned(after),state,resetDeleteIntents:true);
+                    }
+                    catch(Exception error) when(!lease.Token.IsCancellationRequested)
+                    {
+                        backgroundWarning="传输已完成，后台同步基线未更新："+error.Message;
+                        pairs.Save(ws.Id,state with {Suspended=true,Status="后台同步待检查",LastError=backgroundWarning});
+                    }
+                    result=new {items=completed.GetProperty("items").GetInt32(),
+                        warnings=completed.GetProperty("warnings").Deserialize<string[]>()!.Concat(backgroundWarning==null?[]:[backgroundWarning])};
                 }
                 else if (op=="tick")
                 {
@@ -209,22 +250,6 @@ internal static partial class Program
         }
         catch (OperationCanceledException) { Send("error", "操作已取消，请重新预览以核对两端"); return 1; }
         catch (Exception e) { Send("error", e.Message); return 1; }
-    }
-
-    static async Task<string?> ReportNativeEstimate(Workspace ws,ChangeFlow flow,CancellationToken ct)
-    {
-        if(!OperatingSystem.IsMacOS() || !Directory.Exists(ws.LocalPath))return null;
-        try
-        {
-            var preview=await MacRsyncStage.Native(ws,"preview",flow==ChangeFlow.LocalToRemote,ct);
-            Send("progress",new {message=$"ServerSync 预览 {preview.GetProperty("items").GetInt32()} 项，正在复核文件内容"});
-        }
-        catch(IOException error) when(!ct.IsCancellationRequested)
-        {
-            // rsync dry-run may not list a not-yet-created target. Only that case can proceed.
-            return error.Message;
-        }
-        return null;
     }
 
     sealed record FirstDownloadPreview(Preview Plan,Dictionary<string,Entry> Source);

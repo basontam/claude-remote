@@ -137,7 +137,7 @@ final class RsyncService: Sendable {
         let local = expandedPath(localPath).withTrailingSlash
         let remote = "\(workspace.sshHost):\(terminalShellQuote(remotePath.withTrailingSlash))"
 
-        if direction == .upload && !dryRun {
+        if direction == .upload {
             let mkdirResult = try await shell.run(
                 "/usr/bin/ssh",
                 sshArguments(
@@ -164,7 +164,7 @@ final class RsyncService: Sendable {
                     sshHost: workspace.sshHost
                 )
             }
-        } else if direction == .download && !dryRun {
+        } else {
             try FileManager.default.createDirectory(
                 atPath: local,
                 withIntermediateDirectories: true
@@ -311,6 +311,7 @@ final class RsyncService: Sendable {
         remotePath: String,
         workspaceName: String,
         expectedCount: Int,
+        staged: Bool = false,
         progress: (@Sendable (SyncProgressUpdate) -> Void)?
     ) async throws -> SyncResult {
         let local = expandedPath(localPath)
@@ -319,20 +320,35 @@ final class RsyncService: Sendable {
             withIntermediateDirectories: true
         )
 
-        let rules = workspace.excludeRules + Workspace.sensitivePatterns + [".serversync-recovery", ".serversync-incoming-*"]
-        let excluded = rules.map { "-name " + terminalShellQuote($0) }.joined(separator: " -o ")
-        // The shared conflict policy excludes links and special files. Do not extract them
-        // even transiently when copying into the private same-volume staging directory.
-        let find = #"find . -mindepth 1 -xdev \("# + " " + excluded + #" \) -prune -o \( -type f -o -type d \) -print0"#
-        let archive = "set -o pipefail; cd " + terminalShellQuote(remotePath) + " && " + find
-            + " | tar --no-recursion --hard-dereference --null -T - -czf -"
-        let command = "bash -c " + terminalShellQuote(archive)
-        // A bulk stream gets its own SSH transport so it does not compete with
-        // project-lock keepalives on the metadata control socket.
-        let ssh = (["/usr/bin/ssh", "-S", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                    "-o", "ServerAliveInterval=30", "--", workspace.sshHost, command])
-            .map(terminalShellQuote).joined(separator: " ")
-        let pipeline = ssh + " | /usr/bin/tar -xvzf - -C " + terminalShellQuote(local)
+        let pipeline: String
+        if staged {
+            let rules = workspace.excludeRules + Workspace.sensitivePatterns + [".serversync-recovery", ".serversync-incoming-*"]
+            let excluded = rules.map { "-name " + terminalShellQuote($0) }.joined(separator: " -o ")
+            // The shared conflict policy excludes links and special files. Do not extract them
+            // even transiently when copying into the private same-volume staging directory.
+            let find = #"find . -mindepth 1 -xdev \("# + " " + excluded + #" \) -prune -o \( -type f -o -type d \) -print0"#
+            let archive = "set -o pipefail; cd " + terminalShellQuote(remotePath) + " && " + find
+                + " | tar --no-recursion --hard-dereference --null -T - -czf -"
+            let command = "bash -c " + terminalShellQuote(archive)
+            // A bulk stream gets its own SSH transport so it does not compete with
+            // project-lock keepalives on the metadata control socket.
+            let ssh = (["/usr/bin/ssh", "-S", "none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                        "-o", "ServerAliveInterval=30", "--", workspace.sshHost, command])
+                .map(terminalShellQuote).joined(separator: " ")
+            pipeline = ssh + " | /usr/bin/tar -xvzf - -C " + terminalShellQuote(local)
+        } else {
+            let excludes = (workspace.excludeRules + Workspace.sensitivePatterns + [".serversync-recovery", ".serversync-incoming-*"])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { "--exclude=\(terminalShellQuote($0))" }
+                .joined(separator: " ")
+            let remoteCommand = "cd \(terminalShellQuote(remotePath)) && tar -czf - \(excludes) ."
+            let sshCommand = (["ssh"] + sshKeepAliveArguments() + [
+                terminalShellQuote(workspace.sshHost),
+                terminalShellQuote(remoteCommand)
+            ]).joined(separator: " ")
+            pipeline = "mkdir -p \(terminalShellQuote(local)) && \(sshCommand) | tar -xzf - -C \(terminalShellQuote(local))"
+        }
         progress?(
             SyncProgressUpdate(
                 currentFile: "Creating compressed archive...",
