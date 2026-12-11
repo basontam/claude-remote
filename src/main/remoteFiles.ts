@@ -1,12 +1,13 @@
 import { app, BrowserWindow, dialog, shell, ipcMain } from 'electron'
 import { execFile, spawn } from 'child_process'
 import {textHashPolicy} from './workbench'
+import {sendWorkspaceFile} from './attachments'
 import { localDigest } from './deliveryVerification'
 import { posix } from 'path'
 import { randomUUID } from 'crypto'
-import { createWriteStream, existsSync, rmSync } from 'fs'
+import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs'
 import { lstat, mkdir, mkdtemp, rename, rm, link, writeFile } from 'fs/promises'
-import { dirname, join } from 'path'
+import { basename, dirname, join } from 'path'
 import { homedir } from 'os'
 import { Transform } from 'stream'
 import { pipeline } from 'stream/promises'
@@ -23,6 +24,7 @@ import {
 } from './remoteFileWorker'
 import { isManagedClaudeWorkspace } from '../shared/conversation'
 import helper from '../../resources/remote/workspace-read.py?raw'
+import folderScript from '../../resources/remote/workbench-folders.py?raw'
 
 const exec = promisify(execFile)
 const MAX_PREVIEW = 8 * 1024 * 1024
@@ -41,9 +43,11 @@ function previewRestriction(path:string,size:number){
 }
 function helperArgs(target: FileOrigin, req: object) {
   const encoded = Buffer.from(JSON.stringify(req)).toString('base64')
+  return sshCommandArgs(target, 'python3 -I -B -c ' + quote(helper) + ' ' + quote(encoded))
+}
+function sshCommandArgs(target: FileOrigin, command: string) {
   return ['-o', 'PermitLocalCommand=no', '-o', 'RemoteCommand=none', '-o', 'ClearAllForwardings=yes',
-    '-o', 'ForwardAgent=no', ...(target.options || []), ...sshArgs(target.host, false),
-    'python3 -I -B -c ' + quote(helper) + ' ' + quote(encoded)]
+    '-o', 'ForwardAgent=no', ...(target.options || []), ...sshArgs(target.host, false), command]
 }
 export async function discoverDirectory(target: FileOrigin, hint: string | undefined, signal: AbortSignal) {
   const {stdout} = await exec(sshExecutable, helperArgs(target, { op: 'directory', root: target.root,
@@ -106,6 +110,12 @@ function validatePathArgs(client: FileClient, path: string) {
     (path && path.split('/').some((p) => !p || p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p)))
   )
     throw Error('路径无效或超出远端目录范围')
+}
+function writableDirectory(client: FileClient, path: string) {
+  validatePathArgs(client, path)
+  const root = client.target.root.replace(/^\/workspace(?=\/|$)/, '/opt/claude-code/workspace')
+  if (!root.startsWith('/') || root.split('/').includes('..') || posix.normalize(root) === '/') throw Error('远端项目目录无效')
+  return posix.join(root, path).replace(/\/$/, '')
 }
 function normalizeConfiguredWorkspaceRoot(configured?: string): string {
   const trimmed = (configured || '').trim()
@@ -247,6 +257,18 @@ export function setupRemoteFiles(
     check(_e)
     running.get(request)?.abort()
   })
+  ipcMain.handle('remote:create-folder', async (e, id:number, key:string, path:string, name:string, projectRoot?:string) => {
+    check(e)
+    const c = resolveClientForRoot(await clientFor(id, key), projectRoot, getConfiguredWorkspaceRoot?.())
+    const parent = writableDirectory(c, path)
+    if (typeof name !== 'string' || /[\\\x00-\x1f\x7f]/.test(name)) throw Error('文件夹名称无效')
+    const command = 'python3 -I -B -c ' + [folderScript, parent, name].map(quote).join(' ')
+    try {
+      await exec(sshExecutable, sshCommandArgs(c.target,command), {windowsHide:true,timeout:15000,signal:c.lifetime.signal})
+    } catch (e) {
+      throw Error((e as {stderr?:string}).stderr?.trim() || '创建文件夹失败，请检查远端连接')
+    }
+  })
   ipcMain.handle('remote:files', async (e, id: number, req: string, op: string, path: string, offset = 0, key: string, projectRoot?: string) => {
     check(e)
     if (!/^[\w-]{1,80}$/.test(req) || running.has(req)) throw Error('无效请求')
@@ -261,6 +283,19 @@ export function setupRemoteFiles(
       c.lifetime.signal.throwIfAborted()
       signal.throwIfAborted()
       c.lifetime.signal.addEventListener('abort', abort, { once: true })
+      if (op === 'upload') {
+        const root = writableDirectory(c, path)
+        const win = BrowserWindow.fromWebContents(e.sender)
+        if (!win) throw Error('文件选择窗口不可用')
+        const choice = await dialog.showOpenDialog(win, {title:'选择要上传的文件',properties:['openFile','dontAddToRecent']})
+        if (choice.canceled || !choice.filePaths[0]) return null
+        signal.throwIfAborted()
+        const file = choice.filePaths[0], name = basename(file), info = await lstat(file)
+        if (!info.isFile()) throw Error('请选择普通文件')
+        const progress = (sent:number) => { if (!e.sender.isDestroyed()) e.sender.send('remote:progress',req,sent,info.size) }
+        progress(0)
+        return await sendWorkspaceFile(c.target,{op:'upload-file',root,name,size:info.size},createReadStream(file),signal,progress)
+      }
       if (op === 'search') {
         if (typeof path !== 'string' || path.length > 256 || path.includes('..') || /[\\\x00-\x1f]/.test(path)) {
           throw Error('路径无效或超出远端目录范围')

@@ -35,6 +35,9 @@ export function ClaudeMark() {
   // 采用 Claude 官网导航标识的独立图形，保留官方路径和陶土色。
   return <img src={new URL('./claude-mark.svg',import.meta.url).href} width="17" height="17" alt="" aria-hidden="true" draggable={false}/>
 }
+export function FileEntryLabel({name,kind='file'}:{name:string;kind?:'dir'|'file'|'unsupported'}) {
+  return <><FileTypeIcon name={name} kind={kind}/><span className="file-label" title={name}>{name}</span></>
+}
 export default function FileTypeIcon({name,kind='file'}:{name:string;kind?:'dir'|'file'|'unsupported'}) {
   const type=fileKind(name,kind), [label,color,mark]=types[type]
   return <span className="file-type-icon" role="img" aria-label={label} title={label} data-file-type={type} style={{color,display:'inline-flex',width:18,height:18,alignItems:'center',justifyContent:'center',flexShrink:0,verticalAlign:'middle'}}>

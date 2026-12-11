@@ -6,12 +6,13 @@ import { tmpdir } from 'os'
 const electron = vi.hoisted(() => ({
   handlers: new Map<string, Function>(),
   save: vi.fn(),
+  pick: vi.fn(),
   quit: [] as Function[],
 }))
 vi.mock('electron', () => ({
   app: { on: (_name: string, f: Function) => electron.quit.push(f) },
   BrowserWindow: { fromWebContents: () => ({}) },
-  dialog: { showSaveDialog: electron.save },
+  dialog: { showSaveDialog: electron.save, showOpenDialog: electron.pick },
   ipcMain: { handle: (n: string, f: Function) => electron.handlers.set(n, f) },
 }))
 import { discoverDirectory, resolveClientForRoot, setupRemoteFiles } from '../src/main/remoteFiles'
@@ -68,7 +69,7 @@ describe('resolveClientForRoot 受管跨项目边界校验', () => {
   })
 })
 
-// PATH contains a private SSH stub which executes ONLY the bundled read helper on this machine.
+// A private SSH stub runs the bundled helpers against a disposable local directory.
 describe.skipIf(process.platform === 'win32')('remote file transfer through isolated stdio', () => {
   it('lists the configured root, preserves binary bytes and rejects symlinks and partial downloads', async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'ttmux-files-test-')))
@@ -118,6 +119,25 @@ describe.skipIf(process.platform === 'win32')('remote file transfer through isol
       const payload = Buffer.from([0, 254, 13, 10, 65])
       await writeFile(join(root, "July's 预算.bin"), payload)
       await symlink(dir, join(root, 'outside'))
+      const createFolder = (path:string,name:string) => electron.handlers.get('remote:create-folder')!(event,1,'fixture',path,name)
+      await createFolder('', "设计's 📁")
+      expect(await readdir(root)).toContain("设计's 📁")
+      await expect(createFolder('', "设计's 📁")).rejects.toThrow('同名')
+      await expect(createFolder('', "July's 预算.bin")).rejects.toThrow('同名')
+      await expect(createFolder('', '../other')).rejects.toThrow('单个文件夹')
+      await expect(createFolder('outside', 'other')).rejects.toThrow()
+      const localFile = join(dir, "测试's 📄.bin")
+      await writeFile(localFile, payload)
+      electron.pick.mockResolvedValue({canceled:false,filePaths:[localFile]})
+      expect(await call('upload', "设计's 📁")).toBe("测试's 📄.bin")
+      const uploaded = join(root, "设计's 📁", "测试's 📄.bin")
+      expect(await readFile(uploaded)).toEqual(payload)
+      await writeFile(localFile,'changed')
+      await expect(call('upload', "设计's 📁")).rejects.toThrow('同名')
+      expect(await readFile(uploaded)).toEqual(payload)
+      expect(await readdir(join(root, "设计's 📁"))).toEqual(["测试's 📄.bin"])
+      electron.pick.mockResolvedValueOnce({canceled:true,filePaths:[]})
+      expect(await call('upload', '')).toBeNull()
       const page = await call('list', '')
       expect(page.entries).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'outside', kind: 'unsupported' })]),

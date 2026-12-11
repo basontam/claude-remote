@@ -22,6 +22,7 @@ import guardScript from '../../resources/remote/workbench-guarded-upgrade.py?raw
 import guardGuide from '../../resources/remote/guard-protocol-2.zh-CN.txt?raw'
 import controlScript from '../../resources/remote/session-controls.py?raw'
 import runtimeScript from '../../resources/remote/workbench-runtime.py?raw'
+import folderScript from '../../resources/remote/workbench-folders.py?raw'
 
 function resource(path: string) {
   return app.isPackaged ? join(process.resourcesPath,path) : join(app.getAppPath(),(/^(engine|mutagen)\//).test(path) ? 'dist' : 'resources', path)
@@ -224,11 +225,15 @@ export function registerWorkbench(guard:(e:IpcMainInvokeEvent)=>void) {
       return remote
     }
     if(op==='diagnose')return diagnose(host,String(request.remote || '/opt/claude-code/workspace'))
-    if(op==='folders') {
-      const requested=String(request.path || '/opt/claude-code/workspace')
-      if(!requested.startsWith('/') || requested.split('/').includes('..') || /[\x00-\x1f]/.test(requested))throw Error('远端路径无效')
-      const script="import json,os,sys\np=os.path.realpath(sys.argv[1])\nprint(json.dumps(dict(path=p,parent=os.path.dirname(p),children=sorted(e.name for e in os.scandir(p) if e.is_dir(follow_symlinks=False)))))"
-      return JSON.parse(await run(sshExecutable,[...sshArgs(host,false),'python3 -I -c '+quote(script)+' '+quote(requested)],''))
+    if(op==='folders' || op==='create-folder') {
+      const path = op === 'folders' && !request.path ? '/opt/claude-code/workspace' : request.path
+      if(typeof path !== 'string' || !path.startsWith('/') || path.split('/').includes('..') || /[\x00-\x1f]/.test(path))throw Error('远端路径无效')
+      const args = [path]
+      if (op === 'create-folder') {
+        if (typeof request.name !== 'string' || /[\x00-\x1f\x7f]/.test(request.name)) throw Error('文件夹名称无效')
+        args.push(request.name)
+      }
+      return JSON.parse(await run(sshExecutable,[...sshArgs(host,false),'python3 -I - '+args.map(quote).join(' ')],folderScript))
     }
     if (['check','start','status'].includes(op)) {
       const args = [op]

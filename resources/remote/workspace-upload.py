@@ -1,4 +1,4 @@
-"""把标准输入原子写入项目的私有附件目录，保留原有同名文件。"""
+"""把标准输入原子写入私有附件目录或用户选择的文件夹。"""
 import base64
 import hashlib
 import json
@@ -34,12 +34,25 @@ def main():
         finally:
             os.close(target)
         return
-    with_dir = os.open(root,os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        try: os.mkdir(".tmp",0o700,dir_fd=with_dir)
-        except FileExistsError: pass
-        target = os.open(".tmp",os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=with_dir)
-    finally: os.close(with_dir)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    direct = spec.get("op") == "upload-file"
+    if direct:
+        target = os.open("/", flags)
+        try:
+            for part in root.parts[1:]:
+                child = os.open(part, flags, dir_fd=target)
+                os.close(target)
+                target = child
+        except OSError:
+            os.close(target)
+            raise
+    else:
+        with_dir = os.open(root, flags)
+        try:
+            try: os.mkdir(".tmp",0o700,dir_fd=with_dir)
+            except FileExistsError: pass
+            target = os.open(".tmp",flags,dir_fd=with_dir)
+        finally: os.close(with_dir)
     key = ".partial-" + uuid.uuid4().hex
     count = 0
     digest = hashlib.sha256()
@@ -58,7 +71,9 @@ def main():
             try:
                 os.link(key,name,src_dir_fd=target,dst_dir_fd=target,follow_symlinks=False)
                 break
-            except FileExistsError: name = uuid.uuid4().hex[:12] + "-" + spec["name"]
+            except FileExistsError:
+                if direct: sys.exit("远端目录中已有同名文件或文件夹")
+                name = uuid.uuid4().hex[:12] + "-" + spec["name"]
         print(json.dumps({"name":name,"bytes":count,"sha256":digest.hexdigest()}))
     finally:
         try: os.unlink(key,dir_fd=target)

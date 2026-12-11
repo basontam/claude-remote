@@ -11,12 +11,37 @@
 .directory-pair-fields > button { white-space: nowrap; min-width: 80px; }
 .directory-picker { width: min(510px, calc(100vw - 24px)); max-height: 80vh; padding: 16px; border: 1px solid var(--desk-line); border-radius: 12px; color: var(--desk-ink); background: var(--desk-plane); box-shadow: var(--desk-shadow); }
 .directory-picker::backdrop { background: #0004; }
-.directory-picker[open] { display: flex; flex-direction: column; gap: 10px; }
+.directory-picker[open] { display: flex; flex-direction: column; gap: 12px; margin: auto; }
+.directory-picker h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.directory-create-button, .directory-picker-name input { min-height: 32px; padding: 0 9px; border: 1px solid var(--desk-line); border-radius: 7px; background: var(--desk-plane); color: var(--desk-ink); font: inherit; }
+.directory-create-button { box-sizing: border-box; height: 32px; flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font: 500 13px/1 var(--mac-font, sans-serif); }
+.directory-create-button:hover:enabled { background: var(--desk-field); }
+.file-navigation-tools { display:flex; gap:6px; align-items:center; padding:4px 8px; border-bottom:1px solid var(--desk-line); }
+.file-navigation-tools button { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 6px; border-radius:6px; }
+.file-navigation-tools button:hover:enabled { background:var(--desk-field); }
+.directory-picker .wbicon { flex: none; margin: 0; }
+.directory-picker-name { display: grid; gap: 5px; }
+.directory-picker-name input { min-width: 0; }
 .directory-picker > p { overflow-wrap: anywhere; }
-.directory-picker .directory-children { display: grid; overflow-y: auto; min-height: 0; }
-.directory-picker .directory-children button { text-align: left; overflow-wrap: anywhere; padding: 5px 8px; }
+.directory-picker .directory-children { display: grid; overflow-y: auto; min-height: 0; padding-block: 4px; border-block: 1px solid var(--desk-line); }
+.directory-picker .directory-children > button, .directory-file { display: flex; align-items: center; gap: 7px; min-height: 32px; text-align: left; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; font-size: 13px; }
+.directory-file { color: var(--desk-muted); }
+.directory-children button span { min-width: 0; }
+.directory-children .file-navigation-tools { padding-inline: 0; }
+.file-navigation-tools button:disabled, .directory-create-button:disabled { opacity: .5; }
+.directory-picker .directory-empty { padding: 8px; color: var(--desk-muted); }
 .directory-picker button:hover:enabled, .directory-pair-fields button:hover:enabled { background: var(--desk-field); }
-.directory-picker footer { display: flex; justify-content: flex-end; }
+.directory-picker > footer { display: flex; flex-flow: row nowrap; flex: none; align-items: center; justify-content: flex-end; gap: 8px; }
+.directory-picker > footer > .directory-create-button { margin-inline-end: auto; }
+.remote-file-browser { container: remote-files / inline-size; }
+.file-navigation-tools, .file-navigation-actions { flex-wrap: nowrap; white-space: nowrap; }
+.file-navigation-actions { display: inline-flex; align-items: center; gap: 4px; margin-inline-start: auto; }
+@container remote-files (max-width: 335px) {
+  .file-navigation-tools > button span { display: none; }
+}
+@container remote-files (max-width: 260px) {
+  .file-navigation-actions button span { display: none; }
+}
 .optional-directory-binding :focus-visible, .directory-pair-fields :focus-visible, .directory-picker :focus-visible { outline: 2px solid var(--desk-link); outline-offset: -2px; }
 .remote-session-popover[data-binding=true], .new-workspace-dialog[data-binding=true], .new-workspace-dialog[data-choosing=true] { width: min(560px, calc(100vw - 20px)); }
 .new-workspace-dialog { max-height: calc(100vh - 20px); overflow-y: auto; }

@@ -13,6 +13,36 @@ import helper from '../../resources/remote/workspace-upload.py?raw'
 
 const jobs = new Map<string,AbortController>()
 export const uploadingAttachments = ()=>jobs.size>0
+export async function sendWorkspaceFile(target:FileOrigin,spec:{root:string;name:string;size:number;op?:'upload-file'},
+  source:Readable,signal:AbortSignal,onProgress:(sent:number)=>void):Promise<string> {
+  const encoded=Buffer.from(JSON.stringify(spec)).toString('base64')
+  const child=spawn(sshExecutable,[...(target.options || []),...sshArgs(target.host,false),
+    'python3 -I -B -c '+quote(helper)+' '+quote(encoded)],{windowsHide:true,signal})
+  const hash=createHash('sha256')
+  let total=0,last=0,received='',errors=''
+  child.stdout.setEncoding('utf8').on('data',s=>received+=s)
+  child.stderr.setEncoding('utf8').on('data',s=>errors=(errors+s).slice(-2000))
+  const closed=new Promise<void>((resolve,reject)=>{
+    child.once('error',reject)
+    child.once('close',code=>code===0?resolve():reject(Error(errors.trim().split('\n').at(-1) || '上传失败')))
+  })
+  const meter=new Transform({transform(chunk,_,next){
+    hash.update(chunk);total+=chunk.length
+    if(Date.now()-last>=120 || total===spec.size){last=Date.now();onProgress(total)}
+    next(null,chunk)
+  }})
+  const stream=pipeline(source,meter,child.stdin,{signal})
+  try {
+    await Promise.all([closed,stream])
+    const result=JSON.parse(received)
+    if(result.sha256!==hash.digest('hex') || result.bytes!==spec.size || typeof result.name!=='string')throw Error('上传内容校验失败')
+    return result.name
+  } finally {
+    child.kill()
+    await Promise.allSettled([closed,stream])
+  }
+}
+
 export function registerAttachments(guard:(e:IpcMainInvokeEvent)=>void,origin:(id:number)=>Promise<FileOrigin|undefined>) {
   const clipImages=new WeakMap<Electron.WebContents,{key:string;png:Buffer}>()
   ipcMain.handle('attachment:pick',async e=>{
@@ -127,30 +157,13 @@ export function registerAttachments(guard:(e:IpcMainInvokeEvent)=>void,origin:(i
     if (source && !source.isFile()) throw Error('请选择普通文件')
     const size = png?.length ?? source!.size
     const name = png ? '截图-'+Date.now()+'.png' : basename(path)
-    const spec = Buffer.from(JSON.stringify({root,name,size})).toString('base64')
     const controller=new AbortController()
     jobs.set(key,controller)
     if(!e.sender.isDestroyed())e.sender.send('workbench:progress',key,{completedBytes:0,totalBytes:size})
     try {
-      const child=spawn(sshExecutable,[...(target.options || []),...sshArgs(target.host,false),
-        'python3 -I -B -c '+quote(helper)+' '+quote(spec)],{windowsHide:true,signal:controller.signal})
-      const hash=createHash('sha256')
-      let total=0,last=0,received='',errors=''
-      child.stdout.setEncoding('utf8').on('data',s=>received+=s)
-      child.stderr.setEncoding('utf8').on('data',s=>errors=(errors+s).slice(-2000))
-      const closed=new Promise<void>((resolve,reject)=>{
-        child.once('error',reject)
-        child.once('close',code=>code===0?resolve():reject(Error(errors || '上传失败')))
-      })
-      const meter=new Transform({transform(chunk,_,next){
-        hash.update(chunk);total+=chunk.length
-        if(Date.now()-last>=120 || total===size){last=Date.now();if(!e.sender.isDestroyed())e.sender.send('workbench:progress',key,{completedBytes:total,totalBytes:size})}
-        next(null,chunk)
-      }})
-      await Promise.all([closed,pipeline(png?Readable.from([png]):createReadStream(path),meter,child.stdin,{signal:controller.signal})])
-      const result=JSON.parse(received)
-      if(result.sha256!==hash.digest('hex') || result.bytes!==size)throw Error('附件内容校验失败')
-      return '/workspace'+root.slice(mount.length)+'/.tmp/'+result.name
+      const result = await sendWorkspaceFile(target,{root,name,size},png?Readable.from([png]):createReadStream(path),controller.signal,
+        total=>{if(!e.sender.isDestroyed())e.sender.send('workbench:progress',key,{completedBytes:total,totalBytes:size})})
+      return '/workspace'+root.slice(mount.length)+'/.tmp/'+result
     } finally {controller.abort();jobs.delete(key)}
   })
   ipcMain.handle('attachment:remove',async(e,id:number,remotePath:string)=>{

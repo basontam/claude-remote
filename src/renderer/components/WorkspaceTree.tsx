@@ -1,5 +1,5 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react'
-import FileTypeIcon from './FileTypeIcon'
+import {FileEntryLabel} from './FileTypeIcon'
 import './WorkspaceTree.css'
 
 export interface TreeEntry{name:string;path:string;kind:'file'|'dir'|'unsupported'}
@@ -64,8 +64,8 @@ function Branch({path,level,actions,selected,select}:{path:string;level:number;a
             else if(ev.key==='ArrowLeft')next=items.slice(0,index).reverse().find(item=>Number(item.getAttribute('aria-level'))<level)
             if(next){ev.preventDefault();next.focus()}
           }}>
-          {dir?<svg aria-hidden="true" className="file-chevron" data-open={isOpen} viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>:<FileTypeIcon name={e.name} kind={e.kind}/>}
-          <span className="file-label">{e.name}</span>
+          <FileEntryLabel name={e.name} kind={e.kind}/>
+          {dir && <svg aria-hidden="true" className="file-chevron" data-open={isOpen} viewBox="0 0 16 16"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>}
         </button>{actions.download&&e.kind==='file'&&<button className="file-download" aria-label={'下载 '+e.name} disabled={actions.disabled} onClick={()=>actions.download!(e)}>下载到…</button>}</div>
         {dir&&isOpen&&<Branch path={e.path} level={level+1} actions={actions} selected={selected} select={select}/>}
       </div>})}

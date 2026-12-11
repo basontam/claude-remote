@@ -31,7 +31,8 @@ declare global {
         directory(id:number):Promise<FileDirectory|null>
         bindingRoot(id:number,target:RemoteBinding):Promise<void>
         revealDownload(id:number):Promise<void>
-        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'inspect'|'find'|'search'|'exists-batch',path:string,offset?:number,projectRoot?:string):Promise<any>
+        files(id:number,key:string,req:string,op:'list'|'preview'|'download'|'upload'|'inspect'|'find'|'search'|'exists-batch',path:string,offset?:number,projectRoot?:string):Promise<any>
+        createFolder(id:number,key:string,path:string,name:string,projectRoot?:string):Promise<void>
         cancel(req:string):Promise<void>
         onProgress(cb:(req:string,bytes:number,size:number)=>void):()=>void
         status(id:number): Promise<RemoteStatus | undefined>
