@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using ServerSync.Core.Platform;
 
 namespace ServerSync.Core.Bootstrap;
 
@@ -20,6 +21,7 @@ internal static class BootstrapTransfer
             CreateNoWindow = true,
             StandardErrorEncoding = Encoding.UTF8,
         };
+        foreach (var arg in MacSyncConnection.Options) info.ArgumentList.Add(arg);
         foreach (var arg in new[] { "-T", "-o", "BatchMode=yes", "-o", "Compression=no",
                      "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
                      "-o", "ServerAliveCountMax=3", "--", host, command })

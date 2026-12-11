@@ -7,9 +7,75 @@ import sys
 import uuid
 from pathlib import Path
 
+def open_project_directory(root):
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open("/", flags)
+    try:
+        for part in root.parts[1:]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def receive_files(target, stream):
+    header = stream.readline(512 * 1024)
+    if not header.endswith(b"\n"):
+        raise ValueError("上传清单过大或不完整")
+    entries = json.loads(header)
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 512:
+        raise ValueError("每次请选择 1 至 512 个文件")
+    names = set()
+    for entry in entries:
+        name, size = entry["name"], entry["size"]
+        if (not name or name != os.path.basename(name) or name in (".", "..") or
+                name in names or type(size) is not int or size < 0):
+            raise ValueError("上传文件名或大小无效")
+        names.add(name)
+        try:
+            os.stat(name, dir_fd=target, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise ValueError("目标目录已有同名文件或文件夹：" + name)
+    for entry in entries:
+        key = ".partial-" + uuid.uuid4().hex
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=target)
+        try:
+            remaining = entry["size"]
+            digest = hashlib.sha256()
+            with os.fdopen(fd, "wb") as out:
+                while remaining:
+                    chunk = stream.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        raise ValueError("上传中断")
+                    remaining -= len(chunk)
+                    digest.update(chunk)
+                    out.write(chunk)
+                if stream.read(32) != digest.digest():
+                    raise ValueError("上传内容校验失败：" + entry["name"])
+                out.flush()
+                os.fsync(out.fileno())
+            os.link(key, entry["name"], src_dir_fd=target, dst_dir_fd=target, follow_symlinks=False)
+            print(json.dumps({"saved": entry["name"]}), flush=True)
+        finally:
+            os.unlink(key, dir_fd=target)
+
+
 def main():
     spec = json.loads(base64.b64decode(sys.argv[1]))
     root = Path(spec["root"])
+    if spec.get("op") == "upload-files":
+        if not root.is_absolute() or root.resolve(strict=True) != root:
+            raise ValueError("上传目录无效")
+        target = open_project_directory(root)
+        try:
+            receive_files(target, sys.stdin.buffer)
+        finally:
+            os.close(target)
+        return
     name = spec["name"]
     if not root.is_absolute() or root.resolve(strict=True) != root or not name or name != os.path.basename(name) or name in (".",".."):
         raise ValueError("附件路径不安全")
@@ -37,15 +103,7 @@ def main():
     flags = os.O_DIRECTORY | os.O_NOFOLLOW
     direct = spec.get("op") == "upload-file"
     if direct:
-        target = os.open("/", flags)
-        try:
-            for part in root.parts[1:]:
-                child = os.open(part, flags, dir_fd=target)
-                os.close(target)
-                target = child
-        except OSError:
-            os.close(target)
-            raise
+        target = open_project_directory(root)
     else:
         with_dir = os.open(root, flags)
         try:

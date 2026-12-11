@@ -30,7 +30,7 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
         string? sshPath = null,
         CancellationToken ct = default,
         Func<string,string>? guardRemote = null,
-        Action<long>? reportBytes = null)
+        Action<long>? reportBytes = null, string? stagedRoot = null)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(changes);
@@ -43,7 +43,7 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
         foreach (var change in selectedChanges.Where(c =>
                      c.RequiresTargetReset && c.Kind == ChangeKind.Modify && !c.IsExcluded))
         {
-            await ReplaceTargetAsync(workspace, change, batch, store, sshPath, ct, guardRemote, reportBytes).ConfigureAwait(false);
+            await ReplaceTargetAsync(workspace, change, batch, store, sshPath, ct, guardRemote, reportBytes, stagedRoot).ConfigureAwait(false);
             applied++;
         }
         ct.ThrowIfCancellationRequested();
@@ -108,12 +108,12 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
     }
 
     private async Task ReplaceTargetAsync(Workspace ws, FileChange change, string batch,
-        StateStore store, string? sshPath, CancellationToken ct, Func<string,string>? guardRemote, Action<long>? reportBytes)
+        StateStore store, string? sshPath, CancellationToken ct, Func<string,string>? guardRemote, Action<long>? reportBytes, string? stagedRoot)
     {
         var path = ValidateRelativePath(ws, change.Path);
         if (change.IsDir)
             throw new IOException($"目录类型冲突不能自动覆盖，请重新扫描并检查：{path}");
-        var scp = ToolLocator.FindScp() ?? throw new IOException("未找到 scp，无法安全替换文件");
+
         var ssh = sshPath ?? ToolLocator.FindSsh() ?? throw new IOException("未找到 ssh");
         var trashPath = TrashRelativePath(batch, path);
         var local = LocalFullPath(ws, path);
@@ -132,6 +132,7 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
         async Task Copy(string stage,bool upload)
         {
             using var poll = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var scp=ToolLocator.FindScp() ?? throw new IOException("未找到 scp，无法安全替换文件");
             var copying = _runner.RunAsync(scp,args,TimeSpan.FromHours(2),ct:ct);
             var monitor = reportBytes!=null && change.SourceBytes>=1024*1024 ? Sample() : Task.CompletedTask;
             try
@@ -176,13 +177,16 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
         if (change.Flow == ChangeFlow.RemoteToLocal)
         {
             // 暂存与目标处于同一文件系统，目标始终存在；下载失败不触碰目标。
-            var stage = LocalFullPath(ws, $".serversync-trash/staging-{token}/payload");
+            var stage = stagedRoot!=null ? Path.Combine(stagedRoot,path) : LocalFullPath(ws, $".serversync-trash/staging-{token}/payload");
             PrepareLocalTrash(ws);
-            Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
+            if(stagedRoot==null)Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
             try
             {
-                args.Add($"{SshTarget(ws)}:{remote}"); args.Add(stage);
-                await Copy(stage,false).ConfigureAwait(false);
+                if(stagedRoot==null)
+                {
+                    args.Add($"{SshTarget(ws)}:{remote}"); args.Add(stage);
+                    await Copy(stage,false).ConfigureAwait(false);
+                }
                 ct.ThrowIfCancellationRequested();
                 Directory.CreateDirectory(Path.GetDirectoryName(local)!);
                 CheckLocal(stage,path,ws.LocalPath,change.ExpectedSource);
@@ -199,19 +203,22 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
                 }
                 else File.Move(stage, local);
             }
-            finally { if (File.Exists(stage)) File.Delete(stage); }
+            finally { if (stagedRoot==null && File.Exists(stage)) File.Delete(stage); }
         }
         else
         {
-            var stage = WinPath.ToRemote(ws.RemotePath, $".serversync-trash/staging-{token}/payload");
+            var stage = stagedRoot!=null ? WinPath.ToRemote(stagedRoot,path) : WinPath.ToRemote(ws.RemotePath, $".serversync-trash/staging-{token}/payload");
             var backup = WinPath.ToRemote(ws.RemotePath, trashPath);
             var q = RemoteScanner.ShellQuote;
-            await RunRemote(PrepareRemoteTrash(ws)+$"mkdir -p -- {q(stage[..stage.LastIndexOf('/')])}");
-            args.Add(local); args.Add($"{SshTarget(ws)}:{stage}");
-            await Copy(stage,true).ConfigureAwait(false);
+            if(stagedRoot==null)
+            {
+                await RunRemote(PrepareRemoteTrash(ws)+$"mkdir -p -- {q(stage[..stage.LastIndexOf('/')])}");
+                args.Add(local); args.Add($"{SshTarget(ws)}:{stage}");
+                await Copy(stage,true).ConfigureAwait(false);
+            }
             ct.ThrowIfCancellationRequested();
             // 备份用复制，随后同文件系统 rename；目标没有缺失窗口。
-            await RunRemote("set -e; " + RemoteCheck(ws.RemotePath,stage,path,change.ExpectedSource) + RemoteCheck(ws.RemotePath,remote,path,change.ExpectedTarget) +
+            await RunRemote("set -e; " + (stagedRoot!=null?PrepareRemoteTrash(ws):"") + RemoteCheck(ws.RemotePath,stage,path,change.ExpectedSource) + RemoteCheck(ws.RemotePath,remote,path,change.ExpectedTarget) +
                 $"test ! -d {q(remote)}; mkdir -p -- {q(remote[..remote.LastIndexOf('/')])}; " +
                 (ws.Options.UseTrash ? $"if [ -f {q(remote)} ]; then mkdir -p -- {q(backup[..backup.LastIndexOf('/')])}; cp -p -- {q(remote)} {q(backup)}; fi; " : "") +
                 $"mv -f -- {q(stage)} {q(remote)}");

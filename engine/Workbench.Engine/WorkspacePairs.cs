@@ -44,6 +44,40 @@ internal sealed class WorkspacePairs : IDisposable
         cmd.ExecuteNonQuery();
     }
 
+    // Only empty-target downloads use this short-lived confirmation. Publication still
+    // verifies the source and staging tree against it and refuses a newly occupied target.
+    public void RememberDownloadPreview(Guid id,string token,byte[] snapshot)
+    {
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="""
+            CREATE TABLE IF NOT EXISTS workbench_download_previews (
+                id TEXT PRIMARY KEY, token TEXT NOT NULL, snapshot BLOB NOT NULL, created INTEGER NOT NULL
+            );
+            DELETE FROM workbench_download_previews WHERE created < unixepoch()-3600;
+            INSERT OR REPLACE INTO workbench_download_previews VALUES($id,$token,$snapshot,unixepoch());
+            DELETE FROM workbench_download_previews WHERE rowid NOT IN
+                (SELECT rowid FROM workbench_download_previews ORDER BY rowid DESC LIMIT 4);
+            """;
+        cmd.Parameters.AddWithValue("$id",id.ToString());
+        cmd.Parameters.AddWithValue("$token",token);
+        cmd.Parameters.AddWithValue("$snapshot",snapshot);
+        cmd.ExecuteNonQuery();
+    }
+
+    public byte[]? TakeDownloadPreview(Guid id,string token)
+    {
+        using var cmd=db.CreateCommand();
+        cmd.CommandText="SELECT 1 FROM sqlite_master WHERE type='table' AND name='workbench_download_previews'";
+        if(cmd.ExecuteScalar()==null)return null;
+        cmd.CommandText="""
+            DELETE FROM workbench_download_previews WHERE id=$id AND token=$token AND created>=unixepoch()-3600
+            RETURNING snapshot;
+            """;
+        cmd.Parameters.AddWithValue("$id",id.ToString());
+        cmd.Parameters.AddWithValue("$token",token);
+        return cmd.ExecuteScalar() as byte[];
+    }
+
     public PairState[] All()
     {
         using var cmd = db.CreateCommand();

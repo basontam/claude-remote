@@ -10,6 +10,7 @@ xcrun swiftc -target arm64-apple-macos26.0 -O -emit-library macos/Glass.swift .b
   -Xlinker -undefined -Xlinker dynamic_lookup -o dist/macos/glass.node
 xcrun swiftc -target arm64-apple-macos26.0 -O macos/UpdateHelper.swift -o dist/macos/update-helper
 "$dotnet" publish engine/Workbench.Engine -r osx-arm64 -c Release --self-contained true -o dist/engine --nologo
+xcrun swiftc -target arm64-apple-macos26.0 -O -whole-module-optimization macos/ServerSync/*.swift -o dist/engine/serversync-native
 archive=mutagen_darwin_arm64_v0.18.1.tar.gz
 if [[ ! -f ".build/vendor/$archive" ]]; then
   curl -fLSs --retry 3 "https://github.com/mutagen-io/mutagen/releases/download/v0.18.1/$archive" -o ".build/vendor/$archive.part"

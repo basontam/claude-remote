@@ -18,6 +18,14 @@ public sealed partial class BootstrapService
             long Size = 0, string Hash = "", string Stage = "", string StageIdentity = "", bool Retired = false);
 
         public string Folder { get; } = Path.Combine(Path.GetFullPath(database) + ".bootstrap", $"{ws.Id:N}-{(upload ? "upload" : "download")}");
+        public string RetryStored => Path.Combine(Folder, "retry-stored");
+        public void PreferStoredOnRetry()
+        {
+            CheckPaths();
+            Directory.CreateDirectory(Folder);
+            using var marker = File.Open(RetryStored, FileMode.OpenOrCreate, FileAccess.Write);
+        }
+
         public string Archive => Path.Combine(Folder, "archive.tar.gz");
         public string ManifestList => Path.Combine(Folder, "entries.nul");
         private string State => Path.Combine(Folder, "archive.json");
@@ -50,6 +58,7 @@ public sealed partial class BootstrapService
         public void Clear()
         {
             CheckPaths();
+            File.Delete(RetryStored);
             File.Delete(Archive);
             File.Delete(ManifestList);
             File.Delete(State + ".new");
@@ -60,7 +69,7 @@ public sealed partial class BootstrapService
 
         private void CheckPaths()
         {
-            foreach (var path in new[] { Path.GetDirectoryName(Folder)!, Folder, State, State + ".new", Archive, ManifestList })
+            foreach (var path in new[] { Path.GetDirectoryName(Folder)!, Folder, State, State + ".new", Archive, ManifestList, RetryStored })
             {
                 try
                 {
@@ -113,7 +122,7 @@ public sealed partial class BootstrapService
         return Convert.ToHexString(digest.GetHashAndReset());
     }
 
-    private static string StageCommand(Workspace ws, string stage, string operation, string identity) =>
+    internal static string StageCommand(Workspace ws, string stage, string operation, string identity) =>
         PythonCommand(RemoteStage, ws.RemotePath, stage, operation, identity,
             JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)));
 
@@ -162,6 +171,11 @@ public sealed partial class BootstrapService
             {
                 warnings.Add($"远端首包暂存目录清理未完成，已保留恢复记录：{ws.RemotePath}/{state.Stage}（{ex.Message}）");
             }
+        }
+        if (state.Source=="rsync-stage")
+        {
+            if(state.Stage.Length==0)cache.Clear();
+            return;
         }
         if (!state.Retired) return;
         try

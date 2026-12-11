@@ -124,6 +124,7 @@ function RemoteDirectory({
       if (active.current === req) {
         setProgress('')
         setErr(remoteFileError(e))
+        if (mode === 'upload') reload(n => n + 1)
         if (mode === 'preview') setFailedPreview(name)
       }
     } finally {

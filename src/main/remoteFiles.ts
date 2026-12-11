@@ -1,11 +1,11 @@
 import { app, BrowserWindow, dialog, shell, ipcMain } from 'electron'
 import { execFile, spawn } from 'child_process'
 import {textHashPolicy} from './workbench'
-import {sendWorkspaceFile} from './attachments'
+import {uploadFolderFiles} from './folderUpload'
 import { localDigest } from './deliveryVerification'
 import { posix } from 'path'
 import { randomUUID } from 'crypto'
-import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs'
+import { createWriteStream, existsSync, rmSync } from 'fs'
 import { lstat, mkdir, mkdtemp, rename, rm, link, writeFile } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import { homedir } from 'os'
@@ -303,14 +303,12 @@ export function setupRemoteFiles(
         const root = writableDirectory(c, path)
         const win = BrowserWindow.fromWebContents(e.sender)
         if (!win) throw Error('文件选择窗口不可用')
-        const choice = await dialog.showOpenDialog(win, {title:'选择要上传的文件',properties:['openFile','dontAddToRecent']})
+        const choice = await dialog.showOpenDialog(win, {title:'选择要上传的文件',properties:['openFile','multiSelections','dontAddToRecent']})
         if (choice.canceled || !choice.filePaths[0]) return null
         signal.throwIfAborted()
-        const file = choice.filePaths[0], name = basename(file), info = await lstat(file)
-        if (!info.isFile()) throw Error('请选择普通文件')
-        const progress = (sent:number) => { if (!e.sender.isDestroyed()) e.sender.send('remote:progress',req,sent,info.size) }
-        progress(0)
-        return await sendWorkspaceFile(c.target,{op:'upload-file',root,name,size:info.size},createReadStream(file),signal,progress)
+        return await uploadFolderFiles(c.target, root, choice.filePaths, signal, (sent, total) => {
+          if (!e.sender.isDestroyed()) e.sender.send('remote:progress', req, sent, total)
+        })
       }
       if (op === 'search') {
         if (typeof path !== 'string' || path.length > 256 || path.includes('..') || /[\\\x00-\x1f]/.test(path)) {

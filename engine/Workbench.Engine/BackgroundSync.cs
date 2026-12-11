@@ -247,7 +247,7 @@ internal static partial class Program
                 if(fresh.Token!=plan.Token)throw new IOException("传输前文件已变化，将在下次检查时重试");
                 SyncAccessGuard.EnsureLocalAccess(ws,selected);
                 await ApplyFiles(ws,selected,fresh,store,ct,item=>pairs.RecordApplied(ws.Id,state,baseline,item),lease.Guard,
-                    item=>{pairs.RecordDeleteIntent(ws.Id,item);intents[item.Path]=item.Flow;});
+                    item=>{pairs.RecordDeleteIntent(ws.Id,item);intents[item.Path]=item.Flow;},automaticDownload:state.Mode=="download");
                 plan=await Inspect(ws,ChangeFlow.RemoteToLocal,ct);
             }
             gitIssue=GitIssue(plan);

@@ -88,6 +88,9 @@ internal static partial class Program
                 ws.RemotePath = ws.RemotePath.TrimEnd('/');
                 if (ws.LocalPath == Path.GetPathRoot(ws.LocalPath) || ws.RemotePath.Length == 0)
                     throw new ArgumentException("请选择项目目录");
+                if(OperatingSystem.IsMacOS())
+                    ws.ExcludeRules.AddRange([".build",".serversync-recovery",".serversync-incoming-*",".env",".env.*","*.pem","*.key","id_rsa","id_ed25519","*.p12","*.pfx"]);
+                await using var connection = MacSyncConnection.Begin(host);
                 using var pairs = new WorkspacePairs(Field("database"));
                 using var pairLock = await pairs.Lock(ws.Id,ct);
                 var (saved,baseline) = pairs.Read(ws.Id);
@@ -95,7 +98,20 @@ internal static partial class Program
                 var flow = Field("direction") == "upload" ? ChangeFlow.LocalToRemote : ChangeFlow.RemoteToLocal;
                 if (op=="preview")
                 {
-                    var plan=await Inspect(ws,flow,ct,baseline);
+                    // Show the native dry-run while the content-based confirmation token is computed.
+                    var inspecting=Inspect(ws,flow,ct,baseline);
+                    var estimate=ReportNativeEstimate(ws,flow,ct);
+                    await Task.WhenAll(inspecting,estimate);
+                    var plan=await inspecting;
+                    if(await estimate is {} nativeError && (!plan.Bootstrap || plan.BothRootsExist))
+                        throw new IOException(nativeError);
+                    if(OperatingSystem.IsMacOS() && flow==ChangeFlow.RemoteToLocal && baseline==null &&
+                        plan.Bootstrap && plan.BlockedReason==null && plan.Changes.Count is >0 and <=8000 &&
+                        !plan.Git.Remote.IsRepository && plan.Changes.All(change=>change.Kind==ChangeKind.Add))
+                    {
+                        var encoded=JsonSerializer.SerializeToUtf8Bytes(new FirstDownloadPreview(plan,plan.Remote),Json);
+                        if(encoded.Length<=4*1024*1024)pairs.RememberDownloadPreview(ws.Id,plan.Token,encoded);
+                    }
                     result=plan.Bootstrap ? plan with { SourceCounts=await CountSource(ws,flow,ct) } : plan;
                 }
                 else if (op=="tick")
@@ -130,7 +146,11 @@ internal static partial class Program
                     var warnings = new List<string>();
                     try
                     {
-                        var before=await Inspect(ws,flow,commitToken,baseline);
+                        var cached=OperatingSystem.IsMacOS() && flow==ChangeFlow.RemoteToLocal && baseline==null
+                            ? pairs.TakeDownloadPreview(ws.Id,Field("token")) : null;
+                        var first=cached==null?null:JsonSerializer.Deserialize<FirstDownloadPreview>(cached,Json);
+                        var before=first==null?await Inspect(ws,flow,commitToken,baseline):
+                            first.Plan with {Remote=first.Source};
                         if (before.Token!=Field("token")) throw new IOException("文件已变化，请重新预览");
                         if (before.BlockedReason!=null) throw new IOException(before.BlockedReason);
                         if (before.SkippedSymlinks.Length > 0)
@@ -167,7 +187,7 @@ internal static partial class Program
                         result = new {transferred=transferredFiles.Length,
                             transferredBytes=applied.Package?.TransferredBytes ?? transferredFiles.Sum(c=>target[c.Path].Size),
                             archiveBytes=applied.Package?.ArchiveBytes, reusedBytes=applied.Package?.ReusedBytes, warnings=warnings.Distinct().ToArray(),
-                            byteBasis=applied.Package!=null?"archive":"files",
+                            byteBasis=applied.Package?.ArchiveBytes!=null?"archive":"files",
                             bytes=before.Changes.Where(c=>!c.IsDir && c.Kind!=ChangeKind.Delete).Sum(c=>c.SourceBytes),
                             differences=after.Changes.Count, gitHead=after.Git.Local.Head};
                     }
@@ -190,6 +210,24 @@ internal static partial class Program
         catch (OperationCanceledException) { Send("error", "操作已取消，请重新预览以核对两端"); return 1; }
         catch (Exception e) { Send("error", e.Message); return 1; }
     }
+
+    static async Task<string?> ReportNativeEstimate(Workspace ws,ChangeFlow flow,CancellationToken ct)
+    {
+        if(!OperatingSystem.IsMacOS() || !Directory.Exists(ws.LocalPath))return null;
+        try
+        {
+            var preview=await MacRsyncStage.Native(ws,"preview",flow==ChangeFlow.LocalToRemote,ct);
+            Send("progress",new {message=$"ServerSync 预览 {preview.GetProperty("items").GetInt32()} 项，正在复核文件内容"});
+        }
+        catch(IOException error) when(!ct.IsCancellationRequested)
+        {
+            // rsync dry-run may not list a not-yet-created target. Only that case can proceed.
+            return error.Message;
+        }
+        return null;
+    }
+
+    sealed record FirstDownloadPreview(Preview Plan,Dictionary<string,Entry> Source);
 
     sealed record GitAlignment(bool HeadAligned,string[] LocalOnlyRefs,string[] RemoteOnlyRefs,string[] ChangedRefs);
 
@@ -223,16 +261,11 @@ internal static partial class Program
             throw new IOException("远端同步目录不存在或已移动，请核对目录绑定");
         if (!local.RootExists && (baseline!=null || upload))
             throw new IOException("本地同步目录不存在或已移动，请核对目录绑定");
-        var history = new GitHistoryBridge();
-        var git = await history.InspectAsync(ws,ct);
-        if (git.Local.Error != null || git.Remote.Error != null) throw new IOException(git.Local.Error ?? git.Remote.Error);
-        var localRefs=git.Local.IsRepository?await history.ReadRefs(ws,false,ct):new(StringComparer.Ordinal);
-        var remoteRefs=git.Remote.IsRepository?await history.ReadRefs(ws,true,ct):new(StringComparer.Ordinal);
-        foreach (var (entries, isLocal) in new[] { (local.Entries,true), (remote.Entries,false) })
+        async Task HashTree(Dictionary<string,Entry> entries,bool isLocal)
         {
             // 大小和改时可以同时被保留；后台判向与手动令牌都以当轮重读的内容为准。
             var keys = entries.Values.Where(e => !e.IsDir && !e.IsSymlink && e.Hash==null).Select(e => e.Path).ToList();
-            var hashes = isLocal ? LocalScanner.HashEntries(ws.LocalPath, entries, keys, ct) :
+            var hashes = isLocal ? await Task.Run(()=>LocalScanner.HashEntries(ws.LocalPath,entries,keys,ct),ct) :
                 await scanner.HashAsync(ws.SshHost, ws.RemotePath, keys, ct:ct,useManifest:true);
             if (hashes.FailedPaths.Count != 0 || hashes.HashedCount != keys.Count)
                 throw new IOException("内容校验未完成，请关闭占用文件并检查访问权限：" + string.Join("、",hashes.FailedPaths.Take(8)));
@@ -240,6 +273,13 @@ internal static partial class Program
             if(entries.Values.Any(e=>!e.IsDir && !e.IsSymlink && e.Hash is not {Length:32}))
                 throw new IOException("工作树缺少 SHA-256 校验结果，请重试扫描");
         }
+        var history = new GitHistoryBridge();
+        var gitProbe=history.InspectAsync(ws,ct);
+        await Task.WhenAll(gitProbe,HashTree(local.Entries,true),HashTree(remote.Entries,false));
+        var git=await gitProbe;
+        if (git.Local.Error != null || git.Remote.Error != null) throw new IOException(git.Local.Error ?? git.Remote.Error);
+        var localRefs=git.Local.IsRepository?await history.ReadRefs(ws,false,ct):new(StringComparer.Ordinal);
+        var remoteRefs=git.Remote.IsRepository?await history.ReadRefs(ws,true,ct):new(StringComparer.Ordinal);
         var source = upload ? local.Entries : remote.Entries;
         var target = upload ? remote.Entries : local.Entries;
         // 仅当同一路径在一端是符号链接、另一端是常规文件或目录时才阻断；
@@ -394,7 +434,7 @@ internal static partial class Program
         SyncAccessGuard.EnsureLocalAccess(ws, plan.Changes);
         if (plan.Bootstrap && (plan.Changes.Count > 0 || (upload ? plan.Git.Local : plan.Git.Remote).IsRepository))
         {
-            ws.Options.UseScpDownload = true;
+            ws.Options.UseScpDownload = !OperatingSystem.IsMacOS();
             var result = await pack.PublishToEmptyTargetAsync(ws,upload,database,upload ? plan.Local : plan.Remote,
                 upload ? plan.Git.Local : plan.Git.Remote,plan.SourceRefs,new Reporter(),guardRemote,warnings,ct);
             return (result,plan.Changes);
@@ -422,12 +462,15 @@ internal static partial class Program
     }
 
     static async Task ApplyFiles(Workspace ws,IReadOnlyList<FileChange> changes,Preview scanned,StateStore store,CancellationToken ct,
-        Action<FileChange>? applied=null,Func<string,string>? guardRemote=null,Action<FileChange>? beforeDelete=null)
+        Action<FileChange>? applied=null,Func<string,string>? guardRemote=null,Action<FileChange>? beforeDelete=null,bool automaticDownload=false)
     {
         var exec = new SyncDeletionExecutor();
         var operation = Guid.NewGuid();
         int count = 0;
         long bytes=0,totalBytes=changes.Where(c=>!c.IsDir && c.Kind!=ChangeKind.Delete).Sum(c=>c.SourceBytes);
+        void RsyncProgress(string message,long completedBytes,long total)=>Send("progress",new { phase="Transferring", message, completedBytes, totalBytes=total });
+        await using var downloads=await MacRsyncStage.PrepareAsync(ws,false,changes,guardRemote!,RsyncProgress,ct,automaticDownload);
+        await using var uploads=await MacRsyncStage.PrepareAsync(ws,true,changes,guardRemote!,RsyncProgress,ct);
         foreach (var change in ExecutionOrder.Sort(changes))
         {
             ct.ThrowIfCancellationRequested();
@@ -436,7 +479,7 @@ internal static partial class Program
                 ExpectedTarget=Stamp((upload?scanned.Remote:scanned.Local).GetValueOrDefault(change.Path))??"missing"};
             if (WinPath.Validate(item.Path) != null || item.Path.StartsWith('/') || item.Path.Split('/').Contains(".."))
                 throw new IOException("无法安全映射路径：" + item.Path);
-            Send("progress",new { phase="Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
+            Send("progress",new { phase=OperatingSystem.IsMacOS()?"Committing":"Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
             if (item.Kind == ChangeKind.Delete)
             {
                 await VerifyDeleteSource(ws,item,guardRemote,ct);
@@ -457,10 +500,10 @@ internal static partial class Program
                 else Directory.CreateDirectory(WinPath.ToLocal(ws.LocalPath,item.Path));
             }
             else await exec.ApplyAsync(ws,operation,[item with { Kind=ChangeKind.Modify, RequiresTargetReset=true }],store,ct:ct,guardRemote:guardRemote,
-                reportBytes:part=>Send("progress",new {phase="Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes+part,totalBytes}));
+                stagedRoot:(upload?uploads:downloads)?.Root, reportBytes:part=>Send("progress",new {phase="Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes+part,totalBytes}));
             applied?.Invoke(item);
             if(!item.IsDir && item.Kind!=ChangeKind.Delete)bytes+=item.SourceBytes;
-            Send("progress",new { phase="Transferring",message=item.Path,completedItems=++count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
+            Send("progress",new { phase=OperatingSystem.IsMacOS()?"Committing":"Transferring",message=item.Path,completedItems=++count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
         }
     }
 

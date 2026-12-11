@@ -77,6 +77,8 @@ public sealed class ProcessRunner
             StandardErrorEncoding = Encoding.UTF8,
         };
 
+        if (OperatingSystem.IsMacOS() && Path.GetFileName(executable) is ("ssh" or "scp"))
+            foreach (var option in MacSyncConnection.Options) psi.ArgumentList.Add(option);
         foreach (var a in arguments)
         {
             psi.ArgumentList.Add(a);

@@ -6,7 +6,7 @@
 
 ## 源码与构建
 
-会话界面使用 React 和 xterm，文件同步由 .NET 引擎执行。macOS 外观层通过 Swift 调用 AppKit 的 `NSGlassEffectView`。
+会话界面使用 React 和 xterm。Mac 版将 ServerSync 的 Swift 服务编译为应用内的 `engine/serversync-native`，用于同步预览、手动上传下载及后台下载。工作区引擎管理目录锁、确认清单、Git 历史和双向冲突基线。用户无需另外安装或启动 ServerSync。macOS 外观层通过 Swift 调用 AppKit 的 `NSGlassEffectView`。
 
 构建环境需要 macOS 26、Xcode 26、带开发头文件的 Node.js 22.12+ 和 .NET 8 SDK。在仓库根目录执行以下命令。
 

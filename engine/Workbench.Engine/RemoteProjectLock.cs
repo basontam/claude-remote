@@ -78,6 +78,7 @@ internal sealed class RemoteProjectLock : IAsyncDisposable
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
         };
+        foreach (var arg in MacSyncConnection.Options) start.ArgumentList.Add(arg);
         foreach (var arg in new[]{"-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5",
                      "-o", "ServerAliveCountMax=2", "--", ws.SshHost, Command("hold")})
             start.ArgumentList.Add(arg);

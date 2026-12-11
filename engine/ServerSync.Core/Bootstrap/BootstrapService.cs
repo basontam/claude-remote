@@ -48,7 +48,7 @@ public sealed record BootstrapProgress(
     {
         BootstrapPhase.Probing => 0.02,
         BootstrapPhase.Packing => 0.05 + 0.10 * Frac(CompletedItems, TotalItems),
-        BootstrapPhase.Transferring => 0.15 + 0.60 * Frac(CompletedBytes, TotalBytes),
+        BootstrapPhase.Transferring => 0.15 + 0.60 * (TotalBytes > 0 ? Frac(CompletedBytes, TotalBytes) : Frac(CompletedItems, TotalItems)),
         BootstrapPhase.Extracting => 0.75 + 0.20 * Frac(CompletedItems, TotalItems),
         BootstrapPhase.Restoring => 0.95,
         BootstrapPhase.Verifying => 0.97,
@@ -119,7 +119,9 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
         var target = upload ? ws.RemotePath : ws.LocalPath;
         var stage = upload ? target.TrimEnd('/') + "/" + stageName : Path.Combine(target, stageName);
         var source = upload ? ws.LocalPath : ws.RemotePath;
-        using var log = new BootstrapDiagnostics(ws.SshHost,ws.RemotePath,ws.LocalPath,ws.Options.DownloadBeforeExtract,progress,
+        var cache = new FirstPackageCache(ws, upload, database);
+        var streamDownload = OperatingSystem.IsMacOS() && !upload && cache.Load() == null;
+        using var log = new BootstrapDiagnostics(ws.SshHost,ws.RemotePath,ws.LocalPath,!streamDownload && ws.Options.DownloadBeforeExtract,progress,
             Path.GetFullPath(database) + ".bootstrap-logs", upload);
         progress=log;
         var held = new Stack<SafeFileHandle>();
@@ -127,7 +129,6 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
         string identity = "";
         bool created = false;
         bool recordedStage = false;
-        var cache = new FirstPackageCache(ws, upload, database);
         string Command(string operation) => StageCommand(ws, stageName, operation, identity);
         Task<string> Remote(string command,CancellationToken token) =>
             FirstPackageRemoteAsync(ssh, ws, guardRemote(command), TimeSpan.FromMinutes(10), token);
@@ -153,14 +154,57 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             BootstrapPublication transfer;
             var format = ArchiveFormat.TarGz;
             RemoteCapabilities? caps = null;
-            if (!upload)
+            if (!upload && !streamDownload && !OperatingSystem.IsMacOS())
             {
                 caps = await new RemoteScanner(_runner).ProbeAsync(ws.SshHost,source,ct:ct).ConfigureAwait(false);
                 format = caps.ChooseFormat(ws.Options.FirstSyncFormat);
                 if (format is ArchiveFormat.Zip or ArchiveFormat.SevenZip && !caps.HasRoomForArchive(preview.Values.Sum(e=>e.Size)))
                     format=ArchiveFormat.TarGz;
             }
-            if (upload || (format == ArchiveFormat.TarGz && ws.Options.DownloadBeforeExtract))
+            if (streamDownload)
+            {
+                RequireSpace(new DriveInfo(LocalVolume(stage)).AvailableFreeSpace,
+                    FirstPackageSpace(preview.Values.Sum(e=>e.Size),preview.Count), "本地首包暂存磁盘");
+                try
+                {
+                    if(File.Exists(cache.RetryStored))
+                    {
+                        var snapshot=await ReadVerifiedTree(ws,source,true,ws.ExcludeRules,ct,skipSymlinks:true);
+                        var size=snapshot.Values.Sum(e=>e.Size);
+                        await MacRsyncStage.TransferAsync(ws,false,stage,snapshot.Keys.ToArray(),size,
+                            (message,done,total)=>Report(progress,BootstrapPhase.Transferring,message,done,total),ct);
+                        transfer=new(size);
+                    }
+                    else
+                    {
+                        Report(progress,BootstrapPhase.Transferring,"ServerSync 正在流式下载并解包…");
+                        await MacRsyncStage.Native(ws,"archive",false,ct,stage,progress:row=>{
+                            if(row.TryGetProperty("entries",out var value))
+                                Report(progress,BootstrapPhase.Transferring,"ServerSync 正在解包 "+row.GetProperty("file").GetString(),
+                                    completedItems:value.GetInt32(),totalItems:sourceGit.IsRepository ? 0 : preview.Count);
+                        });
+                        transfer=new(preview.Values.Where(e=>!e.IsDir).Sum(e=>e.Size));
+                    }
+                }
+                catch
+                {
+                    cache.PreferStoredOnRetry();
+                    throw;
+                }
+            }
+            else if (OperatingSystem.IsMacOS() && upload && cache.Load()==null)
+            {
+                var snapshot=await ReadVerifiedTree(ws,source,false,ws.ExcludeRules,ct,skipSymlinks:true);
+                var journal=new FirstPackageCache.Journal(Guid.NewGuid().ToString("N"),"rsync-stage",DateTimeOffset.UtcNow,true,Stage:stageName);
+                cache.Save(journal);
+                recordedStage=true;
+                identity=await Remote(Command("prepare"),ct);
+                cache.Save(journal with {StageIdentity=identity});
+                await MacRsyncStage.TransferAsync(ws,true,stage,snapshot.Keys.ToArray(),snapshot.Values.Sum(e=>e.Size),
+                    (message,done,total)=>Report(progress,BootstrapPhase.Transferring,message,done,total),ct,identity);
+                transfer=new(snapshot.Values.Sum(e=>e.Size));
+            }
+            else if (upload || (format == ArchiveFormat.TarGz && ws.Options.DownloadBeforeExtract))
             {
                 var tar = ToolLocator.FindTar() ?? throw new IOException("未找到本地 tar");
                 Report(progress, BootstrapPhase.Probing, "核对工作树及 Git 元数据，检查归档缓存…");
@@ -209,10 +253,12 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             }
 
             Report(progress,BootstrapPhase.Verifying,"核对暂存内容、来源和已确认的清单…");
-            var staged = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,stage,upload,null,ct,skipSymlinks:false),
-                BootstrapPhase.Verifying, "复核暂存内容", progress, ct).ConfigureAwait(false);
-            var current = await RunFirstPackageStageAsync(ReadVerifiedTree(ws,source,!upload,ws.ExcludeRules,ct,skipSymlinks:true),
-                BootstrapPhase.Verifying, "复核来源内容", progress, ct).ConfigureAwait(false);
+            var stagedRead=ReadVerifiedTree(ws,stage,upload,null,ct,skipSymlinks:false);
+            var sourceRead=ReadVerifiedTree(ws,source,!upload,ws.ExcludeRules,ct,skipSymlinks:true);
+            await RunFirstPackageStageAsync(Task.WhenAll(stagedRead,sourceRead),
+                BootstrapPhase.Verifying, "复核暂存内容及来源", progress, ct).ConfigureAwait(false);
+            var staged=await stagedRead;
+            var current=await sourceRead;
             var gitNameComparer = upload ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var worktree = current.Where(p=>!p.Key.Split('/').Contains(".git",gitNameComparer)).ToDictionary(StringComparer.Ordinal);
             VerifyEmptyTargetTree(preview,worktree,compareTimes:true);
@@ -392,7 +438,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             empty()
         if op=='check': sys.exit()
-        if op=='prepare': os.mkdir(name,0o700,dir_fd=fd)
+        if op in ('prepare','prepare-incremental'): os.mkdir(name,0o700,dir_fd=fd)
         try: stage=os.open(name,flags,dir_fd=fd)
         except FileNotFoundError:
             if op=='clean': sys.exit()
@@ -402,7 +448,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             raise ValueError('首包暂存目录不是当前用户的私有目录')
         fcntl.flock(stage,fcntl.LOCK_EX|fcntl.LOCK_NB)
         key=f'{st.st_dev}:{st.st_ino}'
-        if op=='prepare': print(key)
+        if op in ('prepare','prepare-incremental'): print(key)
         elif op=='clean' and not identity:
             if not os.path.samestat(st,os.stat(name,dir_fd=fd,follow_symlinks=False)):
                 raise ValueError('首包暂存目录身份已变化')
@@ -628,14 +674,14 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
 
     /// <summary>tar.gz：ssh 打包流式输出 → 本地 tar 边下边解，一次 IO。</summary>
     private async Task<long> PullTarGzAsync(
-        Workspace ws, string tmp, IProgress<BootstrapProgress>? progress, CancellationToken ct)
+        Workspace ws, string tmp, IProgress<BootstrapProgress>? progress, CancellationToken ct, string? streamingCommand = null)
     {
-        Report(progress, BootstrapPhase.Packing, "远端打包中（有 pigz 时使用双线程压缩）…");
+        Report(progress, BootstrapPhase.Packing, streamingCommand == null ? "远端打包中…" : "SSH 流式下载：远端压缩并在本地暂存目录解包…");
 
         var ssh = ToolLocator.FindSsh() ?? throw new BootstrapException("NO_SSH", "未找到 ssh.exe");
         var tar = ToolLocator.FindTar() ?? throw new BootstrapException("NO_TAR", "未找到本地 tar.exe");
 
-        var sshPsi = BootstrapTransfer.SshStartInfo(ssh, ws.SshHost, BuildStreamingTarCommand(ws));
+        var sshPsi = BootstrapTransfer.SshStartInfo(ssh, ws.SshHost, streamingCommand ?? BuildStreamingTarCommand(ws));
 
         // tar.gz 流式无确定总量 → OverallFraction 停在传输段起点（契约行为）
         Report(progress, BootstrapPhase.Transferring, "流式传输中（边下边解）…");
