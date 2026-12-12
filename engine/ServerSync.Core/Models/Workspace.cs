@@ -183,7 +183,7 @@ public sealed class Workspace
 
     public static readonly string[] DefaultExcludes =
     [
-        "node_modules", "dist", "build", ".next", ".turbo", ".cache",
+        "node_modules", "dist", "build", ".build", ".next", ".turbo", ".cache",
         ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
         "Thumbs.db", "desktop.ini", ".DS_Store", "*.pyc",
     ];
@@ -239,6 +239,8 @@ public sealed class Workspace
         ".serversync-trash",
         ".serversync-tmp-*",
         ".serversync-manifest.jsonl",
+        ".serversync-incoming-*",
+        ".serversync-recovery",
     ];
 }
 

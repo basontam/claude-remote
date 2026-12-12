@@ -25,14 +25,16 @@ python -m unittest discover -s tests -p "*_test.py"
 ### 3. 构建并打包 Windows 分发包
 
 ```powershell
-# 完整分发链（构建 .NET 8 引擎 + 准备 Mutagen + 构建 Electron + 打包 NSIS 安装包）
+# 完整分发链（构建 .NET 8 引擎 + 准备 Mutagen 和 rsync + 构建 Electron + 打包 NSIS 安装包）
 npm run package:installer
 
 # 如需同时生成单文件便携版
 npm run package:portable
 ```
 
-若 `dist/engine` 与 `dist/mutagen` 已就绪、仅前端/主进程有改动，也可直接运行：
+rsync 的校验、源码清单与 .NET 调用方式见 [Windows x64 rsync 运行时](tools/prepare-rsync.md)。
+
+若 `dist/engine`、`dist/mutagen` 和 `dist/rsync` 已就绪、仅前端/主进程有改动，也可直接运行：
 
 ```powershell
 npm run build

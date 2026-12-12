@@ -127,8 +127,9 @@ public sealed class ProcessRunner
             onOutputLine?.Invoke(e.Data);
         };
 
+        var connection = SyncConnection.Match(executable, arguments, workingDirectory, waitForSshSlot);
         var sshGateHeld = false;
-        if (waitForSshSlot && (IsSshExecutable(executable) || IsScpExecutable(executable)))
+        if (waitForSshSlot && (connection is not null || IsSshExecutable(executable) || IsScpExecutable(executable)))
         {
             await SshProcessGate.WaitAsync(ct).ConfigureAwait(false);
             sshGateHeld = true;
@@ -136,6 +137,9 @@ public sealed class ProcessRunner
 
         try
         {
+            if (connection is not null)
+                return await connection.RunAsync(executable, arguments, timeout, onOutputLine, ct, standardInput).ConfigureAwait(false);
+
             Exception? startException = null;
             for (var attempt = 0; attempt < 2; attempt++)
             {
@@ -237,7 +241,7 @@ public sealed class ProcessRunner
         exception is System.ComponentModel.Win32Exception or
             FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException;
 
-    private static void TryKillTree(Process process)
+    internal static void TryKillTree(Process process)
     {
         try
         {

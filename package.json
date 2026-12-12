@@ -8,10 +8,11 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
-    "build:distribution": "npm run build:engine && node tools/prepare-mutagen.mjs && npm run build",
+    "build:distribution": "npm run build:engine && node tools/prepare-mutagen.mjs && npm run prepare:rsync && npm run build",
     "package": "npm run build:distribution && electron-builder --win --publish never",
     "package:portable": "npm run build:distribution && electron-builder --win portable --publish never",
     "package:installer": "npm run build:distribution && electron-builder --win nsis --publish never",
+    "prepare:rsync": "node tools/prepare-rsync.mjs",
     "test": "vitest run",
     "test:ime": "node tests/run-electron.cjs ime-electron.cjs",
     "test:session-flush": "node tests/run-electron.cjs session-flush-electron.cjs",
@@ -107,6 +108,10 @@
           "mutagen-agents.tar.gz",
           "LICENSE"
         ]
+      },
+      {
+        "from": "dist/rsync",
+        "to": "rsync"
       }
     ],
     "win": {

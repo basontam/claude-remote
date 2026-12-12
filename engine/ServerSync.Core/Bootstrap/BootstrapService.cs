@@ -363,10 +363,10 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
     }
 
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
-    private static extern bool CreateDirectoryW(string path,IntPtr security);
+    internal static extern bool CreateDirectoryW(string path,IntPtr security);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
     private static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
-    private static SafeFileHandle HoldDirectory(string path)
+    internal static SafeFileHandle HoldDirectory(string path)
     {
         var handle=CreateFileW(path,0,3,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
         if (!handle.IsInvalid && (File.GetAttributes(path)&FileAttributes.ReparsePoint)==0) return handle;
@@ -401,7 +401,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
             empty()
         if op=='check': sys.exit()
-        if op=='prepare': os.mkdir(name,0o700,dir_fd=fd)
+        if op in ('prepare','prepare-incremental'): os.mkdir(name,0o700,dir_fd=fd)
         try: stage=os.open(name,flags,dir_fd=fd)
         except FileNotFoundError:
             if op=='clean': sys.exit()
@@ -411,7 +411,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             raise ValueError('首包暂存目录不是当前用户的私有目录')
         fcntl.flock(stage,fcntl.LOCK_EX|fcntl.LOCK_NB)
         key=f'{st.st_dev}:{st.st_ino}'
-        if op=='prepare': print(key)
+        if op in ('prepare','prepare-incremental'): print(key)
         elif op=='clean' and not identity:
             if not os.path.samestat(st,os.stat(name,dir_fd=fd,follow_symlinks=False)):
                 raise ValueError('首包暂存目录身份已变化')

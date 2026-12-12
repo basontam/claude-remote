@@ -113,7 +113,7 @@ public sealed partial class BootstrapService
         return Convert.ToHexString(digest.GetHashAndReset());
     }
 
-    private static string StageCommand(Workspace ws, string stage, string operation, string identity) =>
+    internal static string StageCommand(Workspace ws, string stage, string operation, string identity) =>
         PythonCommand(RemoteStage, ws.RemotePath, stage, operation, identity,
             JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)),
             JsonSerializer.Serialize(Workspace.DefaultSensitivePatterns));

@@ -89,6 +89,7 @@ internal static partial class Program
                     throw new ArgumentException("请选择项目目录");
                 if ((op is "preview" or "execute") && Field("direction") is not ("upload" or "download"))
                     throw new ArgumentException("方向无效");
+                await using var connection = op=="set-mode" ? null : SyncConnection.Begin(ws.SshHost);
                 using var pairs = new WorkspacePairs(Field("database"));
                 using var pairLock = await pairs.Lock(ws.Id,ct);
                 var (saved,baseline) = pairs.Read(ws.Id);
@@ -483,17 +484,28 @@ internal static partial class Program
     {
         var exec = new SyncDeletionExecutor();
         var operation = Guid.NewGuid();
-        int count = 0;
-        long bytes=0,totalBytes=changes.Where(c=>!c.IsDir && c.Kind!=ChangeKind.Delete).Sum(c=>c.SourceBytes);
-        foreach (var change in ExecutionOrder.Sort(changes))
+        var ordered=ExecutionOrder.Sort(changes).Select(change=>{
+            var upload=change.Flow==ChangeFlow.LocalToRemote;
+            if (WinPath.Validate(change.Path)!=null || change.Path.StartsWith('/') || change.Path.Split('/').Contains(".."))
+                throw new IOException("无法安全映射路径："+change.Path);
+            return change with {ExpectedSource=Stamp((upload?scanned.Local:scanned.Remote).GetValueOrDefault(change.Path))??"missing",
+                ExpectedTarget=Stamp((upload?scanned.Remote:scanned.Local).GetValueOrDefault(change.Path))??"missing"};
+        }).ToArray();
+        var files=ordered.Where(c=>!c.IsDir && c.Kind!=ChangeKind.Delete).ToArray();
+        var uploads=files.Where(c=>c.Flow==ChangeFlow.LocalToRemote).ToArray();
+        int count=0;
+        long bytes=0,totalBytes=files.Sum(c=>c.SourceBytes);
+        await using var stage=files.Length>0 && guardRemote!=null ? new IncrementalStage(ws,guardRemote,operation) : null;
+        var staged=stage!=null && await stage.Available(ct);
+        if(staged)
+            await stage!.Prepare(files,(message,completedBytes)=>Send("progress",new {phase="Transferring",message,completedBytes,totalBytes}),ct);
+        var phase=staged?"Verifying":"Transferring";
+        var published=false;
+        foreach (var item in ordered)
         {
             ct.ThrowIfCancellationRequested();
-            var upload=change.Flow==ChangeFlow.LocalToRemote;
-            var item=change with {ExpectedSource=Stamp((upload?scanned.Local:scanned.Remote).GetValueOrDefault(change.Path))??"missing",
-                ExpectedTarget=Stamp((upload?scanned.Remote:scanned.Local).GetValueOrDefault(change.Path))??"missing"};
-            if (WinPath.Validate(item.Path) != null || item.Path.StartsWith('/') || item.Path.Split('/').Contains(".."))
-                throw new IOException("无法安全映射路径：" + item.Path);
-            Send("progress",new { phase="Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
+            var upload=item.Flow==ChangeFlow.LocalToRemote;
+            Send("progress",new { phase,message=item.Path,completedItems=count,totalItems=ordered.Length,completedBytes=bytes,totalBytes });
             if (item.Kind == ChangeKind.Delete)
             {
                 await VerifyDeleteSource(ws,item,guardRemote,ct);
@@ -513,11 +525,20 @@ internal static partial class Program
                 if (upload) await RemoteDirectory(ws,item.Path,true,guardRemote,ct);
                 else Directory.CreateDirectory(WinPath.ToLocal(ws.LocalPath,item.Path));
             }
+            else if(staged)
+            {
+                if(!upload)stage!.PublishDownload(item,store);
+                else if(!published)
+                {
+                    await stage!.PublishUploads(uploads,store,ct);
+                    published=true;
+                }
+            }
             else await exec.ApplyAsync(ws,operation,[item with { Kind=ChangeKind.Modify, RequiresTargetReset=true }],store,ct:ct,guardRemote:guardRemote,
                 reportBytes:part=>Send("progress",new {phase="Transferring",message=item.Path,completedItems=count,totalItems=changes.Count,completedBytes=bytes+part,totalBytes}));
             applied?.Invoke(item);
             if(!item.IsDir && item.Kind!=ChangeKind.Delete)bytes+=item.SourceBytes;
-            Send("progress",new { phase="Transferring",message=item.Path,completedItems=++count,totalItems=changes.Count,completedBytes=bytes,totalBytes });
+            Send("progress",new { phase,message=item.Path,completedItems=++count,totalItems=ordered.Length,completedBytes=bytes,totalBytes });
         }
     }
 

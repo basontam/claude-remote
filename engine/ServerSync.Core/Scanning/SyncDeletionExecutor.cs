@@ -74,7 +74,7 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
             $"if [ ! -e {root}/.gitignore ]; then (set -C; printf '*\\n' > {root}/.gitignore) || test -f {root}/.gitignore || exit 1; fi; ";
     }
 
-    static void CheckLocal(string fullPath,string relative,string root,string? expected)
+    internal static void CheckLocal(string fullPath,string relative,string root,string? expected)
     {
         if(expected==null)return;
         var info=new FileInfo(fullPath);
@@ -105,6 +105,28 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
         var q=RemoteScanner.ShellQuote;
         return "python3 -I -c "+q(script)+" "+q(root)+" "+q(file)+" "+q(expected)+" "+
             (ContentHasher.ShouldNormalizeLineEndings(relative)?"1":"0")+" || exit $?; ";
+    }
+
+    internal static void PublishDownload(Workspace ws, FileChange change, string batch, StateStore store, string stage)
+    {
+        var path = ValidateRelativePath(ws, change.Path);
+        var local = LocalFullPath(ws, path);
+        var trashPath = TrashRelativePath(batch, path);
+        PrepareLocalTrash(ws);
+        CheckLocal(stage,path,ws.LocalPath,change.ExpectedSource);
+        CheckLocal(local,path,ws.LocalPath,change.ExpectedTarget);
+        Directory.CreateDirectory(Path.GetDirectoryName(local)!);
+        var backup = LocalFullPath(ws, trashPath);
+        var oldSize = File.Exists(local) ? new FileInfo(local).Length : 0;
+        if (File.Exists(local))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+            File.Replace(stage, local, ws.Options.UseTrash ? backup : null);
+            if (ws.Options.UseTrash)
+                store.RecordTrash(ws.Id, batch, Endpoint.Local, path, trashPath, false,
+                    oldSize, ws.Options.TrashRetentionDays);
+        }
+        else File.Move(stage, local);
     }
 
     private async Task ReplaceTargetAsync(Workspace ws, FileChange change, string batch,
@@ -184,20 +206,7 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
                 args.Add($"{SshTarget(ws)}:{remote}"); args.Add(stage);
                 await Copy(stage,false).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                Directory.CreateDirectory(Path.GetDirectoryName(local)!);
-                CheckLocal(stage,path,ws.LocalPath,change.ExpectedSource);
-                CheckLocal(local,path,ws.LocalPath,change.ExpectedTarget);
-                var backup = LocalFullPath(ws, trashPath);
-                var oldSize = File.Exists(local) ? new FileInfo(local).Length : 0;
-                if (File.Exists(local))
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
-                    File.Replace(stage, local, ws.Options.UseTrash ? backup : null);
-                    if (ws.Options.UseTrash)
-                        store.RecordTrash(ws.Id, batch, Endpoint.Local, path, trashPath, false,
-                            oldSize, ws.Options.TrashRetentionDays);
-                }
-                else File.Move(stage, local);
+                PublishDownload(ws,change,batch,store,stage);
             }
             finally { if (File.Exists(stage)) File.Delete(stage); }
         }
