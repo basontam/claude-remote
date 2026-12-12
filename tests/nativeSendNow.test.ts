@@ -10,7 +10,7 @@ import type {ControlTarget} from '../src/shared/sessionControls'
 
 const fixture=vi.hoisted(()=>{
   const handle=vi.fn(), exec=vi.fn()
-  return {handle,exec,stdin:vi.fn(),userData:'.'}
+  return {handle,exec,stdin:vi.fn(),userData:''}
 })
 vi.mock('electron',()=>({app:{getPath:()=>fixture.userData},ipcMain:{handle:fixture.handle}}))
 vi.mock('../src/main/config',()=>({loadConfig:()=>({})}))
@@ -35,7 +35,7 @@ it('同一连接的独占能力回执只领取一次，单条正文只进入标�
   } as unknown as RemoteAttach
   setupSessionControlsIPC(id=>id===target.id?client:undefined,()=>{})
   const read=fixture.handle.mock.calls[0][1]
-  const view={phase:'busy',nativeInput:'busy',sendNow:true,generation:'7:123'}
+  const view={phase:'busy',nativeInput:'busy',queuedOnScreen:true,sendNow:true,generation:'7:123'}
   fixture.exec.mockImplementationOnce(()=>response({view,exclusive:false}))
   expect((await read({},target,{op:'read'})).view.sendNow).toBe(false)
   await expect(submitNativeSendNow(client,target,'待发')).resolves.toBe('unavailable')
@@ -61,6 +61,11 @@ it('同一连接的独占能力回执只领取一次，单条正文只进入标�
   expect(JSON.parse(frame.slice(split+1))).toMatchObject({op:'send-now',generation:'7:123',text})
   await expect(submitNativeSendNow(client,target,text)).resolves.toBe('unavailable')
 
+  fixture.exec.mockImplementationOnce(()=>response({view,exclusive:true}))
+  await read({},target,{op:'read'})
+  fixture.exec.mockImplementationOnce(()=>response({submission:'written'}))
+  await expect(submitNativeSendNow(client,target,'先入列',undefined,true)).resolves.toBe('written')
+  expect(JSON.parse(fixture.stdin.mock.calls.at(-1)![0].split('\n')[1])).toMatchObject({op:'send-now',queueOnly:true,text:'先入列'})
   fixture.exec.mockImplementationOnce(()=>response({view,exclusive:true}))
   await read({},target,{op:'read'})
   const longText='超长正文'.repeat(5000)
@@ -97,7 +102,7 @@ it('同一用户数据目录复用同一个目录 Promise，不同目录分别�
     expect(getSessionCatalog()).toBe(first)
     await Promise.all([(await first).get(undefined),(await second).get(undefined)])
   } finally {
-    fixture.userData='.'
+    fixture.userData=''
     await rm(directory,{recursive:true,force:true})
   }
 })
@@ -158,7 +163,7 @@ it('首次只读使用已保存的目录，冷目录经原生菜单取得，无 
   } finally {
     await Promise.all(saves.mock.results.map(result=>result.value))
     saves.mockRestore()
-    fixture.userData='.'
+    fixture.userData=''
     await rm(directory,{recursive:true,force:true})
   }
 })

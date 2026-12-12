@@ -171,6 +171,7 @@
 .outbox-actions{flex:none;display:inline-flex;align-items:center;gap:2px}
 .outbox-icon-btn{width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--desk-muted);display:inline-grid;place-items:center;cursor:pointer;transition:background .12s ease,color .12s ease}
 .outbox-icon-btn:enabled:hover{background:color-mix(in srgb,var(--desk-ink) 8%,transparent);color:var(--desk-ink)}
+.outbox-icon-btn.send-now:enabled{color:var(--desk-link)}
 .outbox-icon-btn.send-now:enabled:hover{color:var(--desk-link);background:color-mix(in srgb,var(--desk-link) 11%,transparent)}
 .outbox-icon-btn.danger:enabled:hover{color:#dc2626;background:color-mix(in srgb,#dc2626 10%,transparent)}
 [data-theme=dark] .outbox-icon-btn.danger:enabled:hover{color:#f87171}

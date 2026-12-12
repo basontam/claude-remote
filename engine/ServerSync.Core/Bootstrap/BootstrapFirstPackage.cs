@@ -115,7 +115,8 @@ public sealed partial class BootstrapService
 
     private static string StageCommand(Workspace ws, string stage, string operation, string identity) =>
         PythonCommand(RemoteStage, ws.RemotePath, stage, operation, identity,
-            JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)));
+            JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)),
+            JsonSerializer.Serialize(Workspace.DefaultSensitivePatterns));
 
     private static string PythonCommand(string script, params string[] arguments) =>
         "python3 -I -c " + RemoteScanner.ShellQuote(script) + " " + string.Join(" ", arguments.Select(RemoteScanner.ShellQuote));
@@ -183,6 +184,8 @@ public sealed partial class BootstrapService
     {
         var cache = new FirstPackageCache(ws, upload, database);
         var fingerprint = SourceFingerprint(source.Values);
+        var sensitiveRules = ws.ExcludeRules.Intersect(Workspace.DefaultSensitivePatterns,StringComparer.Ordinal).ToArray();
+        if (sensitiveRules.Length > 0) fingerprint += ":private-v1";
         var bytes = source.Values.Sum(e => e.Size);
         var needed = FirstPackageSpace(bytes, source.Count);
         var budget = FirstPackageBudget(bytes, source.Count);
@@ -267,7 +270,8 @@ public sealed partial class BootstrapService
             else
             {
                 var output = await RunFirstPackageStageAsync(FirstPackageRemoteAsync(ssh, ws, guardRemote(ArchiveCommand(ws, state, "pack",
-                    Number((long)budget.TotalSeconds), JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)))),
+                    Number((long)budget.TotalSeconds), JsonSerializer.Serialize(Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules)),
+                    JsonSerializer.Serialize(sensitiveRules))),
                     budget, ct, line =>
                     {
                         if (line.StartsWith("tar:", StringComparison.Ordinal))

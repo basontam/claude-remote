@@ -1,12 +1,15 @@
 import React from 'react'
 const paths={
   sync:'M3 8h16l-4-4 M21 16H5l4 4',
+  syncVertical:'M7 21V3m-4 4 4-4 4 4 M17 3v18m-4-4 4 4 4-4',
   pulse:'M2 12h5l3-7 4 14 3-7h5',
   clock:'M12 3a9 9 0 1 0 .01 0 M12 7v6l4 2',
   server:'M3 4h18v7H3z M3 14h18v6H3z M6 7h2 M6 17h2',
   term:'M4 5h16v14H4z M7 9l3 3-3 3 M12 15h5',
   device:'M3 4h18v12H3z M9 20h6 M12 16v4',
   folder:'M3 7h7l2 2h9v10H3z M3 8V5h7l2 2h7v2',
+  trash:'M4 6h16 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7',
+  folderPlus:'M3 19V5h7l2 3h9v11H3z M12 10v6m-3-3h6',
   down:'M12 3v11m-5-5 5 5 5-5 M4 15v5h16v-5',
   up:'M12 18V5 M7 10l5-5 5 5 M4 16v5h16v-5',
   copy:'M8 8h12v13H8z M16 8V3H3v13h5',

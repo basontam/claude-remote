@@ -11,3 +11,11 @@
 .file-download:hover{color:var(--desk-ink);background:var(--desk-selected)}
 .file-list-note{display:block;padding:4px 12px;color:var(--desk-muted);font-size:12px}
 @media(prefers-reduced-motion:reduce){.file-chevron{transition:none}}
+.file-remove{display:grid;place-items:center;flex:none;width:28px;height:28px;margin-right:3px;border-radius:5px;color:var(--desk-muted)}
+.file-remove:enabled:hover,.file-remove:focus-visible{background:var(--desk-selected);color:var(--desk-ink)}
+.remote-location [aria-current=location]{font-weight:600}
+.remote-file-dialog.file-delete-dialog{width:min(360px,calc(100vw - 24px))}
+.file-delete-dialog h3{display:flex;align-items:center;gap:8px}
+.file-delete-dialog [id] p,.file-delete-dialog strong{overflow-wrap:anywhere;white-space:pre-wrap}
+.file-delete-dialog [id] p:last-child{margin-top:10px}
+.file-delete-dialog .dialog-action-group > button:first-child:focus{outline:2px solid var(--desk-link);outline-offset:2px}

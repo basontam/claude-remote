@@ -106,7 +106,7 @@ function runControl(client:RemoteAttach,args:Record<string,unknown>) {
   return runControlOneShot(client, JSON.stringify(args))
 }
 
-export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarget,text:string,report?:(reason:string)=>void):Promise<'written'|'unavailable'|'uncertain'> {
+export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarget,text:string,report?:(reason:string)=>void,queueOnly=false):Promise<'written'|'unavailable'|'uncertain'> {
   const unavailable=(reason:string)=>{report?.(reason);return 'unavailable' as const}
   if(typeof text!=='string' || !text.trim())return unavailable('没有可立即送出的正文。')
   if(/^[!/]/.test(text.trimStart()))return unavailable('斜杠命令或 Shell 输入请使用普通排队。')
@@ -124,7 +124,7 @@ export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarg
     let payload:string
     try{
       const priors = rememberAndGetPriorTokens(client.target.host, target.sid, target.token)
-      requestObj={op:'send-now',text,sid:target.sid,identity:target.identity,token:target.token,
+      requestObj={op:'send-now',text,...(queueOnly?{queueOnly:true}:{}),sid:target.sid,identity:target.identity,token:target.token,
         ...(priors.length ? { priorTokens: priors } : {}),
         session:client.connectedSession,generation:proof.generation,
         config:loadConfig().claudeConfigDirs?.[client.target.host] || '/opt/claude-code/home/.claude'}

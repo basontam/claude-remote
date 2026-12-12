@@ -84,8 +84,11 @@ internal static partial class Program
                     throw new ArgumentException("请先选择本地和远端绝对路径");
                 ws.LocalPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(ws.LocalPath));
                 ws.RemotePath = ws.RemotePath.TrimEnd('/');
-                if (ws.LocalPath == Path.GetPathRoot(ws.LocalPath) || ws.RemotePath.Length == 0)
+                if (ws.LocalPath == Path.GetPathRoot(ws.LocalPath) ||
+                    ws.RemotePath.Split('/',StringSplitOptions.RemoveEmptyEntries).All(part=>part=="."))
                     throw new ArgumentException("请选择项目目录");
+                if ((op is "preview" or "execute") && Field("direction") is not ("upload" or "download"))
+                    throw new ArgumentException("方向无效");
                 using var pairs = new WorkspacePairs(Field("database"));
                 using var pairLock = await pairs.Lock(ws.Id,ct);
                 var (saved,baseline) = pairs.Read(ws.Id);
@@ -93,8 +96,15 @@ internal static partial class Program
                 var flow = Field("direction") == "upload" ? ChangeFlow.LocalToRemote : ChangeFlow.RemoteToLocal;
                 if (op=="preview")
                 {
-                    var plan=await Inspect(ws,flow,ct,baseline);
-                    result=plan.Bootstrap ? plan with { SourceCounts=await CountSource(ws,flow,ct) } : plan;
+                    var plan=await Inspect(ws,flow,ct,baseline,reviewSensitive:true);
+                    var standard=SelectSensitive(flow,plan,[]);
+                    result=plan with
+                    {
+                        Bootstrap=standard.Bootstrap,
+                        BlockedReason=standard.BlockedReason==null ? null : plan.BlockedReason,
+                        ProtectedDirectoryDeletes=ProtectedDirectoryDeletes(plan),
+                        SourceCounts=standard.Bootstrap ? await CountSource(ws,flow,ct) : null
+                    };
                 }
                 else if (op=="tick")
                 {
@@ -115,7 +125,6 @@ internal static partial class Program
                 }
                 else
                 {
-                    if (Field("direction") is not ("upload" or "download")) throw new ArgumentException("方向无效");
                     await using var lease=await RemoteProjectLock.TryAcquire(ws,ct)
                         ?? throw new IOException("远端项目正在同步，请稍后重新预览并执行");
                     var commitToken=lease.Token;
@@ -128,8 +137,16 @@ internal static partial class Program
                     var warnings = new List<string>();
                     try
                     {
-                        var before=await Inspect(ws,flow,commitToken,baseline);
-                        if (before.Token!=Field("token")) throw new IOException("文件已变化，请重新预览");
+                        var review=await Inspect(ws,flow,commitToken,baseline,reviewSensitive:true);
+                        if (review.Token!=Field("token")) throw new IOException("文件已变化，请重新预览");
+                        var approved = root.TryGetProperty("approvedPaths", out var paths)
+                            ? paths.Deserialize<string[]>() ?? throw new ArgumentException("敏感文件放行清单无效")
+                            : [];
+                        var allowed = ConfirmSensitive(review,approved);
+                        var before = SelectSensitive(flow,review,allowed);
+                        EnsureCompatibleTypes(before.Changes,before.Local,before.Remote);
+                        if (review.Sensitive.Length > allowed.Count)
+                            warnings.Add($"已跳过 {review.Sensitive.Length - allowed.Count} 项未放行的敏感文件变更");
                         if (before.BlockedReason!=null) throw new IOException(before.BlockedReason);
                         if (before.SkippedSymlinks.Length > 0)
                             warnings.Add($"已自动跳过 {before.SkippedSymlinks.Length} 个符号链接（不跨端同步）：{string.Join("、", before.SkippedSymlinks.Take(5))}{(before.SkippedSymlinks.Length > 5 ? " 等" : "")}");
@@ -144,10 +161,11 @@ internal static partial class Program
                         await pack.RecoverFirstPackageAsync(ws,upload,database,false,lease.Guard,warnings,commitToken);
                         using var store=new StateStore(database);
                         var applied=await Apply(ws,flow,before,store,commitToken,lease.Guard,item=>pairs.RecordDeleteIntent(ws.Id,item),
-                            pack,database,warnings);
-                        var after=await Inspect(ws,flow,commitToken);
+                            pack,database,warnings,allowed);
+                        var after=await Inspect(ws,flow,commitToken,approved:allowed);
                         Verify(after);
-                        var aligned=FromAligned(after);
+                        // 放行只用于本次执行，后台基线始终排除敏感路径。
+                        var aligned=FromAligned(SelectSensitive(flow,after,[]));
                         var previousState=state;
                         state=state with {GitConflictVersion=null,ConflictVersions=null,Suspended=false,Status=state.Mode=="paused"?"已暂停":"文件已校验",GitStatus=GitLabel(after),LastError=null,ConflictPaths=[],ProtectedDeletes=[],RetryAt=0,RetryCount=0,CheckedAt=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()};
                         commitToken.ThrowIfCancellationRequested();
@@ -165,7 +183,7 @@ internal static partial class Program
                         result = new {transferred=transferredFiles.Length,
                             transferredBytes=applied.Package?.TransferredBytes ?? transferredFiles.Sum(c=>target[c.Path].Size),
                             archiveBytes=applied.Package?.ArchiveBytes, reusedBytes=applied.Package?.ReusedBytes, warnings=warnings.Distinct().ToArray(),
-                            byteBasis=applied.Package!=null?"archive":"files",
+                            byteBasis=applied.Package?.ArchiveBytes!=null?"archive":"files",
                             bytes=before.Changes.Where(c=>!c.IsDir && c.Kind!=ChangeKind.Delete).Sum(c=>c.SourceBytes),
                             differences=after.Changes.Count, gitHead=after.Git.Local.Head};
                     }
@@ -200,15 +218,20 @@ internal static partial class Program
             LocalRefs.Keys.Except(RemoteRefs.Keys,StringComparer.Ordinal).ToArray(),
             RemoteRefs.Keys.Except(LocalRefs.Keys,StringComparer.Ordinal).ToArray(),
             LocalRefs.Where(p=>RemoteRefs.TryGetValue(p.Key,out var oid) && oid!=p.Value).Select(p=>p.Key).ToArray());
+        public string[] Sensitive { get; init; } = [];
+        public Dictionary<string,string[]> ProtectedDirectoryDeletes { get; init; } = new(StringComparer.Ordinal);
         public string[] NeedsOverwrite { get; init; } = [];
         public string[] SkippedSymlinks { get; init; } = [];
+        [JsonIgnore] public HashSet<string> ProtectedDirectories { get; init; } = new(StringComparer.Ordinal);
+        [JsonIgnore] public string[] ProtectedSensitive { get; init; } = [];
         [JsonIgnore] public bool BothRootsExist { get; init; }
         [JsonIgnore] public Dictionary<string,Entry> Local {get;init;} = new();
         [JsonIgnore] public Dictionary<string,Entry> Remote {get;init;} = new();
         [JsonIgnore] public SortedDictionary<string,string> LocalRefs {get;init;} = new(StringComparer.Ordinal);
         [JsonIgnore] public SortedDictionary<string,string> RemoteRefs {get;init;} = new(StringComparer.Ordinal);
     }
-    static async Task<Preview> Inspect(Workspace ws, ChangeFlow flow, CancellationToken ct, PairBaseline? baseline=null)
+    static async Task<Preview> Inspect(Workspace ws, ChangeFlow flow, CancellationToken ct, PairBaseline? baseline=null,
+        bool reviewSensitive=false, HashSet<string>? approved=null)
     {
         Send("progress", new { message = "正在核对两端路径与文件内容" });
         var scanner = new RemoteScanner();
@@ -221,6 +244,17 @@ internal static partial class Program
             throw new IOException("远端同步目录不存在或已移动，请核对目录绑定");
         if (!local.RootExists && (baseline!=null || upload))
             throw new IOException("本地同步目录不存在或已移动，请核对目录绑定");
+        var protectedPaths = local.Entries.Keys.Concat(remote.Entries.Keys)
+            .Where(IsSensitivePath).Distinct(StringComparer.Ordinal).ToArray();
+        if (!reviewSensitive)
+        {
+            var included = SensitiveSelection(local.Entries,remote.Entries,approved ?? []);
+            foreach (var path in protectedPaths.Where(path => !included.Contains(path)))
+            {
+                local.Entries.Remove(path);
+                remote.Entries.Remove(path);
+            }
+        }
         var history = new GitHistoryBridge();
         var git = await history.InspectAsync(ws,ct);
         if (git.Local.Error != null || git.Remote.Error != null) throw new IOException(git.Local.Error ?? git.Remote.Error);
@@ -257,13 +291,10 @@ internal static partial class Program
             remote.Entries.Remove(path);
         }
         var plan = new DiffScanner(ws.Options).PlanMirror(source,target,flow);
-        foreach (var change in plan.Changes)
-        {
-            source.TryGetValue(change.Path,out var a);
-            target.TryGetValue(change.Path,out var b);
-            if (a != null && b != null && a.IsDir != b.IsDir)
-                throw new IOException("路径类型冲突（文件与目录类型不一致）：" + change.Path);
-        }
+        var changes = plan.Changes.Select(change =>
+            change with {IsSensitive=IsSensitivePath(change.Path)}).ToArray();
+        EnsureCompatibleTypes(plan.Changes.Where(change => !reviewSensitive || !IsSensitivePath(change.Path)),
+            local.Entries,remote.Entries);
         if (LocalScanner.FindCaseConflicts(remote.Entries).Count != 0)
             throw new IOException("远端文件名在 Windows 上有大小写冲突");
 
@@ -271,6 +302,7 @@ internal static partial class Program
         void Add(object value) => hash.AppendData(JsonSerializer.SerializeToUtf8Bytes(value,Json));
         Add(new { ws.SshHost, ws.LocalPath, ws.RemotePath, flow, git, local.RootExists, remoteExists=remote.RootExists });
         Add(localRefs);Add(remoteRefs);
+        Add(protectedPaths.Order(StringComparer.Ordinal));
         foreach (var tree in new[] {source,target})
         {
             Add(tree.Count);
@@ -281,7 +313,7 @@ internal static partial class Program
         var sourceRefs=upload?localRefs:remoteRefs;
         var targetRefs=upload?remoteRefs:localRefs;
         var bootstrap=target.Count==0 && !targetGit.IsRepository;
-        return new(Convert.ToHexString(hash.GetHashAndReset()),bootstrap,plan.Changes,git,sourceRefs,targetRefs)
+        var preview = new Preview(Convert.ToHexString(hash.GetHashAndReset()),bootstrap,changes,git,sourceRefs,targetRefs)
         {
             Local=local.Entries,Remote=remote.Entries,LocalRefs=localRefs,RemoteRefs=remoteRefs,
             BothRootsExist=local.RootExists && remote.RootExists,
@@ -291,8 +323,20 @@ internal static partial class Program
                 baseline==null ? target.ContainsKey(c.Path) :
                 Stamp(target.GetValueOrDefault(c.Path))!=baseline.Files.GetValueOrDefault(c.Path)))
                 .Select(c=>c.Path).ToArray(),
-            SkippedSymlinks=skippedSymlinks
+            SkippedSymlinks=skippedSymlinks,
+            Sensitive=reviewSensitive ? changes.Where(c=>!c.IsDir && c.IsSensitive)
+                .Select(c=>c.Path).Order(StringComparer.Ordinal).ToArray() : [],
+            ProtectedSensitive=protectedPaths
         };
+        return reviewSensitive ? preview : SelectSensitive(flow,preview,approved ?? []);
+    }
+
+    static void EnsureCompatibleTypes(IEnumerable<FileChange> changes, Dictionary<string,Entry> local,
+        Dictionary<string,Entry> remote)
+    {
+        foreach (var change in changes)
+            if (local.TryGetValue(change.Path,out var a) && remote.TryGetValue(change.Path,out var b) && a.IsDir!=b.IsDir)
+                throw new IOException("路径类型冲突（文件与目录类型不一致）："+change.Path);
     }
 
     sealed record SourceInventory(long RegularFiles,long GitFiles,long ExcludedFiles,int Unreadable,List<string> Warnings);
@@ -300,13 +344,14 @@ internal static partial class Program
     // 仅显式首包预览做一次源树计数。执行复核、哈希扫描和后台轮询不重复统计。
     static async Task<SourceInventory> CountSource(Workspace ws,ChangeFlow flow,CancellationToken ct)
     {
-        var rules=Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules);
+        var rules=Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules.Concat(Workspace.DefaultSensitivePatterns));
         if(flow==ChangeFlow.RemoteToLocal)
         {
             const string script="""
                 import fnmatch,json,os,stat,sys
                 root=sys.argv[1]
                 rules=json.loads(sys.argv[2])
+                insensitive=set(json.loads(sys.argv[3]))
                 counts=[0,0,0]
                 warnings=[]
                 unreadable=0
@@ -327,7 +372,7 @@ internal static partial class Program
                                         info=child.stat(follow_symlinks=False)
                                         group=parent
                                         if group!=2:
-                                            if any(fnmatch.fnmatchcase(child.name,r) for r in rules): group=2
+                                            if any(fnmatch.fnmatchcase(child.name.lower() if r in insensitive else child.name,r) for r in rules): group=2
                                             elif child.name==".git": group=1
                                         if stat.S_ISREG(info.st_mode): counts[group]+=1
                                         elif stat.S_ISDIR(info.st_mode) and info.st_dev==device:
@@ -337,7 +382,8 @@ internal static partial class Program
                 except OSError as error: issue(root,error)
                 print(json.dumps(dict(regularFiles=counts[0],gitFiles=counts[1],excludedFiles=counts[2],unreadable=unreadable,warnings=warnings)))
                 """;
-            var command="python3 -I - "+RemoteScanner.ShellQuote(ws.RemotePath)+" "+RemoteScanner.ShellQuote(JsonSerializer.Serialize(rules));
+            var command="python3 -I - "+RemoteScanner.ShellQuote(ws.RemotePath)+" "+RemoteScanner.ShellQuote(JsonSerializer.Serialize(rules))+" "+
+                RemoteScanner.ShellQuote(JsonSerializer.Serialize(Workspace.DefaultSensitivePatterns));
             var read=await new ProcessRunner().RunAsync(ToolLocator.FindSsh()??"ssh",
                 ["-T","-o","BatchMode=yes","--",ws.SshHost,command],TimeSpan.FromMinutes(10),ct:ct,standardInput:script);
             if(!read.Success)return new(0,0,0,1,["远端计数未完成："+read.StdErr.Trim()]);
@@ -386,23 +432,36 @@ internal static partial class Program
 
     static async Task<(BootstrapPublication? Package,IReadOnlyList<FileChange> Changes)> Apply(Workspace ws, ChangeFlow flow,
         Preview plan, StateStore store, CancellationToken ct, Func<string,string> guardRemote, Action<FileChange> beforeDelete,
-        BootstrapService pack, string database, List<string> warnings)
+        BootstrapService pack, string database, List<string> warnings, HashSet<string> approved)
     {
         var upload = flow == ChangeFlow.LocalToRemote;
         SyncAccessGuard.EnsureLocalAccess(ws, plan.Changes);
-        if (plan.Bootstrap && (plan.Changes.Count > 0 || (upload ? plan.Git.Local : plan.Git.Remote).IsRepository))
+        if (plan.Bootstrap && (!plan.BothRootsExist || plan.Changes.Count > 0 || (upload ? plan.Git.Local : plan.Git.Remote).IsRepository))
         {
             ws.Options.UseScpDownload = true;
-            var result = await pack.PublishToEmptyTargetAsync(ws,upload,database,upload ? plan.Local : plan.Remote,
-                upload ? plan.Git.Local : plan.Git.Remote,plan.SourceRefs,new Reporter(),guardRemote,warnings,ct);
-            return (result,plan.Changes);
+            var archivePlan = SelectSensitive(flow,plan,[]);
+            // 首包只归档普通文件，放行文件仍按令牌对应的路径逐项暂存和校验。
+            var savedRules = ws.ExcludeRules;
+            BootstrapPublication result;
+            try
+            {
+                ws.ExcludeRules = [..savedRules,..Workspace.DefaultSensitivePatterns];
+                result = await pack.PublishToEmptyTargetAsync(ws,upload,database,upload ? archivePlan.Local : archivePlan.Remote,
+                    upload ? plan.Git.Local : plan.Git.Remote,plan.SourceRefs,new Reporter(),guardRemote,warnings,ct);
+            }
+            finally { ws.ExcludeRules = savedRules; }
+            var extras = plan.Changes.Where(c=>IsSensitivePath(c.Path)).ToArray();
+            await ApplyFiles(ws,extras,plan,store,ct,guardRemote:guardRemote,beforeDelete:beforeDelete);
+            return (result with {TransferredBytes=result.TransferredBytes + extras.Where(c=>!c.IsDir).Sum(c=>c.SourceBytes)},plan.Changes);
         }
         await ReconcileGit(ws,flow,plan,ct,guardRemote);
         var changes = plan.Changes;
         if (!GitHistoryBridge.HeadsMatch(plan.Git.Local,plan.Git.Remote))
         {
-            var refreshed = await Inspect(ws,flow,ct);
-            if (refreshed.Changes.Except(plan.Changes).Any())
+            var refreshed = await Inspect(ws,flow,ct,approved:approved);
+            if (refreshed.Changes.Except(plan.Changes).Any() || refreshed.Changes.Any(change =>
+                Stamp(refreshed.Local.GetValueOrDefault(change.Path))!=Stamp(plan.Local.GetValueOrDefault(change.Path)) ||
+                Stamp(refreshed.Remote.GetValueOrDefault(change.Path))!=Stamp(plan.Remote.GetValueOrDefault(change.Path))))
                 throw new IOException("Git 交接后文件发生变化，请重新确认预览");
             changes = refreshed.Changes;
             plan = refreshed;

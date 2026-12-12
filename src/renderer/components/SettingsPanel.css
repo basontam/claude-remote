@@ -97,7 +97,7 @@
 .settings-remote-browser-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 .settings-remote-browser-head code { font-size:12px; color:var(--ink); word-break:break-all; flex:1; min-width:0; }
 .settings-remote-browser-list { display:grid; gap:2px; max-height:168px; overflow-y:auto; }
-.settings-remote-browser-list button { text-align:left; padding:5px 8px; border-radius:6px; font-size:12px; color:var(--ink); border:0; background:transparent; }
+.settings-remote-browser-list button { display:flex; align-items:center; gap:7px; min-height:32px; text-align:left; padding:0 8px; border-radius:6px; font-size:13px; color:var(--ink); border:0; background:transparent; }
 .settings-remote-browser-list button:hover:enabled { background:var(--select); }
 .settings-remote-empty { padding:6px 8px; font-size:12px; color:var(--muted); }
 

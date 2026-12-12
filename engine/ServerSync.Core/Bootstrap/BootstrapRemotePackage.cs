@@ -49,7 +49,8 @@ public sealed partial class BootstrapService
                 raise
             sys.exit()
         st = os.fstat(folder)
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        # 共享目录可继承 setgid，但不能授予组或其他用户访问权限。
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o700, 0o2700):
             raise ValueError('首包归档目录不是当前用户的私有目录')
         fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -88,8 +89,9 @@ public sealed partial class BootstrapService
             subprocess.run(['timeout', '-k', '5s', seconds + 's', 'tar', *args], check=True, **io)
 
         if op == 'pack':
-            budget, encoded = args
+            budget, encoded, insensitive = args
             rules = json.loads(encoded)
+            insensitive = set(json.loads(insensitive))
             root_fd = directory(project)
             root_dev = os.fstat(root_fd).st_dev
             os.fchdir(root_fd)
@@ -102,7 +104,7 @@ public sealed partial class BootstrapService
                 with os.scandir(rel) as scan:
                     for child in scan:
                         child_name = child.name
-                        if any(fnmatch.fnmatchcase(child_name, r) for r in rules):
+                        if any(fnmatch.fnmatchcase(child_name.lower() if r in insensitive else child_name, r) for r in rules):
                             continue
                         info = child.stat(follow_symlinks=False)
                         child_rel = './' + child_name if rel == '.' else rel + '/' + child_name

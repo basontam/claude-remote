@@ -206,7 +206,8 @@ public sealed class SyncDeletionExecutor(ProcessRunner? runner = null)
             var stage = WinPath.ToRemote(ws.RemotePath, $".serversync-trash/staging-{token}/payload");
             var backup = WinPath.ToRemote(ws.RemotePath, trashPath);
             var q = RemoteScanner.ShellQuote;
-            await RunRemote(PrepareRemoteTrash(ws)+$"mkdir -p -- {q(stage[..stage.LastIndexOf('/')])}");
+            // 暂存内容发布前仅当前用户可读，允许共享项目继承 setgid。
+            await RunRemote(PrepareRemoteTrash(ws)+$"umask 077; mkdir -- {q(stage[..stage.LastIndexOf('/')])}");
             args.Add(local); args.Add($"{SshTarget(ws)}:{stage}");
             await Copy(stage,true).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();

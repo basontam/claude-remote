@@ -116,6 +116,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
         var ssh = ToolLocator.FindSsh() ?? throw new IOException("未找到 SSH");
         var stageName = $".serversync-tmp-{Guid.NewGuid():N}";
         var rules = Workspace.BuildEffectiveExcludeRules(ws.ExcludeRules);
+        var excludesSensitive = rules.Intersect(Workspace.DefaultSensitivePatterns,StringComparer.Ordinal).Any();
         var target = upload ? ws.RemotePath : ws.LocalPath;
         var stage = upload ? target.TrimEnd('/') + "/" + stageName : Path.Combine(target, stageName);
         var source = upload ? ws.LocalPath : ws.RemotePath;
@@ -156,16 +157,26 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             if (!upload)
             {
                 caps = await new RemoteScanner(_runner).ProbeAsync(ws.SshHost,source,ct:ct).ConfigureAwait(false);
-                format = caps.ChooseFormat(ws.Options.FirstSyncFormat);
+                if (excludesSensitive)
+                {
+                    // 只有清单式归档实现了跨端一致的敏感名称排除。
+                    if (!caps.HasTar || !caps.HasGzip)
+                        throw new IOException("远端需要 tar 和 gzip，才能按敏感文件排除规则创建首包");
+                    format = ArchiveFormat.TarGz;
+                }
+                else format = caps.ChooseFormat(ws.Options.FirstSyncFormat);
                 if (format is ArchiveFormat.Zip or ArchiveFormat.SevenZip && !caps.HasRoomForArchive(preview.Values.Sum(e=>e.Size)))
                     format=ArchiveFormat.TarGz;
             }
-            if (upload || (format == ArchiveFormat.TarGz && ws.Options.DownloadBeforeExtract))
+            if (upload || (format == ArchiveFormat.TarGz && (ws.Options.DownloadBeforeExtract || excludesSensitive)))
             {
                 var tar = ToolLocator.FindTar() ?? throw new IOException("未找到本地 tar");
                 Report(progress, BootstrapPhase.Probing, "核对工作树及 Git 元数据，检查归档缓存…");
                 var snapshot = await RunFirstPackageStageAsync(ReadVerifiedTree(ws, source, !upload, ws.ExcludeRules, ct, skipSymlinks: true),
                     BootstrapPhase.Probing, "核对来源内容", progress, ct).ConfigureAwait(false);
+                var gitComparer = upload ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                var snapshotWorktree = snapshot.Where(p=>!p.Key.Split('/').Contains(".git",gitComparer)).ToDictionary(StringComparer.Ordinal);
+                VerifyEmptyTargetTree(preview,snapshotWorktree,compareTimes:true);
                 var sourceBytes = snapshot.Values.Sum(e => e.Size);
                 var budget = FirstPackageBudget(sourceBytes, snapshot.Count);
                 var stored = await StoreFirstPackageAsync(ws, upload, database, ssh, tar, snapshot, progress, guardRemote, warnings, ct).ConfigureAwait(false);
@@ -365,7 +376,8 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
 
     private const string RemoteStage = """
         import os,sys,json,stat,ctypes,shutil,re,fcntl
-        root,name,op,identity,encoded=sys.argv[1:]
+        root,name,op,identity,encoded=sys.argv[1:6]
+        insensitive=set(json.loads(sys.argv[6])) if len(sys.argv)>6 else set()
         flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY
         if not root.startswith('/') or '..' in root.split('/') or not re.fullmatch(r'\.serversync-tmp-[0-9a-f]{32}',name):
             raise ValueError('首包路径无效')
@@ -380,7 +392,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
                 raise
             os.close(fd)
             fd=child
-        rules=[re.compile(re.escape(r).replace(r'\*','.*')) for r in json.loads(encoded)]
+        rules=[re.compile(re.escape(r).replace(r'\*','.*'),re.IGNORECASE if r in insensitive else 0) for r in json.loads(encoded)]
         def empty():
             for item in os.listdir(fd):
                 if item=='.git' or not any(r.fullmatch(item) for r in rules):
@@ -395,7 +407,7 @@ public sealed partial class BootstrapService(ProcessRunner? runner = null)
             if op=='clean': sys.exit()
             raise
         st=os.fstat(stage)
-        if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:
+        if st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o700,0o2700):
             raise ValueError('首包暂存目录不是当前用户的私有目录')
         fcntl.flock(stage,fcntl.LOCK_EX|fcntl.LOCK_NB)
         key=f'{st.st_dev}:{st.st_ino}'

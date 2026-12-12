@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatReleaseDate, parseReleaseNoteSections } from '../src/renderer/utils/releaseNotes'
+import { formatReleaseDate, parseReleaseNoteSections, releaseHighlights } from '../src/renderer/utils/releaseNotes'
 import UpdateBar from '../src/renderer/components/UpdateBar'
 import TitleBar from '../src/renderer/components/TitleBar'
 import UpdateConfirmDialog from '../src/renderer/components/UpdateConfirmDialog'
@@ -89,6 +89,10 @@ describe('客户端更新交互与弹窗渲染', () => {
     expect(bar.includes('disabled')).toBe(status === 'downloading' || status === 'installing')
   })
 
+  it('更新摘要保留三条不同的首句，过滤纯链接并限制长度', () => {
+    expect(releaseHighlights('### 更新\n- 会话同步。其他描述\n- 会话同步。\n- https://example.com\n- ' + '甲'.repeat(90) + '\n- 文件操作\n- 第四条')).toEqual(['会话同步。','甲'.repeat(87)+'…','文件操作'])
+  })
+
   it('确认弹窗保留外框、主要更新内容与取消/确认入口', () => {
     const html = renderToStaticMarkup(createElement(UpdateConfirmDialog, {
       open: true,
@@ -100,6 +104,8 @@ describe('客户端更新交互与弹窗渲染', () => {
       onConfirm: () => {},
     }))
     expect(html).toContain('update-confirm-notes-frame')
+    expect(html).toContain('https://github.com/basontam/claude-remote/releases/tag/v1.0.24')
+    expect(html).toContain('在 GitHub 查看完整说明')
     for (const text of ['发现新版本 v1.0.24', '主要更新内容', '侧栏紧凑更新胶囊', '暂不更新', '确定更新']) {
       expect(html).toContain(text)
     }

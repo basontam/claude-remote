@@ -5,7 +5,7 @@ import {managedSiblingProjectRoot,resolveReference,type ConversationEvent as Eve
 import {terminalReady,type FileDirectory} from '../../shared/remoteWorkspace'
 import type {PaneInfo} from '../App'
 import {createPortal} from 'react-dom'
-import ConversationAgents,{AgentReader,collectAgents,useAgentHistory} from './ConversationAgents'
+import ConversationAgents,{AgentReader,collectAgents,runningAgentSummary,useAgentHistory} from './ConversationAgents'
 import ConversationMarkdown from './ConversationMarkdown'
 import {CopyText,linkedText} from './ChatMarkdown'
 import ConversationSelection from './ConversationSelection'
@@ -318,7 +318,7 @@ function useConversation(pane:PaneInfo,visible:boolean,syncActive:boolean,onHist
   const paneId=pane.id,session=pane.remote?.claudeSessionId,connection=pane.remoteStatus?.clientToken
   const source=useMemo<ConversationBinding>(()=>({pty:id,pane:paneId,session,connection}),[id,paneId,session,connection])
   // 重接时按远端会话保留游标，日志文件身份由后端核对；在终端模式期间保持活跃标签页后台追尾，切回零滞后。
-  const history=useConversationHistory(source,JSON.stringify([pane.remote?.host,session,pane.remote?.root]),connected&&syncActive,onHistoryEvents)
+  const history=useConversationHistory(source,JSON.stringify([pane.remote?.host,session,pane.remote?.root]),connected,syncActive,onHistoryEvents)
   const refreshDirectory=useRef<()=>void>()
   const refresh=useCallback(()=>{history.refreshHistory();refreshDirectory.current?.()},[history.refreshHistory])
 
@@ -649,7 +649,7 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
 }
 
 export default function ConversationPane({pane,terminal,visible,syncActive,heading,inspector,onHistoryEvents,outbox,livePreview,terminalRuntime,hasDockedPrompt=false,hasQuestionPrompt=false,terminalBusy=false}:{outbox?:ConversationOutbox;onHistoryEvents?:(update:ConversationHistoryUpdate)=>void;heading:string;inspector:HTMLDivElement|null;visible:boolean;syncActive?:boolean;pane:PaneInfo;terminal:()=>void;livePreview?:TerminalPreview;terminalRuntime?:TerminalRuntimeState;hasDockedPrompt?:boolean;hasQuestionPrompt?:boolean;terminalBusy?:boolean}){
-  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh,applyPeekPage}=useConversation(pane,visible,syncActive??visible,onHistoryEvents)
+  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh,applyPeekPage}=useConversation(pane,visible,Boolean((syncActive??visible)||terminalRuntime?.backgroundAgentCount||terminalRuntime?.screenBusy),onHistoryEvents)
   const {records,epoch,liveCount,before}=timeline
   const official=useRef<{epoch?:number;round?:symbol;last?:Event;after?:Event}>({})
   const round=livePreview?.round
@@ -810,17 +810,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   },[])
   useEffect(()=>{setAllWorkExpanded(!autoCollapse);setGlobalExpandSignal(undefined)},[epoch,autoCollapse])
   const agents=useMemo(()=>collectAgents(records),[records])
-  const activeSubagentInfo=useMemo(()=>{
-    let count=0
-    let earliest:number|undefined
-    for(const agent of agents.values()){
-      if(agent.phase==='running'||agent.phase==='queued'){
-        count++
-        if(agent.startedAt && (earliest==null || agent.startedAt<earliest))earliest=agent.startedAt
-      }
-    }
-    return {count,earliest}
-  },[agents])
+  const activeSubagentInfo=useMemo(()=>runningAgentSummary(agents,terminalRuntime?.backgroundAgentCount),[agents,terminalRuntime?.backgroundAgentCount])
   const activeSubagentCount=activeSubagentInfo.count
   useEffect(()=>{
     window.dispatchEvent(new CustomEvent('ttmux:pane-subagents',{detail:{paneId:pane.id,count:connected?activeSubagentCount:0}}))
@@ -1170,6 +1160,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     connected &&
     terminalRuntime &&
     (terminalRuntime.phase==='idle'||terminalRuntime.phase==='draft') &&
+    activeSubagentInfo.confirmed===0 &&
     !terminalRuntime.screenBusy &&
     !terminalRuntime.backgroundRunning &&
     !(terminalRuntime.backgroundShellCount && terminalRuntime.backgroundShellCount>0),
@@ -1181,7 +1172,8 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   )
   const terminalAuthoritativeApproval=Boolean(connected && terminalRuntime?.phase==='approval')
   const terminalAuthoritativeQuestion=Boolean(connected && hasQuestionPrompt && !terminalRuntime?.backgroundOverlay && terminalRuntime?.phase==='menu')
-  const [terminalSettledIdle,setTerminalSettledIdle]=useState(false)
+  const [idleElapsed,setTerminalSettledIdle]=useState(false)
+  const terminalSettledIdle=idleElapsed&&terminalAuthoritativeIdle
   useEffect(()=>{
     if(!terminalAuthoritativeIdle || optimisticMessages.length>0){
       setTerminalSettledIdle(false)
@@ -1207,7 +1199,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId:pane.id}}))
     }
   },[terminalAuthoritativeBusy,terminalAuthoritativeIdle,pane.id])
-  const hasLiveActivity=terminalAuthoritativeBusy||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||effectiveActiveSubagentCount>0||activeBackgroundShellCount>0||(connected&&terminalBusy)))
+  const hasLiveActivity=terminalAuthoritativeBusy||(connected&&activeSubagentInfo.confirmed>0)||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||effectiveActiveSubagentCount>0||activeBackgroundShellCount>0||(connected&&terminalBusy)))
   // Antigravity 风格原位聚焦状态：在单行胶囊内平滑更新短语，并在终端重绘间隙短暂保活，彻底消除上下跳动。
   const [stickyLiveFocus,setStickyLiveFocus]=useState<string|undefined>(undefined)
   const focusClearTimerRef=useRef<ReturnType<typeof setTimeout>>()

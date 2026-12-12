@@ -1,5 +1,9 @@
 import {copyRemoteReference} from './fileReference'
-import WorkspaceTree from './WorkspaceTree'
+import WorkspaceTree, {type TreeEntry} from './WorkspaceTree'
+import RemoteFileDeleteDialog from './RemoteFileDeleteDialog'
+import RemoteFolderCreateDialog from './RemoteFolderCreateDialog'
+import Icon from './WorkbenchIcon'
+import DirectoryNavigation from './DirectoryNavigation'
 import React, { useEffect, useRef, useState } from 'react'
 import type { PaneInfo } from '../App'
 import type { FileDirectory } from '../../shared/remoteWorkspace'
@@ -52,6 +56,8 @@ function RemoteDirectory({
   // 打开文件引用直达预览时，惰性延迟挂载隐藏的文件树，避免抢占首屏预览请求。
   const [treeNeeded, setTreeNeeded] = useState(() => !initialFile || !!downloadReason)
   const [err,setErr]=useState('')
+  const [creatingFolder,setCreatingFolder]=useState(false)
+  const [deleteEntry,setDeleteEntry]=useState<TreeEntry | null>(null)
   const [failedPreview, setFailedPreview] = useState('')
   const [cache, setCache] = useState<{ name: string; path: string } | null>(null)
   const [progress, setProgress] = useState(''),
@@ -95,27 +101,34 @@ function RemoteDirectory({
   const effectiveRoot = projectRoot || target.root
   const locatedPath=[initialPath,initialFile].filter(Boolean).join('/')
   const reference=(p:string)=>[effectiveRoot?.replace(/\/$/,''),p].filter(Boolean).join('/').replace(/^\/opt\/claude-code\/workspace(?=\/|$)/,'/workspace')
-  async function transfer(name:string, mode:'preview'|'download') {
+  async function transfer(name:string, mode:'preview'|'download'|'upload') {
     if(pane.ptyId==null || !online || active.current)return
     const req=active.current=crypto.randomUUID()
     setErr('')
     setFailedPreview('')
     setTask(true)
-    setProgress(mode === 'preview' ? '读取中' : '下载中')
+    setProgress(mode === 'preview' ? '读取中' : mode === 'upload' ? '选择上传文件…' : '下载中')
     try {
       const dest = await api.files(pane.ptyId, target.key, req, mode, name, 0, projectRoot)
-      if (active.current !== req || !dest) return
-      if (mode === 'preview') {
+      if (active.current !== req) return
+      if (!dest) { setProgress(''); return }
+      if (mode === 'upload') {
+        setProgress('已上传：' + dest)
+        reload(n => n + 1)
+      } else if (mode === 'preview') {
         setProgress('')
         setCache({ name, path: dest })
         onPreview(true)
       } else setProgress('已下载：' + dest)
     } catch (e) {
       if (active.current === req) {
+        setProgress('')
         setErr(remoteFileError(e))
+        if (mode === 'upload') reload(n => n + 1)
         if (mode === 'preview') setFailedPreview(name)
       }
     } finally {
+      if (mode === 'upload' && active.current !== req) reload(n => n + 1)
       if (active.current === req) {
         active.current = ''
         setTask(false)
@@ -137,11 +150,11 @@ function RemoteDirectory({
     onPreview(false)
   }
   return (
-    <div className="flex flex-col h-full min-h-0 text-xs">
+    <div className="remote-file-browser flex flex-col h-full min-h-0 text-xs">
       <div className="remote-location px-3 py-2 border-b border-border-subtle flex items-center gap-2">
         <nav ref={location} style={{scrollbarWidth:'thin'}} aria-label="远端文件位置" className="flex flex-1 items-center gap-1 overflow-x-auto" title={target.host + ':' + (effectiveRoot || '')}>
-          <button aria-current={inspectFile&&!locatedPath?'location':undefined} onClick={()=>move('')}>{effectiveRoot?.split('/').filter(Boolean).pop() || target.host}</button>
-          {path.split('/').filter(Boolean).map((name,i,items)=><React.Fragment key={i}><span aria-hidden="true">›</span><button onClick={()=>move(items.slice(0,i+1).join('/'))}>{name}</button></React.Fragment>)}
+          <button aria-current={!path&&!locatedPath?'location':undefined} onClick={()=>move('')}>{effectiveRoot?.split('/').filter(Boolean).pop() || target.host}</button>
+          {path.split('/').filter(Boolean).map((name,i,items)=><React.Fragment key={i}><span aria-hidden="true">›</span><button aria-current={i===items.length-1?'location':undefined} onClick={()=>move(items.slice(0,i+1).join('/'))}>{name}</button></React.Fragment>)}
         </nav>
         {onResetProjectRoot && projectRoot && <button className="shrink-0 whitespace-nowrap text-accent" onClick={onResetProjectRoot}>返回会话目录</button>}
         {inspectFile && previewMode && cache && <button className="shrink-0 whitespace-nowrap" onClick={()=>{setTreeNeeded(true);onPreview(false)}}>在文件树中定位</button>}
@@ -200,17 +213,15 @@ function RemoteDirectory({
         </div>
       )}
       <div className="flex-col flex-1 min-h-0" style={{display:previewMode && cache ? 'none':'flex'}}>
-            <div className="flex gap-3 px-3 py-2">
-              <button
-                disabled={!path || !online}
-                onClick={() => move(path.split('/').slice(0, -1).join('/'))}
-              >
-                上一级
-              </button>
-              <button disabled={!online} onClick={() => reload((n) => n + 1)}>
-                刷新
-              </button>
-            </div>
+            <DirectoryNavigation disabled={!online || task} canGoUp={!!path} up={()=>move(path.split('/').slice(0,-1).join('/'))}
+              refresh={()=>reload(n=>n+1)}>
+              {!inspectFile && !previewMode && <>
+                <button type="button" title="新建文件夹" aria-label="新建文件夹" disabled={!online || task || pane.ptyId==null}
+                  onClick={()=>setCreatingFolder(true)}><Icon name="folderPlus"/><span>新建文件夹</span></button>
+                <button type="button" title={'上传到「'+((path || effectiveRoot)?.split('/').filter(Boolean).pop() || target.host)+'」'} aria-label="上传" disabled={!online || task || pane.ptyId==null}
+                  onClick={()=>void transfer(path,'upload')}><Icon name="up"/><span>上传</span></button>
+              </>}
+            </DirectoryNavigation>
             {downloadReason&&<p className="px-3 py-2 text-text-muted">{downloadReason}</p>}
             {initialFile && (downloadReason||err) && <button onClick={()=>void transfer([initialPath,initialFile].filter(Boolean).join('/'),'download')}>下载此文件…</button>}
             {treeNeeded && <WorkspaceTree key={target.key+':'+refresh} root={inspectFile?'':path} revealPath={inspectFile&&!previewMode?locatedPath:undefined} load={load} disabled={task||!online}
@@ -219,11 +230,27 @@ function RemoteDirectory({
                 else if(inspectFile)inspectFile(e.path)
                 else void transfer(e.path,'preview')
               }}
+              navigateFolders={!inspectFile} remove={!inspectFile && !previewMode ? setDeleteEntry : undefined}
               enter={e=>{if(e.kind==='dir')move(e.path)}}
               drag={(ev,e)=>{const full=reference(e.path);ev.dataTransfer.setData('application/x-ttmux-reference',JSON.stringify({host:target.host,path:full}));ev.dataTransfer.setData('text/plain',full)}}
               menu={(ev,e)=>{ev.preventDefault();void copyRemoteReference(target.host,reference(e.path))}}
               download={e=>void transfer(e.path,'download')}/>}
       </div>
+      {deleteEntry && online && effectiveRoot && pane.ptyId!=null && <RemoteFileDeleteDialog name={deleteEntry.name}
+        parent={[effectiveRoot.replace(/\/$/,''),...deleteEntry.path.split('/').slice(0,-1)].join('/') || '/'}
+        close={()=>setDeleteEntry(null)} remove={async ()=>{
+          await api.files(pane.ptyId!,target.key,crypto.randomUUID(),'delete-file',deleteEntry.path,0,projectRoot)
+          setProgress('')
+          setErr('')
+          if(cache?.name===deleteEntry.path)setCache(null)
+          reload(n=>n+1)
+        }}/>}
+      {creatingFolder && effectiveRoot && pane.ptyId!=null && <RemoteFolderCreateDialog host={target.host}
+        parent={[effectiveRoot.replace(/\/$/,''),path].filter(Boolean).join('/') || '/'} close={()=>setCreatingFolder(false)}
+        create={async name=>{
+          await api.createFolder(pane.ptyId!,target.key,path,name,projectRoot)
+          move([path,name].filter(Boolean).join('/'))
+        }}/>}
     </div>
   )
 }

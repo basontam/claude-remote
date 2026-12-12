@@ -1,7 +1,7 @@
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {afterEach,expect,it,vi} from 'vitest'
-import {readLivePage} from '../src/main/transcriptReader'
+import {readLivePage,onTranscriptChanged} from '../src/main/transcriptReader'
 import type {RemoteAttach} from '../src/main/remoteAttach'
 
 const launch=vi.hoisted(()=>vi.fn())
@@ -55,4 +55,20 @@ it('连接更换时拒绝旧连接的在途读取，新连接继续使用原游�
   fresh.reply({offset:41})
   await expect(next).resolves.toMatchObject({stdout:'{"offset":41}'})
   await vi.advanceTimersByTimeAsync(60000)
+})
+
+it('追加通知独立于读取响应，旧连接关闭后不再通知', async()=>{
+  vi.useFakeTimers()
+  const client={lifetime:new AbortController()} as RemoteAttach
+  const changed=vi.fn()
+  onTranscriptChanged(changed)
+  const f=processFixture()
+  const page=readLivePage(client,'fixture','connection',{watch:true})
+  f.reply({transcriptChanged:true})
+  f.reply({offset:20})
+  await expect(page).resolves.toEqual({stdout:'{"offset":20}'})
+  expect(changed).toHaveBeenCalledWith(client)
+  await vi.advanceTimersByTimeAsync(60000)
+  f.reply({transcriptChanged:true})
+  expect(changed).toHaveBeenCalledTimes(1)
 })

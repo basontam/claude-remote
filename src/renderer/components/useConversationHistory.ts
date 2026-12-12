@@ -220,7 +220,7 @@ function writeCachedTimeline(key: string, timeline: ConversationTimeline): void 
   } catch { /* best-effort cache */ }
 }
 
-export function useConversationHistory(source:ConversationBinding, key:string, active:boolean,onHistoryEvents?:(update:ConversationHistoryUpdate)=>void){
+export function useConversationHistory(source:ConversationBinding, key:string, connected:boolean, syncActive:boolean,onHistoryEvents?:(update:ConversationHistoryUpdate)=>void){
   const cursor=useRef(emptyTimeline()),binding=useRef('')
   const pendingUser=useRef<ConversationEvent>(),pendingCommands=useRef<ConversationEvent[]>([]),listener=useRef(onHistoryEvents)
   const updates=useRef<ConversationHistoryUpdate[]>([])
@@ -237,6 +237,9 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
     }
   },[revision,source])
   const [timeline,setTimeline]=useState(cursor.current)
+  const agentHints=useRef<ReturnType<typeof collectKnownAgentHints>>([])
+  const runningAgents=useCallback(()=>agentHints.current.some(a=>a.active&&a.childId&&!a.shell),[])
+  const active=connected&&(syncActive||runningAgents())
   const [activity,setActivity]=useState<ConversationActivity>()
   const [status,setStatus]=useState(''),[olderError,setOlderError]=useState('')
   const [loadingOlder,setLoadingOlder]=useState(false), scope=useRef<Scope>()
@@ -253,6 +256,7 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
 
   const publish=useCallback((next:ConversationTimeline, cacheKey?:string)=>{
     if(cursor.current===next)return
+    if(cursor.current.records!==next.records)agentHints.current=collectKnownAgentHints(next.records)
     cursor.current=next
     setTimeline(next)
     if(cacheKey)schedulePersist(cacheKey, next)
@@ -290,7 +294,7 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
       const cur=cursor.current
       const force=forceReconcileRef.current
       forceReconcileRef.current=false
-      const known=cur.identity&&cur.offset>0?collectKnownAgentHints(cur.records):undefined
+      const known=cur.identity&&cur.offset>0?agentHints.current:undefined
       return window.ttmux.remote.transcript(id,cur.identity,cur.offset,known?.length?known:undefined,force||undefined)
     },page=>{
       const {next,reset,user,commands,update,ended}=advanceHistory(cursor.current,page,pendingUser.current,firstRead,pendingCommands.current)
@@ -305,11 +309,11 @@ export function useConversationHistory(source:ConversationBinding, key:string, a
         updates.current.push({...source,...update})
         bumpRevision(revision=>revision+1)
       }
-    },setStatus,kind=>setActivity(kind.kind==='stop'?undefined:kind))
+    },setStatus,kind=>setActivity(kind.kind==='stop'?undefined:kind),runningAgents)
     const current:Scope={id,refresh:poll.refresh,loading:false}
     scope.current=current
     return ()=>{poll.stop();if(scope.current===current)scope.current=undefined}
-  },[source,key,active,publish])
+  },[source,key,active,publish,runningAgents])
 
   const earlier=useCallback(async (beforeCommit?:()=>void)=>{
     const context=scope.current, initial=cursor.current

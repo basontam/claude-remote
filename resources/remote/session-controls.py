@@ -1318,6 +1318,7 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
         else ""
     )
     bg_overlay = None if fenced else _parse_bg_task_overlay(lines)
+    send_hint = _detect_send_now_hint(controls) if fenced else None
     state = "unknown"
     if bg_overlay is not None:
         state = "busy" if bg_overlay["running"] else "unknown"
@@ -1328,7 +1329,7 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
               for line in controls)
           or (wrapped_control_tail and re.search(r"(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)", wrapped_control_tail, re.I))):
         state = "menu"
-    elif (any(INTERRUPT_HINT.search(line.strip()) or
+    elif (send_hint or any(INTERRUPT_HINT.search(line.strip()) or
               re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
               for line in controls)
           or (wrapped_control_tail and INTERRUPT_HINT.search(wrapped_control_tail))):
@@ -1420,10 +1421,9 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
     )
     if (state == "busy" and fenced
             and (expected_title is not None or re.fullmatch("─{5,}", lines[top_y].strip()) or strong_footer)
-            and busy_empty and busy_interrupt
+            and busy_empty and (busy_interrupt or send_hint)
             and not any(re.fullmatch(r"\s*--\s*(?:NORMAL|VISUAL(?: LINE)?)\s*--\s*", line, re.I) for line in controls)):
         result["nativeInput"] = "busy"
-        send_hint = _detect_send_now_hint(controls)
         if send_hint:
             result["sendNowHint"] = send_hint
         above_queue_scan = lines[max(0, top_y - 10):max(0, top_y)]
@@ -1479,7 +1479,48 @@ def cli_version(lines, sample):
     return banners[-1] if banners else sampled
 
 
-def default_send_now(req, pid, version, tty, tty_device, verify_pane):
+def sudo_pty_chain(pid, pane_pid, pane_device, inner_device):
+    """核实从启用 use_pty 的 sudo 经监控进程到前台 docker exec 的进程链。"""
+    def process_stat(pid):
+        name, tail = Path("/proc", pid, "stat").read_text().rsplit(")", 1)
+        return name.partition("(")[2], tail.split()
+
+    name, child = process_stat(pid)
+    if name != "docker" or int(child[4]) != inner_device or child[2] != child[5]:
+        return
+    monitor_pid = child[1]
+    for parent, device in ((monitor_pid, inner_device), (pane_pid, pane_device)):
+        name, fields = process_stat(parent)
+        if name != "sudo" or int(fields[4]) != device:
+            return
+        if not re.search(r"^Uid:\s+\d+\s+0\s", Path("/proc", parent, "status").read_text(), re.M):
+            return
+        if parent == monitor_pid:
+            if fields[1] != pane_pid or fields[3] != monitor_pid or child[3:6] != fields[3:6]:
+                return
+        elif fields[2] != fields[5]:
+            return
+    return (pid, child[19], monitor_pid, pane_pid, fields[19])
+
+
+def nested_sudo_tty_raw(pid, pane_pid, pane_device, inner_device):
+    if not pane_pid:
+        return False
+    chain = sudo_pty_chain(pid, pane_pid, pane_device, inner_device)
+    if not chain:
+        return False
+    inner = "/dev/pts/" + str(os.minor(inner_device))
+    info = os.lstat(inner)
+    if not stat.S_ISCHR(info.st_mode) or info.st_rdev != inner_device:
+        return False
+    # 内层终端由监控进程持有，只查询终端设置。
+    settings = subprocess.check_output(["sudo", "-n", "--", "/usr/bin/stty", "-F", inner, "-a"],
+                                       stderr=subprocess.DEVNULL, text=True, timeout=2)
+    flags = set(settings.replace(";", " ").split())
+    return {"-ixon", "-icanon"} <= flags and sudo_pty_chain(pid, pane_pid, pane_device, inner_device) == chain
+
+
+def default_send_now(req, pid, version, tty, tty_device, verify_pane, pane_pid=None):
     # 当前值班版本与已核实进程的配置目录须一致。存在自定义文件时一律保留普通 Enter。
     if not isinstance(version, str) or not re.fullmatch(r"2\.\d+\.\d+", version):
         return False
@@ -1499,79 +1540,18 @@ def default_send_now(req, pid, version, tty, tty_device, verify_pane):
         fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
-            if not stat.S_ISCHR(info.st_mode) or info.st_rdev != tty_device:
+            if not stat.S_ISCHR(info.st_mode):
                 return False
             attrs = termios.tcgetattr(fd)
-            return not (attrs[0] & termios.IXON or attrs[3] & termios.ICANON) and verify_pane()
+            if attrs[0] & termios.IXON or attrs[3] & termios.ICANON:
+                return False
+            return (info.st_rdev == tty_device or nested_sudo_tty_raw(pid, pane_pid, info.st_rdev, tty_device)) and verify_pane()
         except termios.error:
             return False
         finally:
             os.close(fd)
     except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.SubprocessError):
         return False
-
-
-def native_queue_snapshot(path, sid, previous=None):
-    # 只打开已绑定工作目录的会话账本。首次取尾部，之后只从原偏移读取。
-    try:
-        if path.resolve(strict=True) != path:
-            return
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            st = os.fstat(stream.fileno())
-            identity = (st.st_dev, st.st_ino)
-            limit = 64*1024 if previous else 256*1024
-            start = previous[2] if previous else max(0, st.st_size-limit)
-            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size == 0
-                    or not 0 <= st.st_size-start <= limit or previous and previous[:2] != identity):
-                return
-            stream.seek(start)
-            data = stream.read(st.st_size-start+1)
-            after = os.fstat(stream.fileno())
-            if (len(data) != st.st_size-start or data and not data.endswith(b"\n")
-                    or (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-                return
-        if not previous and start:
-            data = data.partition(b"\n")[2]
-        pending = 0
-        boundary = start == 0 or previous is not None
-        session_seen = previous is not None
-        for line in data.splitlines():
-            row = json.loads(line)
-            if row.get("sessionId") == sid:
-                session_seen = True
-                if row.get("type") == "system" and row.get("subtype") == "turn_duration" and pending == 0:
-                    boundary = True
-            if row.get("type") != "queue-operation":
-                continue
-            if previous or row.get("sessionId") != sid:
-                return
-            op = row.get("operation")
-            if op == "enqueue":
-                pending += 1
-            elif op in ("dequeue", "remove") and pending:
-                pending -= 1
-            else:
-                return
-        if boundary and session_seen and pending == 0:
-            return (*identity, st.st_size)
-    except (OSError, ValueError, TypeError, AttributeError):
-        return
-
-
-def native_queue_screen_clear(lines, top, bottom, allow_draft_hint=False):
-    # 需要可见的输入框、上方活动区和下方原生底栏，同时排除队列及审批的原生提示。
-    if (top < 3 or bottom >= len(lines)-1
-            or not any(re.match(r"^\s*[✢✳✶✻✽·*]\s+\S", row) for row in lines[:top])):
-        return False
-    blocked = (
-        r"^\s*(?:Queued\b|Press up to (?:edit|select)\b)|"
-        r"\bto edit the selected message\b|taking your message back|do you want to proceed|"
-        r"allow this tool|esc to deny|tab to amend|\[[0-9]+ (?:lines?|blocks?) (?:hidden|truncated)"
-    )
-    if any(re.search(blocked + r"|\bto send now\b", row, re.I) for row in lines[:top]):
-        return False
-    footer_pattern = blocked if allow_draft_hint else blocked + r"|\bto send now\b"
-    return not any(re.search(footer_pattern, row, re.I) for row in lines[bottom+1:])
 
 
 def ensure_extended_keys():
@@ -1625,14 +1605,14 @@ def native_draft_matches(lines, cursor, text, expected_title=None):
     )
     if top < 0:
         return False
-    return native_queue_screen_clear(lines, top, y+1, allow_draft_hint=True) and draft_echo_matches(lines, cursor, text, top)
+    return draft_echo_matches(lines, cursor, text, top)
 
 
 def draft_echo_matches(lines, cursor, text, top):
     """Match the pasted text inside verified prompt borders, including wrapped rows."""
     x, y = cursor
     if top+1 == y:
-        collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines)?\]", lines[y])
+        collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines?)?\]", lines[y])
         if collapsed and int(collapsed[1] or 0) == text.count("\n"):
             return x == len(lines[y])
     remaining = text
@@ -2057,8 +2037,14 @@ class Control:
         fmt = "#{pid}:#{session_id}:#{session_created}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_in_mode}|#{window_panes}|#{session_windows}|#{cursor_x}|#{cursor_y}"
         if captured:
             fmt += "|#{pane_tty}"
+        if req["op"] == "send-now":
+            fmt += "|#{bracket_paste_flag}"
         snapshot = tmux("display", "-p", "-t", self.target, fmt)
         identity, pane, pid, dead, mode, panes, windows, x, y, *tty = snapshot.split("|")
+        if req["op"] == "send-now":
+            self.paste_flag = tty[1]
+            if self.paste_flag not in ("", "1"):
+                raise NativeOnly("远端终端未开启括号粘贴，请在终端模式中核对")
         if (identity, pane, dead, mode, panes, windows) != (req["identity"], self.pane, "0", "0", "1", "1"):
             raise NativeOnly("请在终端模式中核对当前窗格")
         process = claude_process(pid, req["sid"])
@@ -2105,7 +2091,7 @@ class Control:
             process_stat = Path("/proc", process, "stat").read_text().rsplit(")", 1)[1].split()
             if int(process_stat[19]) != ticks:
                 raise NativeOnly("读取期间远端会话进程已更换")
-            self.tty_proof = (tty[0], int(process_stat[4]), same_pane)
+            self.tty_proof = (tty[0], int(process_stat[4]), same_pane, pid)
             self.screen_binding = (identity, pid, tty[0])
         else:
             stripped = SGR.sub("", capture).rstrip()
@@ -2136,7 +2122,7 @@ class Control:
         actual = "#{session_attached}:#{pane_dead}:#{pane_in_mode}:#{window_linked}:#{session_grouped}:#{pane_synchronized}:#{cursor_x}:#{cursor_y}"
         if self.req["op"] == "send-now":
             actual += ":#{bracket_paste_flag}:#{pid}:#{session_id}:#{session_created}:#{pane_pid}:#{pane_tty}"
-            expected += ":1:" + ":".join(self.screen_binding)
+            expected += ":" + self.paste_flag + ":" + ":".join(self.screen_binding)
         result = tmux("if-shell", "-F", "-t", self.pane, "#{==:" + actual + "," + expected + "}",
                       command, "display-message -p changed")
         if result == "changed":
@@ -2212,53 +2198,39 @@ class Control:
             version = self.deployment_version()
         return default_send_now(self.req, self.instance, version, *self.tty_proof)
 
-    def send_now_log(self):
-        # 工作目录与会话 UUID 来自已核验的启动参数，直接定位日志，不遍历其他项目或会话。
-        _, config, project = launch_paths(arguments(self.instance), deployment_status(), self.req["sid"])
-        for target, source in MOUNTS.items():
-            if project.is_relative_to(source):
-                directory = str(PurePosixPath(target, *project.relative_to(source).parts))
-                name = re.sub(r"[^a-zA-Z0-9]", "-", directory)
-                if len(name) > 200:
-                    break
-                return config/"projects"/name/(self.req["sid"] + ".jsonl")
-        raise NativeOnly("未核实当前会话的原生队列账本")
-
     def send_now(self):
         text = send_now_text(self.req.get("text"))
         lines, view = self.screen(True)
         sample, hook = read_samples(self.req)
         version = cli_version(lines, sample)
         expected_title = getattr(self, "session_name", None)
-        located = _locate_prompt_box(lines, self.cursor[1], expected_title)
-        top_y, bottom_y = (located[1], located[2]) if located else (self.cursor[1] - 1, self.cursor[1] + 1)
+        # chat:sendNow 由 CLI 按原生顺序处理已有队列和草稿。任务通知也会出现在
+        # queue-operation 中，不能据此或根据屏幕上的 Queued 提示拒绝插话。
         if (view.get("nativeInput") != "busy" or hook.get("kind") == "approval"
-                or self.req.get("generation") != self.generation or not self.send_now_allowed(version)
-                or not native_queue_screen_clear(lines, top_y, bottom_y)):
-            raise NativeOnly("无法核实独占、空队列及可编辑的原生输入框")
-        log = self.send_now_log()
-        ledger = native_queue_snapshot(log, self.req["sid"])
-        if not ledger:
-            raise NativeOnly("无法核实原生队列为空")
+                or self.req.get("generation") != self.generation or not self.send_now_allowed(version)):
+            raise NativeOnly("请核对连接和原生输入框状态")
         buf = "ttmux-send-now-" + secrets.token_hex(16)
+        paste_flag = self.paste_flag
         payload = text.encode("utf-8")
+        # tmux 3.4 即使已开启括号粘贴也会返回空字段。此时与直接写入 PTY 一样
+        # 显式封装一次，-r 保留换行转换后的原始字节，避免 -p 再次添加括号。
+        if not paste_flag:
+            payload = b"\x1b[200~" + payload.replace(b"\n", b"\r") + b"\x1b[201~"
+        paste_option = "-p" if paste_flag else "-r"
         may_have_pasted = False
         try:
             subprocess.run(["tmux","load-buffer","-b",buf,"-"], input=payload,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=2)
             if subprocess.check_output(["tmux","save-buffer","-b",buf,"-"], stderr=subprocess.DEVNULL, timeout=2) != payload:
                 raise NativeOnly("本次原生粘贴缓冲区与待发正文不一致")
-            before, current = self.screen(True)
+            _, current = self.screen(True)
             _, hook = read_samples(self.req)
-            located_before = _locate_prompt_box(before, self.cursor[1], expected_title)
-            b_top, b_bottom = (located_before[1], located_before[2]) if located_before else (self.cursor[1] - 1, self.cursor[1] + 1)
-            if (current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
-                    or not native_queue_screen_clear(before, b_top, b_bottom) or not self.send_now_allowed(version)
-                    or not (ledger := native_queue_snapshot(log, self.req["sid"], ledger))):
-                raise NativeOnly("发送前原生输入或队列已变化")
+            if (self.paste_flag != paste_flag or current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
+                    or not self.send_now_allowed(version)):
+                raise NativeOnly("发送前原生输入状态已变化")
             may_have_pasted = True
             try:
-                self.guarded_command("paste-buffer -p -d -b " + buf + " -t " + self.pane)
+                self.guarded_command("paste-buffer " + paste_option + " -d -b " + buf + " -t " + self.pane)
             except Unsent:
                 may_have_pasted = False
                 raise
@@ -2270,11 +2242,13 @@ class Control:
                 if not native_draft_matches(rows, self.cursor, text, expected_title):
                     continue
                 _, hook = read_samples(self.req)
-                if (hook.get("kind") == "approval" or not self.send_now_allowed(version)
-                        or not native_queue_snapshot(log, self.req["sid"], ledger)):
+                if hook.get("kind") == "approval" or not self.send_now_allowed(version):
                     break
                 # 同一个 tmux 命令发送完整组合键，避免只留下半个组合键。
-                self.keys(*detect_send_now_keys(rows, self.cursor[1] + 1))
+                if self.req.get("queueOnly") is True:
+                    self.keys("C-x", "Enter")
+                else:
+                    self.keys(*detect_send_now_keys(rows, self.cursor[1] + 1))
                 return {"submission":"written"}
             return {"submission":"uncertain"}
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):

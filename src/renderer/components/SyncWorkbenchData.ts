@@ -38,10 +38,10 @@ export type Bookmark = Address & {id:string; name:string}
 export type Direction = 'upload'|'download'
 export type Mode = 'download'|'realtime'|'paused'
 export type Watcher = Pair & {host:string; mode?:Mode; paused:boolean; status:string; lastError?:string; conflicts:number; conflictPaths?:string[]; gitStatus?:string}
-export type Change = {kind:string; path:string; sourceBytes:number; isDir?:boolean}
+export type Change = {kind:string; path:string; sourceBytes:number; isDir?:boolean; isSensitive?:boolean}
 export type SourceCounts = {regularFiles:number; gitFiles:number; excludedFiles:number; unreadable:number; warnings:string[]}
 export type BackgroundEvent = Pair & {seq:number; at:string; host:string; direction:Direction|'compare'; kind:string; path:string; sourceBytes:number|null; isDir:boolean}
-export type Preview = {sourceCounts?:SourceCounts; token:string; bootstrap:boolean; blockedReason:string|null; needsOverwrite:string[]; skippedSymlinks?:string[]; changes:Change[]}
+export type Preview = {sourceCounts?:SourceCounts; token:string; bootstrap:boolean; blockedReason:string|null; needsOverwrite:string[]; skippedSymlinks?:string[]; sensitive?:string[]; protectedDirectoryDeletes?:Record<string,string[]>; changes:Change[]}
 export type EventLine = {at:string; text:string}
 export type Receipt = {at:string; host:string; message:string; id?:string; workspace?:string; session?:string; title?:string;
   local?:string; remote?:string; direction?:Direction|'compare'; file?:string; backgroundKind?:string; sourceCounts?:SourceCounts; byteBasis?:'archive'|'files'; result?:'成功'|'失败'|'已取消'|'已阻止'|'待处理'|'已变更';
@@ -52,6 +52,13 @@ export type ConnectionCheck = {at:string; result?:Diagnosis; error?:string}
 export const diagnosisKey=(host:string,remote:string)=>JSON.stringify([host,remote.replace(/\/+$/,'')])
 export type Saved = {host:string; selected:Record<string,string>; pairs:Record<string,Pair>; jobs:Record<string,string>;
   checks:Record<string,string>; diagnoses?:Record<string,ConnectionCheck>; history:Receipt[]; workspaces:Bookmark[]; activeWorkspaceId?:string}
+export function normalizedDirectoryPair(pair:Pair):Pair {
+  const local=pair.local.trim(),remote=pair.remote.trim()
+  if(!/^(?:[a-z]:[\\/]|\\\\[^\\]+\\)/i.test(local) || !remote.startsWith('/') ||
+    remote.split('/').includes('..') || /[\x00-\x1f\x7f]/.test(pair.local+pair.remote))
+    throw Error('请输入有效的本机和远端绝对路径')
+  return {local,remote}
+}
 export const blank = {local:'',remote:''}
 export const directions = {upload:'上传',download:'下载',compare:'双端比对'}
 export const modes = {download:'自动下载',realtime:'双向实时',paused:'暂停'}
@@ -63,11 +70,26 @@ export const errorText = (e:unknown)=>(e instanceof Error?e.message:String(e)).r
 export const when = (at:string)=>new Date(at).toLocaleString('zh-CN',{hour12:false})
 export const kindName = (kind:string)=>({Add:'新增',Modify:'修改',Delete:'删除',Attrib:'属性',Conflict:'冲突',Skipped:'跳过'}[kind] || kind)
 export const plannedBytes = (changes:Change[])=>changes.reduce((sum,c)=>sum+(c.kind==='Delete'||c.isDir?0:c.sourceBytes),0)
-export function previewGate(plan:Preview,del:boolean,overwrite:boolean) {
-  const deletes=plan.changes.filter(c=>c.kind==='Delete').length
+export function previewGate(plan:Preview,del:boolean,overwrite:boolean,approvedPaths:readonly string[]=[]) {
+  const sensitive=new Set(plan.sensitive)
+  const approved=new Set(approvedPaths.filter(path=>sensitive.has(path)))
+  const parents=new Set<string>()
+  for(const path of approved){
+    for(let i=path.lastIndexOf('/');i>0;i=path.lastIndexOf('/',i-1))parents.add(path.slice(0,i))
+  }
+  const protectedDeletes=new Map(Object.entries(plan.protectedDirectoryDeletes??{}))
+  const changes=plan.changes.filter(c=>{
+    if(c.isDir && c.kind==='Delete' && protectedDeletes.has(c.path))
+      return protectedDeletes.get(c.path)!.every(path=>approved.has(path))
+    if(c.isDir && c.isSensitive)return parents.has(c.path)
+    return !sensitive.has(c.path)||approved.has(c.path)
+  })
+  const deletes=changes.filter(c=>c.kind==='Delete').length
+  const included=new Set(changes.map(c=>c.path))
+  const conflicts=Array.isArray(plan.needsOverwrite)?plan.needsOverwrite.filter(path=>included.has(path)):[]
   const blocked=typeof plan.blockedReason==='string'?(plan.blockedReason||'引擎已阻止本次传输。'):
     plan.blockedReason!==null || !Array.isArray(plan.needsOverwrite)?'当前引擎未提供完整的来源及覆盖检查，请更新引擎后重新预览。':''
-  return {deletes,blocked,canExecute:!blocked && (!deletes || del) && (!plan.needsOverwrite?.length || overwrite)}
+  return {changes,deletes,conflicts,blocked,canExecute:!blocked && (!deletes || del) && (!conflicts.length || overwrite)}
 }
 
 export function loadSaved():Saved {

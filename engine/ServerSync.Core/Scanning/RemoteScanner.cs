@@ -408,8 +408,9 @@ public sealed class RemoteScanner(ProcessRunner? runner = null)
                     sb.Append(" -o ");
                 }
 
-                // 目录名与通配都按 -name 匹配，命中即整枝剪掉
-                sb.Append("-name ").Append(ShellQuote(rules[i]));
+                // 匹配目录时剪掉整个子树，敏感名称沿用 Windows 的大小写规则。
+                sb.Append(Workspace.DefaultSensitivePatterns.Contains(rules[i],StringComparer.Ordinal)
+                    ? "-iname " : "-name ").Append(ShellQuote(rules[i]));
             }
 
             sb.Append(" \\) -prune -o ");

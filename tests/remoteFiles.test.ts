@@ -6,12 +6,13 @@ import { tmpdir } from 'os'
 const electron = vi.hoisted(() => ({
   handlers: new Map<string, Function>(),
   save: vi.fn(),
+  pick: vi.fn(),
   quit: [] as Function[],
 }))
 vi.mock('electron', () => ({
   app: { on: (_name: string, f: Function) => electron.quit.push(f) },
   BrowserWindow: { fromWebContents: () => ({}) },
-  dialog: { showSaveDialog: electron.save },
+  dialog: { showSaveDialog: electron.save, showOpenDialog: electron.pick },
   ipcMain: { handle: (n: string, f: Function) => electron.handlers.set(n, f) },
 }))
 import { discoverDirectory, resolveClientForRoot, setupRemoteFiles } from '../src/main/remoteFiles'
@@ -68,9 +69,30 @@ describe('resolveClientForRoot 受管跨项目边界校验', () => {
   })
 })
 
-// PATH contains a private SSH stub which executes ONLY the bundled read helper on this machine.
+it('在选择文件或启动远端命令之前拦截无效路径，取消选择时直接返回', async () => {
+  const check = vi.fn()
+  const lifetime = new AbortController()
+  const event = {sender: {send: vi.fn(), isDestroyed: () => false}}
+  setupRemoteFiles(async () => ({
+    target: {key: 'fixture', root: '/workspace/claude/demo', host: 'fixture', session: 'demo'},
+    lifetime,
+  }), check)
+  const files = electron.handlers.get('remote:files')!
+  const create = electron.handlers.get('remote:create-folder')!
+  electron.pick.mockClear()
+  await expect(files(event, 1, 'upload', 'upload', '../outside', 0, 'fixture')).rejects.toThrow('路径无效')
+  await expect(files(event, 1, 'delete', 'delete-file', 'nested/..', 0, 'fixture')).rejects.toThrow('路径无效')
+  await expect(create(event, 1, 'fixture', '', 'a/b')).rejects.toThrow('名称无效')
+  expect(electron.pick).not.toHaveBeenCalled()
+  electron.pick.mockResolvedValueOnce({canceled: true, filePaths: []})
+  await expect(files(event, 1, 'cancel', 'upload', 'nested', 0, 'fixture')).resolves.toBeNull()
+  expect(electron.pick.mock.calls[0][1].properties).toContain('multiSelections')
+  expect(check).toHaveBeenCalledTimes(4)
+})
+
+// 仅在临时目录中通过本地替身运行内置脚本。
 describe.skipIf(process.platform === 'win32')('remote file transfer through isolated stdio', () => {
-  it('lists the configured root, preserves binary bytes and rejects symlinks and partial downloads', async () => {
+  it('uploads and deletes in the opened directory, preserves binary bytes and rejects unsafe or partial transfers', async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), 'ttmux-files-test-')))
     const root = join(dir, 'project'),
       bin = join(dir, 'bin'),
@@ -118,6 +140,47 @@ describe.skipIf(process.platform === 'win32')('remote file transfer through isol
       const payload = Buffer.from([0, 254, 13, 10, 65])
       await writeFile(join(root, "July's 预算.bin"), payload)
       await symlink(dir, join(root, 'outside'))
+      const createFolder = (path:string,name:string) => electron.handlers.get('remote:create-folder')!(event,1,'fixture',path,name)
+      await createFolder('', "设计's 📁")
+      expect(await readdir(root)).toContain("设计's 📁")
+      await expect(createFolder('', "设计's 📁")).rejects.toThrow('同名')
+      await expect(createFolder('', "July's 预算.bin")).rejects.toThrow('同名')
+      await expect(createFolder('', '../other')).rejects.toThrow('名称无效')
+      await expect(createFolder('outside', 'other')).rejects.toThrow()
+      const localFile = join(dir, "测试's 📄.bin")
+      await writeFile(localFile, payload)
+      electron.pick.mockResolvedValue({canceled:false,filePaths:[localFile]})
+      expect(await call('upload', "设计's 📁")).toBe("测试's 📄.bin")
+      const uploaded = join(root, "设计's 📁", "测试's 📄.bin")
+      expect(await readFile(uploaded)).toEqual(payload)
+      await writeFile(localFile,'changed')
+      await expect(call('upload', "设计's 📁")).rejects.toThrow('同名')
+      expect(await readFile(uploaded)).toEqual(payload)
+      expect(await readdir(join(root, "设计's 📁"))).toEqual(["测试's 📄.bin"])
+      expect(await readdir(root)).not.toContain("测试's 📄.bin")
+      await writeFile(join(root, "测试's 📄.bin"), 'root copy')
+      await expect(call('delete-file', "设计's 📁")).rejects.toThrow('普通文件')
+      await expect(call('delete-file', 'outside')).rejects.toThrow('普通文件')
+      await expect(call('delete-file', "outside/测试's 📄.bin")).rejects.toThrow()
+      await expect(call('delete-file', '')).rejects.toThrow()
+      await expect(call('delete-file', '../saved.bin')).rejects.toThrow()
+      expect(await call('delete-file', "设计's 📁/测试's 📄.bin")).toBe(true)
+      expect(await readdir(join(root, "设计's 📁"))).toEqual([])
+      expect(await readFile(join(root, "测试's 📄.bin"), 'utf8')).toBe('root copy')
+      await expect(call('delete-file', "设计's 📁/测试's 📄.bin")).rejects.toThrow('不存在')
+      const secondFile = join(dir, '空文件 📄.md')
+      await writeFile(secondFile, '')
+      electron.pick.mockResolvedValueOnce({canceled:false,filePaths:[localFile,secondFile]})
+      expect(await call('upload', "设计's 📁")).toBe('2 个文件')
+      expect(await readFile(join(root, "设计's 📁", '空文件 📄.md'), 'utf8')).toBe('')
+      expect(await readFile(uploaded, 'utf8')).toBe('changed')
+      const thirdFile = join(dir, '不应部分上传.md')
+      await writeFile(thirdFile, 'check')
+      electron.pick.mockResolvedValueOnce({canceled:false,filePaths:[thirdFile,secondFile]})
+      await expect(call('upload', "设计's 📁")).rejects.toThrow('同名')
+      expect(await readdir(join(root, "设计's 📁"))).not.toContain('不应部分上传.md')
+      electron.pick.mockResolvedValueOnce({canceled:true,filePaths:[]})
+      expect(await call('upload', '')).toBeNull()
       const page = await call('list', '')
       expect(page.entries).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: 'outside', kind: 'unsupported' })]),
@@ -159,5 +222,5 @@ describe.skipIf(process.platform === 'win32')('remote file transfer through isol
       vi.unstubAllEnvs()
       await rm(dir, { recursive: true, force: true })
     }
-  }, 20000)
+  }, 90000)
 })

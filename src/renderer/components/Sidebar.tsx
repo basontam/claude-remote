@@ -4,6 +4,7 @@ import UpdateBar from './UpdateBar'
 import { leafPaneIds, workspaceLabel } from '../utils/workspaceSession'
 
 import Icon from './WorkbenchIcon'
+import type { Pair } from './SyncWorkbenchData'
 import SidebarToggle from './SidebarToggle'
 import AntigravityWorkingSpinner from './AntigravityWorkingSpinner'
 import RemoteSessionPopover, { type RemoteSessionCandidate } from './RemoteSessionPopover'
@@ -34,7 +35,7 @@ interface Props {
   onRefreshRemoteHosts: () => void
   onRemoteHostChange: (host: string) => void
   loadRemoteSessions: (host: string) => Promise<RemoteSessionCandidate[]>
-  onNewRemote: (host: string, name?: string) => Promise<void>
+  onNewRemote: (host: string, name?: string, pair?: Pair) => Promise<void>
   onRestoreRemote: (host: string, session: RemoteSessionCandidate) => Promise<void>
   onLocal: () => void
   notifications: Notification[]
@@ -227,9 +228,9 @@ export default function Sidebar({ products, themes, panes, workspaces, activeId,
               {hosts.map(host=><option key={host} value={host}>{host}</option>)}
             </select>
           </label>
-          {popoverHost !== null && <RemoteSessionPopover host={popoverHost} anchor={remoteAdd}
+          {popoverHost !== null && <RemoteSessionPopover key={popoverHost} host={popoverHost} anchor={remoteAdd}
             loadSessions={loadRemoteSessions}
-            onCreate={async (host, name) => { setRemoteCollapsed(false); await onNewRemote(host, name) }}
+            onCreate={async (host, name, pair) => { setRemoteCollapsed(false); await onNewRemote(host, name, pair) }}
             onRestore={async (host, session) => { setRemoteCollapsed(false); await onRestoreRemote(host, session) }}
             onCancel={()=>setPopoverHost(null)}/>}
         </div>

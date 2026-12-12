@@ -122,9 +122,9 @@
 .update-confirm-notes{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr);gap:8px;padding:7px 9px;max-height:calc(42vh - 12px);overflow:auto;scrollbar-gutter:auto}
 .update-confirm-notes::-webkit-scrollbar-corner{background:transparent}
 .update-confirm-notes-label{font-size:12px;font-weight:600;color:var(--desk-muted)}
-.update-confirm-sections{display:grid;gap:10px}
-.update-confirm-section h3{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--desk-ink)}
-.update-confirm-section ul{margin:0;padding-left:18px;display:grid;gap:4px;font-size:13px;line-height:1.55;color:var(--desk-ink);list-style:disc}
+.dialog-action-group{display:inline-flex;align-items:center;gap:8px}
+.update-confirm-highlights{margin:0;padding-left:18px;display:grid;gap:4px;font-size:13px;line-height:1.55;color:var(--desk-ink);list-style:disc}
+.update-confirm-release-link{justify-self:start;font-size:12px;color:var(--desk-link);text-decoration:underline;text-underline-offset:2px}
 .update-confirm-fallback{margin:0;font-size:13px;line-height:1.6;color:var(--desk-muted)}
 .workspace-tools-inner{max-width:1000px;margin:0 auto;padding:clamp(16px,3vw,40px)}
 .workspace-tools-page .workspace-tools-inner{max-width:1150px;margin:0}
@@ -294,11 +294,15 @@
   .terminal-actions{gap:2px}
   .terminal-actions button{padding-inline:5px}
 }
+@container (max-width:820px){
+  .terminal-actions:has(.directory-sync-trigger) button span{display:none}
+  .terminal-actions:has(.directory-sync-trigger) button{padding-inline:6px}
+}
 @container (max-width:560px){
   .terminal-actions button span{display:none}
   .terminal-actions button{padding-inline:6px}
 }
-@container (max-width:400px){
+@container (max-width:460px){
   .terminal-command:has(.chat-mode){height:auto;padding-block:5px;row-gap:4px}
   #chat-toolbar-slot:not(:empty){grid-row:2;grid-column:1 / -1;justify-self:center}
 }

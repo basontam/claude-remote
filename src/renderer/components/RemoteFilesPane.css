@@ -1,0 +1,14 @@
+.remote-file-dialog { width: min(510px, calc(100vw - 24px)); max-height: 80vh; padding: 16px; border: 1px solid var(--desk-line); border-radius: 12px; color: var(--desk-ink); background: var(--desk-plane); box-shadow: var(--desk-shadow); }
+.remote-file-dialog::backdrop { background: #0004; }
+.remote-file-dialog[open] { display: flex; flex-direction: column; gap: 12px; margin: auto; }
+.remote-file-dialog h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.remote-file-dialog .wbicon { flex: none; margin: 0; }
+.remote-file-dialog-name { display: grid; gap: 5px; }
+.remote-file-dialog-name input { min-width: 0; }
+.remote-file-dialog > p { overflow-wrap: anywhere; }
+.remote-file-dialog > footer { display: flex; flex-flow: row nowrap; flex: none; align-items: center; justify-content: flex-end; gap: 8px; }
+.remote-file-dialog-name input, .remote-file-dialog footer button { min-height:32px; padding:0 9px; border:1px solid var(--desk-line); border-radius:7px; background:var(--desk-plane); color:var(--desk-ink); font:inherit; }
+.remote-file-dialog footer button:hover:enabled { background:var(--desk-field); }
+.remote-file-dialog footer button:disabled { opacity:.5; }
+.remote-file-dialog .dialog-action-group { display:inline-flex; gap:8px; }
+.remote-file-dialog :focus-visible { outline:2px solid var(--desk-link); outline-offset:-2px; }

@@ -6,6 +6,7 @@ import RemoteRelaySettings from './RemoteRelaySettings'
 import StatusQuotas from './StatusQuotas'
 import brandIcon from '../../../resources/icon-64.png?url'
 import ClientUpdateCard from './ClientUpdateCard'
+import {FileEntryLabel} from './FileTypeIcon'
 import './SettingsPanel.css'
 
 interface CustomCommand {
@@ -143,7 +144,7 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
   const [hotkeyMsg, setHotkeyMsg] = useState('')
   const [quotaStatus,setQuotaStatus]=useState('')
   const [configuringQuota,setConfiguringQuota]=useState(false)
-  const [remoteFolder, setRemoteFolder] = useState<{ path: string; parent: string; children: string[] } | null>(null)
+  const [remoteFolder, setRemoteFolder] = useState<{ path: string; parent: string; children: string[]; files:string[] } | null>(null)
   const [browsingRemote, setBrowsingRemote] = useState(false)
   const [workspaceBrowseErr, setWorkspaceBrowseErr] = useState('')
   const browseHost = usageHost || remoteHost || ''
@@ -508,11 +509,12 @@ export default function SettingsPanel({ onClose, section, onNavigate, syncSurfac
                           disabled={browsingRemote}
                           onClick={() => void openRemoteWorkspaceBrowser(nextPath)}
                         >
-                          {name}
+                          <FileEntryLabel name={name} kind="dir"/>
                         </button>
                       )
                     })}
-                    {!remoteFolder.children.length && <span className="settings-remote-empty">此目录下无子文件夹</span>}
+                    {remoteFolder.files.map(name=><div key={name} className="directory-file"><FileEntryLabel name={name}/></div>)}
+                    {!remoteFolder.children.length && !remoteFolder.files.length && <span className="settings-remote-empty">空目录</span>}
                   </div>
                 </div>
               )}

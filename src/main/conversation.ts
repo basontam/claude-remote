@@ -176,7 +176,7 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
     const reconcileAgents=reconcileTargets.map(a=>a.childId?{key:a.key,childId:a.childId}:{key:a.key})
     try{
       const requestStartedAt = Date.now()
-      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,watch:true,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
       const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
       if(!current())throw Error('会话目录或连接已切换')
       const captureKey=key+page.identity

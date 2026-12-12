@@ -123,6 +123,23 @@ describe('消息写入适配器', () => {
     }
   })
 
+  it('原生排队与插话按键只发送一次，空草稿直接触发 sendNow',async()=>{
+    vi.useFakeTimers()
+    const {client,target,terminals}=fake()
+    try{
+      await vi.advanceTimersByTimeAsync(0)
+      for(const [text,keys] of [['先排队','\x18\r'],['补充','\x18\x13']]){
+        const pending=client.submitDirectSteer(target(),text,keys)
+        await vi.advanceTimersByTimeAsync(120)
+        expect(await pending).toBe('written')
+      }
+      expect(client.writePromptKey(target(),'\x18\x13')).toBe(true)
+      expect(terminals[0].write.mock.calls.flat()).toEqual([
+        '\x1b[200~先排队\x1b[201~','\x18\r','\x1b[200~补充\x1b[201~','\x18\x13','\x18\x13',
+      ])
+    }finally{client.close();vi.useRealTimers()}
+  })
+
   it('终端草稿清空（clearDraft）仅发送无害的 Ctrl+E/Ctrl+U/Backspace，不发送 Ctrl+C 或 Esc', async () => {
     const {client,target,terminals}=fake()
     try {

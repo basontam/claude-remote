@@ -389,6 +389,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
           prev.phase===next.phase &&
           prev.screenBusy===next.screenBusy &&
           prev.backgroundRunning===next.backgroundRunning &&
+          prev.backgroundAgentCount===next.backgroundAgentCount &&
           prev.backgroundShellCount===next.backgroundShellCount &&
           prev.backgroundShellLabel===next.backgroundShellLabel &&
           prev.backgroundOverlay?.kind===next.backgroundOverlay?.kind &&
@@ -490,7 +491,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         if(previewSource.current.tracker!==tracker||previewDirty!==tracker){samplePreview();return}
         previewDirty=undefined
         publishPreview(tracker,tracker.draw(readTerminalPreviewScreen(term)))
-      },90)
+      },50)
     }
     const renderPreview=term.onRender(samplePreview)
     const invalidatePreview=()=>{

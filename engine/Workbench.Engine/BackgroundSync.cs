@@ -27,7 +27,9 @@ internal static partial class Program
     static string GitKey(GitRepositoryState repo, SortedDictionary<string,string> refs) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new {repo.IsRepository,repo.Head,Branch=repo.IsDetached?string.Empty:repo.Branch,refs})));
 
-    static PairBaseline FromAligned(Preview plan) => new(plan.Local.ToDictionary(p=>p.Key,p=>Stamp(p.Value)!),
+    static PairBaseline FromAligned(Preview plan) => new(plan.Local
+        .Where(pair=>Stamp(pair.Value)==Stamp(plan.Remote.GetValueOrDefault(pair.Key)))
+        .ToDictionary(pair=>pair.Key,pair=>Stamp(pair.Value)!),
         GitKey(plan.Git.Local,plan.LocalRefs),GitKey(plan.Git.Remote,plan.RemoteRefs));
 
     static string GitLabel(Preview plan) => plan.Git.Local is {HasHead:true} ? "已验证 "+plan.Git.Local.Head :
@@ -187,6 +189,11 @@ internal static partial class Program
                     continue;
                 }
                 var desired=fromRemote?ChangeFlow.RemoteToLocal:ChangeFlow.LocalToRemote;
+                if ((fromRemote?remote:local)==null && item.IsDir && plan.ProtectedDirectories.Contains(item.Path))
+                {
+                    held.Add(item.Path);
+                    continue;
+                }
                 var source=(fromRemote?plan.Remote:plan.Local).GetValueOrDefault(item.Path);
                 var target=(fromRemote?plan.Local:plan.Remote).GetValueOrDefault(item.Path);
                 // 上一轮可能已回收目标但未收到回执；恢复的原来源只能保留或补回。

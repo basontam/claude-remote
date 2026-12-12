@@ -131,3 +131,6 @@
 .wb .workbench-themes button[aria-pressed=true],.wb :is(.workbench-products,.workbench-themes) button:hover{background:var(--desk-selected);color:var(--desk-ink)}
 .wb .ss-crumb{min-width:0}
 .wb .ss-crumb button{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+
+.wb .sssensitive label {display:flex;align-items:baseline;gap:6px}
+.wb .sssensitive code {overflow-wrap:anywhere}

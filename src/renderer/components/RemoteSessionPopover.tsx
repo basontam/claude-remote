@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { errorText, hasSessionConversation, sessionPreviewLine, sessionSubtitle, type RemoteSessionCandidate } from './SyncWorkbenchData'
 export type { RemoteSessionCandidate } from './SyncWorkbenchData'
+import { OptionalDirectoryBinding } from './DirectoryPairFields'
+import { normalizedDirectoryPair, type Pair } from './SyncWorkbenchData'
 import Icon from './WorkbenchIcon'
 import './RemoteSessionPopover.css'
 
@@ -8,7 +10,7 @@ interface Props {
   host: string
   anchor: React.RefObject<HTMLButtonElement | null>
   loadSessions: (host: string) => Promise<RemoteSessionCandidate[]>
-  onCreate: (host: string, name?: string) => Promise<void>
+  onCreate: (host: string, name?: string, pair?: Pair) => Promise<void>
   onRestore: (host: string, session: RemoteSessionCandidate) => Promise<void>
   onCancel: () => void
 }
@@ -34,6 +36,7 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
   const dialog = useRef<HTMLDialogElement>(null)
   const [mode, setMode] = useState<'create' | 'restore'>('create')
   const [name, setName] = useState('')
+  const [pair, setPair] = useState<Pair | null>(null)
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [revision, retry] = useState(0)
@@ -107,7 +110,7 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
   const visible = sessions.filter(s => [s.titleText, s.displayName, s.workingDirectory, s.id, s.summary, s.excerpt]
     .some(value => value?.toLowerCase().includes(needle)))
   const selected = visible.find(s => s.id === selectedId)
-  const canConfirm = !!host && !busy && (!feedback || feedback.failed) && (mode === 'create' || !!selected)
+  const canConfirm = !!host && !busy && (!feedback || feedback.failed) && (mode === 'create' ? !pair || !!(pair.local.trim() && pair.remote.trim()) : !!selected)
 
   async function confirm() {
     if (submitting.current || !canConfirm) return
@@ -115,7 +118,7 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
     setBusy(true)
     setFeedback(undefined)
     try {
-      if (mode === 'create') await onCreate(host, name.trim() || undefined)
+      if (mode === 'create') await onCreate(host, name.trim() || undefined, pair ? normalizedDirectoryPair(pair) : undefined)
       else if (selected) await onRestore(host, selected)
       if (mounted.current) onCancel()
     } catch (error) {
@@ -126,13 +129,13 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
     }
   }
 
-  return <dialog ref={dialog} className="remote-session-popover" aria-label="远端会话" aria-modal="true"
+  return <dialog ref={dialog} className="remote-session-popover" data-binding={mode === 'create' && !!pair} aria-label="远端会话" aria-modal="true"
     onCancel={e => e.preventDefault()}
     onPointerDownCapture={e => { outsidePress.current = e.isPrimary && e.button === 0 && outsideDialog(e); outsideRelease.current = false }}
     onPointerUpCapture={e => { outsideRelease.current = e.isPrimary && e.button === 0 && outsideDialog(e) }}
     onPointerCancel={() => { outsidePress.current = false }}
     onClick={e => {
-      if (outsidePress.current && outsideRelease.current && e.detail > 0 && outsideDialog(e)) onCancel()
+      if (!busy && outsidePress.current && outsideRelease.current && e.detail > 0 && outsideDialog(e)) onCancel()
       outsidePress.current = outsideRelease.current = false
     }}>
     <div className="remote-session-body">
@@ -142,10 +145,11 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
       </div>
       <h3>{host ? (mode === 'create' ? `在 ${host} 新建会话` : `从 ${host} 恢复 Claude 会话`) : '尚未选择 SSH 主机'}</h3>
       {!host ? <p className="remote-session-empty">请先在远端工作区选择本机 SSH 配置中的主机。</p>
-      : mode === 'create' ? <label className="remote-session-field">会话名称 <span>（可选）</span>
+      : mode === 'create' ? <><label className="remote-session-field">会话名称 <span>（可选）</span>
         <input value={name} placeholder="使用默认名称" disabled={busy}
           onChange={e => { setName(e.target.value); setFeedback(undefined) }}
           onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void confirm() } }}/></label>
+        <OptionalDirectoryBinding host={host} pair={pair} setPair={setPair} disabled={busy}/></>
       : <>
         <input className="remote-session-search" type="search" aria-label="搜索远端 Claude 会话" placeholder="搜索会话名称、目录或 Session ID"
           value={query} disabled={busy} onChange={e => setQuery(e.target.value)}/>
@@ -168,9 +172,9 @@ export default function RemoteSessionPopover({ host, anchor, loadSessions, onCre
     </div>
     <footer className="remote-session-footer">
       {feedback && <p className="remote-session-result" role={feedback.failed ? 'alert' : 'status'}>{feedback.message}</p>}
-      <button type="button" onClick={onCancel}>取消</button>
+      <span className="dialog-action-group"><button type="button" disabled={busy} onClick={onCancel}>取消</button>
       <button type="button" className="remote-session-confirm" disabled={!canConfirm} aria-busy={busy} onClick={() => void confirm()}>
-        {busy ? (mode === 'create' ? '正在新建…' : '正在恢复…') : (mode === 'create' ? '确认新建' : '确认恢复')}</button>
+        {busy ? (mode === 'create' ? '正在新建…' : '正在恢复…') : (mode === 'create' ? '确认新建' : '确认恢复')}</button></span>
     </footer>
   </dialog>
 }

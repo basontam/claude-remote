@@ -1,0 +1,9 @@
+.file-navigation-tools { display:flex; gap:6px; align-items:center; padding:4px 8px; border-bottom:1px solid var(--desk-line); }
+.file-navigation-tools button { display:inline-flex; align-items:center; gap:6px; min-height:32px; padding:0 6px; border-radius:6px; }
+.file-navigation-tools button:hover:enabled { background:var(--desk-field); }
+.file-navigation-tools button:disabled { opacity: .5; }
+.remote-file-browser { container: remote-files / inline-size; }
+.file-navigation-tools, .file-navigation-actions { flex-wrap: nowrap; white-space: nowrap; }
+.file-navigation-actions { display: inline-flex; align-items: center; gap: 4px; margin-inline-start: auto; }
+@container remote-files (max-width: 335px) { .file-navigation-tools > button span { display: none; } }
+@container remote-files (max-width: 260px) { .file-navigation-actions button span { display: none; } }

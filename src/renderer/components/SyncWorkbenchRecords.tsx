@@ -3,9 +3,13 @@ import Icon from './WorkbenchIcon'
 import {directoryKey,directions,duration,errorText,kindName,plannedBytes,previewGate,size,when} from './SyncWorkbenchData'
 import type {Address,BackgroundEvent,Change,Detail,Direction,Preview,Receipt,Saved,SourceCounts} from './SyncWorkbenchData'
 
-export function Sheet({title,close,children,footer,alert=false}:{title:string;close:()=>void;children:React.ReactNode;footer?:React.ReactNode;alert?:boolean}){
+export function Sheet({title,close,children,footer,alert=false,inline=false}:{inline?:boolean;title:string;close:()=>void;children:React.ReactNode;footer?:React.ReactNode;alert?:boolean}){
   const ref=useRef<HTMLDialogElement>(null)
-  useEffect(()=>{const d=ref.current!;d.showModal();return ()=>d.close()},[])
+  useEffect(()=>{const d=ref.current;if(d){d.showModal();return ()=>d.close()}},[])
+  if(inline)return <section className="ssinline">
+    <h2>{title}</h2>
+    <div className="sssheetbody">{children}</div>{footer && <footer>{footer}</footer>}
+  </section>
   return <dialog ref={ref} className="wbsheet" aria-label={title} role={alert?'alertdialog':'dialog'} onCancel={e=>{e.preventDefault();close()}}>
     <header><h2>{title}</h2><button className="ssicon" aria-label="关闭窗口" onClick={close}><Icon name="close"/></button></header>
     <div className="sssheetbody">{children}</div>{footer && <footer>{footer}</footer>}
@@ -26,29 +30,42 @@ function Inventory({counts}:{counts:SourceCounts}){
   </div>
 }
 
-export function PreviewSheet({plan,direction,pair,close,execute}:{plan:Preview;direction:Direction;pair:Address;close:()=>void;execute:(del:boolean,overwrite:boolean)=>void}){
+export function PreviewSheet({plan,direction,pair,close,execute,inline}:{inline?:boolean;plan:Preview;direction:Direction;pair:Address;close:()=>void;execute:(del:boolean,overwrite:boolean,approvedPaths:string[])=>void}){
   const [del,setDel]=useState(false),[overwrite,setOverwrite]=useState(false)
-  const gate=previewGate(plan,del,overwrite),down=direction==='download',target=down?'本机':'远端'
+  const [approved,setApproved]=useState<string[]>([])
+  const gate=previewGate(plan,del,overwrite,approved),down=direction==='download',target=down?'本机':'远端'
   const counts=new Map<string,number>()
-  plan.changes.forEach(c=>counts.set(c.kind,(counts.get(c.kind)||0)+1))
-  return <Sheet title={directions[direction]+'预览'} close={close} footer={<><button onClick={close}>取消</button><button className="ssprimary" disabled={!gate.canExecute} onClick={()=>execute(del,overwrite)}>同步并验证</button></>}>
+  gate.changes.forEach(c=>counts.set(c.kind,(counts.get(c.kind)||0)+1))
+  return <Sheet inline={inline} title={directions[direction]+'预览'} close={close} footer={<><button onClick={close}>取消</button><button className="ssprimary" disabled={!gate.canExecute} onClick={()=>execute(del,overwrite,approved)}>同步并验证</button></>}>
     <b><Icon name={down?'down':'up'}/>{down?'远端 → 本机':'本机 → 远端'}</b>
     <div className="ssroute"><small>读取</small><code>{down?pair.remote:pair.local}</code><small>写入 · {target}</small><code>{down?pair.local:pair.remote}</code></div>
-    <p>{['Add','Modify','Delete',...Array.from(counts.keys()).filter(k=>!['Add','Modify','Delete'].includes(k))].map(k=>kindName(k)+' '+(counts.get(k)||0)).join('　')}　·　来源文件 {size(plannedBytes(plan.changes))}</p>
+    <p>{['Add','Modify','Delete',...Array.from(counts.keys()).filter(k=>!['Add','Modify','Delete'].includes(k))].map(k=>kindName(k)+' '+(counts.get(k)||0)).join('　')}　·　来源文件 {size(plannedBytes(gate.changes))}</p>
     {!!plan.skippedSymlinks?.length && <p className="subtle">已自动跳过 {plan.skippedSymlinks.length} 个符号链接（不跨端同步）：{plan.skippedSymlinks.slice(0,5).join('、')}{plan.skippedSymlinks.length>5?' 等':''}</p>}
     {plan.bootstrap && plan.sourceCounts && <Inventory counts={plan.sourceCounts}/>}
-    <Changes items={plan.changes}/>
-    <details><summary>传输方式</summary><p>{plan.bootstrap?'首包传输，清单仅含纳入同步的变更。':'增量传输，完成后重新扫描并核对 Git。'}</p><small>纳入本次计划 {plan.changes.filter(c=>!c.isDir && c.kind!=='Delete').length} 个待写文件。{plan.bootstrap && !plan.sourceCounts && '此版引擎未回报源端计数。'}</small></details>
+    <Changes items={gate.changes}/>
+    {gate.changes.length < plan.changes.length && <small>本次跳过 {plan.changes.length-gate.changes.length} 项受保护的文件或目录变更。</small>}
+    <details><summary>传输方式</summary><p>{plan.bootstrap?'首包传输，清单仅含纳入同步的变更。':'增量传输，完成后重新扫描并核对 Git。'}</p><small>纳入本次计划 {gate.changes.filter(c=>!c.isDir && c.kind!=='Delete').length} 个待写文件。{plan.bootstrap && !plan.sourceCounts && '此版引擎未回报源端计数。'}</small></details>
     {gate.blocked?<p role="alert" className="ssnotice">传输已停止 · {gate.blocked}</p>:<>
-      {!!plan.needsOverwrite?.length && <div className="ssnotice"><b>目标端存在独立改动</b><ul>{plan.needsOverwrite.map(path=><li key={path}><code>{path}</code></li>)}</ul>
+      {!!gate.conflicts.length && <div className="ssnotice"><b>目标端存在独立改动</b><ul>{gate.conflicts.map(path=><li key={path}><code>{path}</code></li>)}</ul>
         <label><input type="checkbox" checked={overwrite} onChange={e=>setOverwrite(e.target.checked)}/>采用{down?'远端':'本机'}版本覆盖上述冲突文件</label></div>}
+      {!!plan.sensitive?.length && <fieldset className="ssnotice sssensitive">
+        <legend>敏感文件</legend><p>默认跳过。勾选的文件仅授权本次同步。</p>
+        {[...new Set(plan.sensitive)].map(path=><label key={path}>
+          <input type="checkbox" checked={approved.includes(path)} onChange={e=>{
+            const checked=e.target.checked
+            setDel(false)
+            setOverwrite(false)
+            setApproved(current=>checked?[...current,path]:current.filter(p=>p!==path))
+          }}/><code>{path}</code>
+        </label>)}
+      </fieldset>}
       {!!gate.deletes && <label className="ssnotice"><input type="checkbox" checked={del} onChange={e=>setDel(e.target.checked)}/>同意删除{target}清单中列出的 {gate.deletes} 项</label>}
     </>}
   </Sheet>
 }
 
-export function RecordSheet({row,detail,close}:{row:Receipt;detail?:Detail;close:()=>void}){
-  return <Sheet title={(row.direction?directions[row.direction]:'同步')+'记录'} close={close} footer={<button onClick={close}>关闭</button>}>
+export function RecordSheet({row,detail,close,inline}:{inline?:boolean;row:Receipt;detail?:Detail;close:()=>void}){
+  return <Sheet inline={inline} title={(row.direction?directions[row.direction]:'同步')+'记录'} close={close} footer={<button onClick={close}>关闭</button>}>
     <strong>{row.title || row.workspace || row.host}</strong><p>{when(row.at)}　{row.result}</p>
     <div className="ssroute"><small>工作区 · SSH</small><span>{[row.workspace,row.host].filter(Boolean).join(' · ')}</span>
       {row.session && <><small>Session ID</small><code>{row.session}</code></>}

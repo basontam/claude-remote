@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,17 +10,18 @@ import types
 import unittest
 from unittest.mock import patch
 
-if 'fcntl' not in sys.modules:
+if os.name == 'nt':
     fake_fcntl = types.ModuleType('fcntl')
     fake_fcntl.LOCK_EX = 2
     fake_fcntl.flock = lambda *_args, **_kwargs: None
-    sys.modules['fcntl'] = fake_fcntl
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'resources/remote/host/serversync-session'
 loader = importlib.machinery.SourceFileLoader('serversync_session', str(SCRIPT))
 spec = importlib.util.spec_from_loader('serversync_session', loader)
 mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
+# 仅对宿主脚本模拟文件锁，避免影响其他测试模块的导入。
+with patch.dict(sys.modules, {'fcntl': fake_fcntl} if os.name == 'nt' else {}):
+    loader.exec_module(mod)
 
 SID = '5656ef47-9e6a-4781-beb8-ef6f468f6a93'
 
@@ -34,6 +37,26 @@ def make_proc_entry(root: Path, pid: int, ppid: int, argv: list[str]):
 
 
 class ServerSyncSessionHostTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'process inventory uses Linux UID semantics')
+    def test_login_is_not_a_conversation_but_unidentified_interactive_cli_still_blocks(self):
+        with TemporaryDirectory() as temp:
+            proc = Path(temp) / 'proc'
+            proc.mkdir()
+            for pid, args in [(101, ['claude', 'auth', 'login', '--claudeai']),
+                              (102, ['node', '/bin/claude', 'auth', 'login']),
+                              (103, ['claude', '--resume']),
+                              (104, ['claude', '-p', 'auth', 'login']),
+                              (105, ['claude', '--resume', SID])]:
+                make_proc_entry(proc, pid, 1, args)
+                (proc / str(pid) / 'comm').write_text(args[0])
+                (proc / str(pid) / 'environ').write_bytes(b'')
+            script = mod.SCAN.replace("fs.readlinkSync('/proc/self/ns/pid')", "'test'")
+            script = script.replace("'/proc'", json.dumps(str(proc))).replace("'/proc/'", json.dumps(str(proc) + '/'))
+            env = {**os.environ, 'CLAUDE_CONFIG_DIR': str(Path(temp) / 'config')}
+            result = json.loads(subprocess.check_output(['node', '-e', script, SID], env=env, text=True))
+            self.assertEqual(sorted(result['unknown']), [103, 104])
+            self.assertEqual([row['pid'] for row in result['live']], [105])
+
     def test_has_unmapped_host_docker_exec_distinguishes_tmux_vs_external_clients(self):
         with TemporaryDirectory() as tmp:
             proc = Path(tmp)

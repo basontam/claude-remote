@@ -4,7 +4,7 @@ import type { RemoteSessionCandidate } from './components/RemoteSessionPopover'
 import React, { useState, useCallback, useEffect, useMemo, createContext, useContext, useRef } from 'react'
 import {createPortal} from 'react-dom'
 import { themes, ThemeName } from './utils/themeConfig'
-import {loadSaved as loadSyncSettings,pairKey} from './components/SyncWorkbenchData'
+import {loadSaved as loadSyncSettings,pairKey,type Pair} from './components/SyncWorkbenchData'
 import SyncWorkbench from './components/SyncWorkbench'
 import TitleBar from './components/TitleBar'
 import { ProductTabs, ThemeButtons, WorkbenchSidebarRail } from './components/WorkbenchSidebarControls'
@@ -125,13 +125,10 @@ export default function App() {
     document.addEventListener('focusin',focus);document.addEventListener('focusout',focus)
     return ()=>{document.removeEventListener('focusin',focus);document.removeEventListener('focusout',focus);if(native)window.ttmux.window.nativeKeys(false)}
   },[])
+  const [syncToolbarSlot, setSyncToolbarSlot] = useState<HTMLSpanElement | null>(null)
   const [syncSidebar,setSyncSidebar]=useState(true)
-  const [{pairs:sessionPairs,host:syncHost},setSyncPaths]=useState(()=>{
-    const {pairs,host}=loadSyncSettings()
-    return {pairs,host}
-  })
-  const syncPathsSaved=useCallback((pairs:typeof sessionPairs,host:string)=>setSyncPaths(previous=>
-    previous.pairs===pairs && previous.host===host?previous:{pairs,host}),[])
+  const [syncSettings, setSyncSettings] = useState(loadSyncSettings)
+  const { pairs: sessionPairs, host: syncHost } = syncSettings
   const [settingsSection,setSettingsSection]=useState('')
   const [syncDestination,setSyncDestination]=useState<{target:SettingsDestination;settingsTitle?:string}>()
   // The same mounted workbench owns active transfers and runtime jobs in both views.
@@ -791,14 +788,23 @@ export default function App() {
   }, [currentRemoteHost, selectRemoteHost])
 
   const remoteRequests = useRef(new Map<string, { id: string; name: string; running?:Promise<void> }>())
-  async function createRemote(host: string, customName?: string) {
+  function openCreatedWorkspace(name?: string, remote?: RemoteBinding, freshLaunch?: { title?: string; directory?: string }, pair?: Pair) {
+    if (pair) {
+      if (!remote?.claudeSessionId) throw Error('远端未返回会话标识，无法绑定同步目录')
+      const key = pairKey(remote.host, remote.claudeSessionId)
+      setSyncSettings(current => ({ ...current, pairs: { ...current.pairs, [key]: pair } }))
+      remote = { ...remote, attachmentRoot: pair.remote }
+    }
+    confirmNewWorkspace(name, remote, pair?.local, undefined, freshLaunch)
+  }
+  async function createRemote(host: string, customName?: string, pair?: Pair) {
     const name = customName?.trim() || `会话 ${workspaces.length + 1}`
     const key = JSON.stringify([host, customName?.trim() || ''])
     const request: {id:string; name:string; running?:Promise<void>} = remoteRequests.current.get(key) ?? {id:crypto.randomUUID(), name}
     if (request.running) return request.running
     remoteRequests.current.set(key, request)
     request.running = newRemoteSession(host, request.id, request.name).then(({remote, freshLaunch}) => {
-      confirmNewWorkspace(request.name, remote, '', undefined, freshLaunch)
+      openCreatedWorkspace(request.name, remote, freshLaunch, pair)
       remoteRequests.current.delete(key)
     }).finally(() => { request.running = undefined })
     return request.running
@@ -1624,7 +1630,7 @@ export default function App() {
   const localStart = currentPane?.localStart
   const localFileCwd = !currentPane?.remote && localStart && localStart.requestedCwd===currentPane?.cwd &&
     localStart.workspaceCwd===(activeWorkspace?.cwd || '') ? localStart.cwd : activeWorkspace?.cwd || currentPane?.cwd || ''
-  const connectionLabel=currentPane?.remote ? (currentPane.deferredRestore?'待恢复':terminalReady(currentPane)?'SSH 已连接':phase==='paused'||phase==='waiting'?'SSH 已断开':'SSH 连接中') :
+  const connectionLabel=currentPane?.remote ? (currentPane.deferredRestore?'待恢复':terminalReady(currentPane)?'SSH 已连接':phase==='paused' && currentPane.remoteStatus?.blockKind?'会话接入暂停':phase==='paused'||phase==='waiting'?'SSH 已断开':'SSH 连接中') :
     currentPane?.ptyId!=null?'本地终端已就绪':currentPane?.localStartError?'本地终端未就绪，点击本机重试':'正在打开终端'
   const syncSelection=settingsOpen?loadSyncSettings():undefined
   const usageHost=(module==='ServerSync'?syncSelection?.host:currentPane?.remote?.host) || syncSelection?.host || ''
@@ -1663,9 +1669,11 @@ export default function App() {
     <div className="h-full flex flex-col bg-term-bg text-text-primary">
       <TitleBar/>
       <div ref={attachSyncSurface} style={{display:module==='ServerSync'?'flex':'none',flex:1,minHeight:0}}/>
-      {createPortal(<SyncWorkbench products={products} themes={themes} onSettings={()=>setSettingsOpen(true)}
+      {createPortal(<SyncWorkbench toolbarSlot={module==='ttmux' && !settingsOpen && paletteOpen!=='panel' ? syncToolbarSlot : null}
+        toolbarSession={currentPane?.remote?.claudeSessionId ? {host:currentPane.remote.host,session:currentPane.remote.claudeSessionId,title:activeWorkspace?.name} : undefined}
+        products={products} themes={themes} onSettings={()=>setSettingsOpen(true)}
         sidebarRail={settingsDetail ? null : <WorkbenchSidebarRail products={products} themes={themes} dark={dark} onExpand={()=>setSyncSidebar(true)}/>}
-        visible={module==='ServerSync'||!!settingsDetail} onPairsSaved={syncPathsSaved} sidebarOpen={!settingsDetail && syncSidebar}
+        visible={module==='ServerSync'||!!settingsDetail} saved={syncSettings} save={setSyncSettings} sidebarOpen={!settingsDetail && syncSidebar}
         onSidebar={()=>setSyncSidebar(v=>!v)} navigation={syncDestination} onResume={()=>{if(!settingsDetail)setModule('ttmux')}}
         onResumeFailure={()=>{if(!settingsDetail)setModule('ServerSync')}}/>,syncSurface)}
       <div className="terminal-shell flex-1 flex overflow-hidden" style={{display:module==='ttmux'?'flex':'none'}}>
@@ -1738,6 +1746,7 @@ export default function App() {
 
         <main className="terminal-main">
           <header className="terminal-command" hidden={paletteOpen==='panel'}><div className="terminal-crumb"><Icon name="term"/><span>{hostLabel}</span><i>/</i><b>{activeWorkspace && workspaceLabel(activeWorkspace,currentPane?.remote?.root)}</b></div><span id="chat-toolbar-slot"/><div className="terminal-actions">
+            <span className="directory-sync-slot" ref={setSyncToolbarSlot}/>
             <button aria-label="文件" title="文件" aria-pressed={rightPaneType==='files'&&!focusMode} onClick={()=>{setFocusMode(false);toggleRightPane('files')}}><Icon name="folder"/><span>文件</span></button>
             <button aria-label="项目交接" title="项目交接" aria-pressed={rightPaneType==='memory'&&!focusMode} onClick={()=>{setFocusMode(false);toggleRightPane('memory')}}><Icon name="book"/><span>项目交接</span></button>
             <button aria-label={focusMode?'退出专注':'专注'} title={focusMode?'退出专注':'专注'} aria-pressed={focusMode} onClick={()=>setFocusMode(v=>!v)}><Icon name="focus"/><span>{focusMode?'退出专注':'专注'}</span></button>
@@ -1876,7 +1885,7 @@ export default function App() {
         <NewWorkspaceDialog
           defaultName={`会话 ${workspaces.length + 1}`}
           currentHost={currentPane?.remote?.host}
-          onConfirm={(name, remote, freshLaunch) => { setShowNewWsDialog(false); confirmNewWorkspace(name, remote, '', undefined, freshLaunch) }}
+          onConfirm={(name, remote, freshLaunch, pair) => { openCreatedWorkspace(name, remote, freshLaunch, pair); setShowNewWsDialog(false) }}
           onCancel={() => setShowNewWsDialog(false)}
         />
       )}

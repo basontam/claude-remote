@@ -2,7 +2,7 @@ import {createElement} from 'react'
 import {renderToStaticMarkup} from 'react-dom/server'
 import {describe,expect,it} from 'vitest'
 import {collectKnownAgentHints,type ConversationEvent} from '../src/shared/conversation'
-import ConversationAgents,{collectAgents} from '../src/renderer/components/ConversationAgents'
+import ConversationAgents,{collectAgents,runningAgentSummary} from '../src/renderer/components/ConversationAgents'
 
 function sidebar(connected:boolean,...updates:NonNullable<ConversationEvent['agent']>[]) {
   const agents=collectAgents(updates.map((agent,i)=>({id:String(i),kind:'agent',cwd:'',time:'',text:'',agent})))
@@ -10,6 +10,18 @@ function sidebar(connected:boolean,...updates:NonNullable<ConversationEvent['age
 }
 
 describe('子智能体历史分组',()=>{
+  it('主回合结束后保留三个已启动的代理，按任务通知逐个收尾，不叠加 CLI 计数',()=>{
+    const events:ConversationEvent[]=['a','b','c'].map(key=>({
+      kind:'agent',id:key,cwd:'',time:'',text:'',agent:{key,record:'update',phase:'running',childId:'child-'+key},
+    }))
+    events.push({kind:'end',id:'end',cwd:'',time:'',text:''})
+    expect(runningAgentSummary(collectAgents(events),3)).toMatchObject({count:3,confirmed:3})
+    for(const [i,key] of ['b','a','c'].entries()){
+      events.push({kind:'agent',id:'stop-'+key,cwd:'',time:'',text:'',agent:{key:'',taskId:'child-'+key,record:'notice',phase:'completed'}})
+      expect(runningAgentSummary(collectAgents(events)).confirmed).toBe(2-i)
+    }
+    expect(runningAgentSummary(collectAgents(events),1).confirmed).toBe(1)
+  })
   it('没有已完成任务时省略分组，离线排队任务仍可见',()=>{
     const pending={key:'a',name:'等待调度的检查',phase:'queued'} as const
     expect(sidebar(true,pending)).toContain('排队中')

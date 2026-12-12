@@ -1,5 +1,9 @@
+import {createElement} from 'react'
+import {renderToStaticMarkup} from 'react-dom/server'
+import {PreviewSheet,RecordSheet} from '../src/renderer/components/SyncWorkbenchRecords'
+import {OptionalDirectoryBinding} from '../src/renderer/components/DirectoryPairFields'
 import {describe,expect,it} from 'vitest'
-import {activate,blank,hasSessionConversation,loadSaved,mergeLegacy,pairKey,plannedBytes,previewGate,sessionPreviewLine,sessionSubtitle} from '../src/renderer/components/SyncWorkbenchData'
+import {activate,blank,hasSessionConversation,loadSaved,mergeLegacy,normalizedDirectoryPair,pairKey,plannedBytes,previewGate,sessionPreviewLine,sessionSubtitle} from '../src/renderer/components/SyncWorkbenchData'
 import type {Preview,RemoteSessionCandidate} from '../src/renderer/components/SyncWorkbenchData'
 
 const plan:Preview={token:'本次预览',bootstrap:false,blockedReason:null,needsOverwrite:['双方改动的文件'],changes:[
@@ -65,3 +69,62 @@ describe('远端会话对话过滤与副标题展示',()=>{
   })
 })
 
+
+describe('会话内手动同步',()=>{
+  const pair={host:'host',session:'session-a',local:'D:\\本机\\项目 A',remote:'/远端/资料 B'}
+
+  it('保留未放行文件的父目录及受保护空目录，只列出本次确实要删除的路径',()=>{
+    const review:Preview={...plan,needsOverwrite:[],sensitive:['项目/.env','项目/a.pem'],
+      protectedDirectoryDeletes:{项目:['项目/.env','项目/a.pem'],空目录:['空目录']},
+      changes:['项目','项目/.env','项目/a.pem','空目录'].map(path=>({path,kind:'Delete',sourceBytes:0,isDir:!path.includes('/')}))}
+    expect(previewGate(review,false,false)).toMatchObject({changes:[],deletes:0,canExecute:true})
+    expect(previewGate(review,false,false,['项目/.env','空目录'])).toMatchObject({deletes:1,canExecute:false})
+    expect(previewGate(review,true,false,review.sensitive).changes.map(c=>c.path)).toEqual(['项目','项目/.env','项目/a.pem'])
+  })
+  it('默认跳过敏感文件，放行后仍要求对应的删除和覆盖确认',()=>{
+    const sensitive=['.env','证书.pem']
+    const review:Preview={...plan,sensitive,needsOverwrite:['.env'],changes:[
+      {kind:'Modify',path:'.env',sourceBytes:20},{kind:'Delete',path:'证书.pem',sourceBytes:0}
+    ]}
+    expect(previewGate(review,false,false)).toMatchObject({deletes:0,conflicts:[],canExecute:true})
+    expect(previewGate(review,true,false,['.env'])).toMatchObject({conflicts:['.env'],canExecute:false})
+    expect(previewGate(review,false,true,['证书.pem'])).toMatchObject({deletes:1,canExecute:false})
+    expect(previewGate(review,true,true,sensitive).canExecute).toBe(true)
+    const html=renderToStaticMarkup(createElement(PreviewSheet,{inline:true,plan:review,direction:'upload',
+      pair,close:()=>{},execute:()=>{}}))
+    expect(html).toContain('默认跳过')
+    expect(html.match(/type="checkbox"/g)).toHaveLength(2)
+    expect(html).not.toContain('checked=')
+    expect(html).not.toContain('<dialog')
+  })
+
+  it.each(['upload','download'] as const)('保留 %s 的中文路径、组合字符和事件文字',direction=>{
+    const path='报告/核对 e\u0301 📁.txt'
+    const changes=[{kind:'Modify',path,sourceBytes:101}]
+    const preview=renderToStaticMarkup(createElement(PreviewSheet,{inline:true,direction,pair,
+      plan:{...plan,changes,needsOverwrite:[path]},close:()=>{},execute:()=>{}}))
+    const message='已校验 变更 📁'
+    const receipt=renderToStaticMarkup(createElement(RecordSheet,{inline:true,
+      row:{...pair,at:'2026-01-01T00:00:00Z',direction,message,result:'成功'},
+      detail:{changes,conflicts:[path],events:[{at:'2026-01-01T00:00:00Z',text:message}]},close:()=>{}}))
+    for(const view of [preview,receipt]){
+      for(const literal of [path,pair.local,pair.remote])expect(view).toContain(literal)
+      expect(view).not.toContain('�')
+    }
+    expect(receipt).toContain(message)
+    expect(preview).toContain('disabled')
+  })
+
+  it('新建会话默认可不绑定，启用后保留盘符和 UNC 路径',()=>{
+    const render=(value:typeof pair|null)=>renderToStaticMarkup(createElement(OptionalDirectoryBinding,{
+      host:pair.host,pair:value,disabled:false,setPair:()=>{}
+    }))
+    expect(render(null)).toContain('role="switch"')
+    expect(render(null)).not.toContain('浏览远端')
+    expect(render(pair)).toContain(pair.local)
+    const unc=String.raw`\\server\share\项目`
+    expect(normalizedDirectoryPair({local:' '+unc+' ',remote:' /远端 '})).toEqual({local:unc,remote:'/远端'})
+    expect(()=>normalizedDirectoryPair({local:'D:项目',remote:'/远端'})).toThrow()
+    expect(()=>normalizedDirectoryPair({local:pair.local,remote:'/远端/../其它'})).toThrow()
+  })
+})

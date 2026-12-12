@@ -3,7 +3,7 @@ import { execFile } from 'child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { IPty } from 'node-pty'
-import type { ControlTarget } from '../shared/sessionControls'
+import { QUEUE_SUBMIT_KEYS, type ControlTarget } from '../shared/sessionControls'
 import { binding, legacyLaunch, type RemoteBinding, type RemoteStatus } from '../shared/remoteWorkspace'
 import {
   attachCommand,
@@ -230,7 +230,7 @@ export function issueLaunchTicket(cmd: unknown) {
   return id
 }
 
-export const DIRECT_STEER_SEQUENCES = new Set(['\x18\x13', '\x1b[13;5u', '\x1b\r', '\x13'])
+export const DIRECT_STEER_SEQUENCES = new Set([QUEUE_SUBMIT_KEYS, '\x18\x13', '\x1b[13;5u', '\x1b\r', '\x13'])
 
 export function validateDirectSteerText(text: unknown): string | undefined {
   if (typeof text !== 'string' || !text.trim()) return '没有可立即送出的正文。'
@@ -1081,7 +1081,7 @@ export class RemoteAttach {
     const current=()=>!!proc && this.proc===proc && !this.stopped && this.status.phase==='connected' &&
       this.status.clientToken===target.token && this.status.identity===target.identity &&
       !!target.sid && this.target.claudeSessionId===target.sid && !!this.connectedSession
-    // Claude 的立即送出组合键可能刷新已有队列。缺少原生单条提交接口时，连粘贴也不能开始。
+    // 普通提交只发 Enter，插话通过专用的原生按键路径发送。
     if(mode!=='enter' || this.messageInFlight || !current() || typeof text!=='string' || !text.trim() ||
       /[\x00-\x08\x0b-\x1f\x7f-\x9f]/u.test(text))return 'unavailable'
     this.messageInFlight='enter'

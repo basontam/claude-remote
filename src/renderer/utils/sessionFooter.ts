@@ -261,7 +261,7 @@ export function sessionFooter(term:Pick<Terminal,'buffer'|'rows'|'cols'>):Sessio
   for(let i=y+2;i<Math.min(term.rows,y+12);i++){
     const text=row(i).replace(/\s{2,}Not logged in · run \/login\s*$/,'').trim()
     if(shortcutHint.test(text))shortcuts=true
-    if(/(?:^|·\s*|\s{2,})(?:esc to interrupt|esc to cancel[^·]*running)(?:$|\s*·)/i.test(text))interrupt=true
+    if(parseSendNowKeyHint(text)||/(?:^|·\s*|\s{2,})(?:esc to interrupt|esc to cancel[^·]*running)(?:$|\s*·)/i.test(text))interrupt=true
     if(/(?:^|·\s*|\s{2,})(?:esc to deny|tab to amend)(?:$|\s*·)|^(?:do you want to proceed|allow this tool)\b/i.test(text))approval=true
     if(/(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)/i.test(text))menu=true
     else if(prevNonEmpty && text && /(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)/i.test(`${prevNonEmpty} ${text}`))menu=true
@@ -520,7 +520,7 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
   let phase: LocalTerminalInput['phase']
   if (approval) phase = 'approval'
   else if (menu) phase = 'menu'
-  else if (interrupt) phase = 'busy'
+  else if (interrupt || sendNowHint) phase = 'busy'
   else if (emptyPrompt && ((!dimSuggestion && !namedTop) || hasFooterEvidence)) phase = 'idle'
   else if (namedTop && emptyPrompt && !hasFooterEvidence) phase = 'unknown'
   else phase = 'draft'
@@ -583,6 +583,7 @@ export interface TerminalRuntimeState {
   phase: 'idle' | 'draft' | 'busy' | 'approval' | 'menu' | 'unknown'
   screenBusy: boolean
   backgroundRunning: boolean
+  backgroundAgentCount?: number
   backgroundShellCount?: number
   backgroundShellLabel?: string
   backgroundOverlay?: BackgroundTaskOverlay
@@ -676,6 +677,11 @@ export function readTerminalRuntimeState(
   }
 
   let backgroundRunning = false
+  let backgroundAgentCount = inp.backgroundOverlay?.kind==='agent' && inp.backgroundOverlay.running ? 1 : 0
+  const observeAgents=(text:string)=>{
+    const match=/(?:^|[·,(]\s*|\s{2,})(?:running\s+|waiting for\s+)?(\d{1,4})\s+(?:(?:local|background)\s+)?(?:sub)?agents?(?:\s+(?:still\s+)?running)?(?=\s*(?:$|[·,↓()]|to (?:view|manage)\b))/i.exec(text.trim())
+    if(match)backgroundAgentCount=Math.max(backgroundAgentCount,Number(match[1]))
+  }
   let backgroundShellCount = 0
   let backgroundShellLabel: string | undefined
   let statusText: string | undefined
@@ -702,6 +708,7 @@ export function readTerminalRuntimeState(
     for (let i = bottom + 1; i < Math.min(term.rows, bottom + 12); i++) {
       const text = row(i)
       if (/^\[ttmux-/.test(text.trim())) break
+      observeAgents(text)
       if (runtimeBgPattern.test(text) || footerBgTaskPattern.test(text)) {
         backgroundRunning = true
       }
@@ -722,7 +729,10 @@ export function readTerminalRuntimeState(
       const text = row(idx)
       if (!text.trim()) { idx--; continue }
       checked++
-      if (runtimeBgPattern.test(text)) backgroundRunning = true
+      if(runtimeStickyNoticePattern.test(text)||runtimeSpinnerPattern.test(text)){
+        observeAgents(text)
+        if(runtimeBgPattern.test(text))backgroundRunning=true
+      }
       const shells = extractBackgroundShellCount(text)
       if (shells > 0) {
         backgroundRunning = true
@@ -748,6 +758,7 @@ export function readTerminalRuntimeState(
     }
   }
 
+  if(backgroundAgentCount>0)backgroundRunning=true
   const approval = f?.phase === 'approval' || inp.phase === 'approval'
   const screenBusy = !approval && Boolean(
     statusText ||
@@ -769,6 +780,7 @@ export function readTerminalRuntimeState(
     phase,
     screenBusy,
     backgroundRunning,
+    ...(backgroundAgentCount > 0 ? { backgroundAgentCount } : {}),
     ...(backgroundShellCount > 0 ? { backgroundShellCount } : {}),
     ...(backgroundShellLabel ? { backgroundShellLabel } : {}),
     ...(inp.backgroundOverlay ? { backgroundOverlay: inp.backgroundOverlay } : {}),

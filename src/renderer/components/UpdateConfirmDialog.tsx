@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react'
 import brandIcon from '../../../resources/icon-64.png?url'
-import { formatReleaseDate, parseReleaseNoteSections } from '../utils/releaseNotes'
+import { formatReleaseDate, releaseHighlights } from '../utils/releaseNotes'
 
 interface Props {
   open: boolean
@@ -22,7 +22,7 @@ export default function UpdateConfirmDialog({
   onConfirm,
 }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null)
-  const sections = useMemo(() => parseReleaseNoteSections(releaseNotes), [releaseNotes])
+  const highlights = useMemo(() => releaseHighlights(releaseNotes), [releaseNotes])
   const dateLabel = useMemo(() => formatReleaseDate(releaseDate), [releaseDate])
 
   useEffect(() => {
@@ -67,24 +67,21 @@ export default function UpdateConfirmDialog({
         <div className="update-confirm-notes-frame">
           <div className="update-confirm-notes" role="region" aria-label="主要更新内容">
             <div className="update-confirm-notes-label">主要更新内容</div>
-            {sections.length > 0 ? (
-              <div className="update-confirm-sections">
-                {sections.map((section, idx) => (
-                  <section key={idx} className="update-confirm-section">
-                    {section.heading && <h3>{section.heading}</h3>}
-                    <ul>
-                      {section.items.map((item, itemIdx) => (
-                        <li key={itemIdx}>{item}</li>
-                      ))}
-                    </ul>
-                  </section>
-                ))}
-              </div>
+            {highlights.length > 0 ? (
+              <ul className="update-confirm-highlights">
+                {highlights.map(text => <li key={text}>{text}</li>)}
+              </ul>
             ) : (
-              <p className="update-confirm-fallback">
-                本次更新包含体验优化与稳定性修复。点击「确定更新」后将在后台下载。
-              </p>
+              <p className="update-confirm-fallback">暂未获取到此版本的更新摘要。</p>
             )}
+            {version && <a className="update-confirm-release-link"
+              href={`https://github.com/basontam/claude-remote/releases/tag/v${encodeURIComponent(version)}`}
+              onClick={event => {
+                event.preventDefault()
+                void window.ttmux.url.openExternal(event.currentTarget.href)
+              }}>
+              在 GitHub 查看完整说明
+            </a>}
           </div>
         </div>
 

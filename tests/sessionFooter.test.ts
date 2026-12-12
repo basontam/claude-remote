@@ -186,6 +186,12 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
     expect(readTerminalInputState(viewport(['Queued · Press up to edit',...prompt,'Esc to interrupt · ctrl+x ctrl+s to send now'],2,2))).toEqual({
       phase:'busy',emptyPrompt:true,nativeInput:'busy',queuedOnScreen:true,sendNowHint:'ctrl+x ctrl+s',
     })
+    const queued=viewport([...prompt,'Queued · ctrl+x ctrl+s to send now'],1,2)
+    expect(sessionFooter(queued)?.phase).toBe('busy')
+    expect(readTerminalInputState(queued)).toMatchObject({
+      phase:'busy',nativeInput:'busy',emptyPrompt:true,queuedOnScreen:true,sendNowHint:'ctrl+x ctrl+s',
+    })
+    expect(readTerminalInputState(viewport([...prompt,'Queued · ctrl+enter to send now · Esc to deny'],1,2)).phase).toBe('approval')
     expect(readTerminalInputState(viewport(['──────','❯ 第一行草稿','  第二行草稿','──────','? for shortcuts'],2,12))).toEqual({
       phase:'draft',emptyPrompt:false,queuedOnScreen:false,draftText:'第一行草稿\n第二行草稿',draftLines:2,
     })
@@ -337,6 +343,13 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
         phase:'busy',
         backgroundRunning:true,
       })
+
+      expect(readTerminalRuntimeState(term).backgroundAgentCount).toBe(2)
+      await write(frame(['● 继续处理。'],'  ⏵⏵ bypass permissions on · 3 background agents · 1 shell · ↓ to manage'))
+      expect(readTerminalRuntimeState(term)).toMatchObject({backgroundAgentCount:3,backgroundShellCount:1})
+      await write(frame(['● We checked 3 agents yesterday.'],'  ? for shortcuts'))
+      expect(readTerminalRuntimeState(term).backgroundAgentCount).toBeUndefined()
+      expect(readTerminalRuntimeState(term).backgroundRunning).toBe(false)
 
       await write(frame(['● 全部完成。'],'  ⏵⏵ bypass permissions on · ? for shortcuts'))
       expect(readTerminalRuntimeState(term)).toEqual({
