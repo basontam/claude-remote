@@ -2,6 +2,7 @@ import type { ConversationEvent } from '../shared/conversation'
 
 export interface AgentHistory {
   agents: Map<string, string>
+  agentStartedAt?: Map<string, number>
   pendingAgentNotices: Map<string, ConversationEvent>
   pendingAgentUpdates: Map<string, ConversationEvent>
   agentStops: Set<string>
@@ -28,7 +29,12 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
   const { agents, pendingAgentNotices, pendingAgentUpdates, agentStops } = state
   const shells = getShells(state)
   const otherTools = new Set<string>()
-  for (const { id, agent, kind, name, tool, backgroundTaskId } of events) {
+  const startedAt = state.agentStartedAt ??= new Map<string, number>()
+  for (const { id, time, agent, kind, name, tool, backgroundTaskId } of events) {
+    if (agent && (agent.record === 'spawn' || agent.record === 'update' && agent.phase === 'running')) {
+      const stamp = Date.parse(time)
+      if (Number.isFinite(stamp)) startedAt.set(agent.key, Math.min(startedAt.get(agent.key) ?? Infinity, stamp))
+    }
     if (agent?.record === 'spawn') {
       if (!agents.has(agent.key)) agents.set(agent.key, agent.childId || '')
       // SendMessage 恢复子智能体会由 tool_result 同行派生 id 结尾为 `:agent` 的 spawn，
@@ -70,6 +76,8 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
     const linked = agent.taskId ? byChild.get(agent.taskId) : undefined
     // 工具 ID 优先。缺失或是继续该子会话的其他工具时，要求子任务在当前父会话中有唯一归属。
     const key = agents.has(agent.key) ? (!linked || linked === agent.key ? agent.key : undefined) : linked
+    // 续跑会复用 childId。旧通知可能先于新的 spawn 到达，不能结束后一次运行。
+    if (key && Date.parse(event.time) < (startedAt.get(key) ?? -Infinity)) return undefined
     return key ? { ...event, agent: { ...agent, key } } : undefined
   }
 

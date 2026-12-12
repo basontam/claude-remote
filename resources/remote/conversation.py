@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import stat
 import sys
 import time
@@ -774,7 +775,7 @@ def slim_history_events(evts):
     return evts
 
 
-def page(req):
+def page(req, watch=None):
     sid = req["sid"]
     if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", sid):
         raise ValueError("无效会话 ID")
@@ -817,6 +818,9 @@ def page(req):
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("会话记录不可读")
+        if watch is not None and not child and req.get("before") is None:
+            watch(f)
+            info = os.fstat(f.fileno())
         identity = "%d:%d" % (info.st_dev, info.st_ino)
         offset = req.get("offset", 0)
         created = child is None and req.get("before") is None and req.get("identity") == absent and offset == 0
@@ -1043,14 +1047,48 @@ def page(req):
         return page_data
 
 
+def watch_transcript(stream):
+    """只监听已验证的主会话文件，无法使用 inotify 时仍按原方式读取。"""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None)
+        add = libc.inotify_add_watch
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd >= 0:
+            # IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF
+            if add(fd, os.fsencode("/proc/self/fd/%d" % stream.fileno()), 0xC06) >= 0:
+                return fd
+            os.close(fd)
+    except (ImportError, OSError, AttributeError):
+        pass
+    return None
+
+
 def serve():
-    """同一 SSH 连接按请求读取，空闲时阻塞等待输入。"""
+    """每次读取至多通知一次，客户端仍以自己的游标增量取数。"""
     for line in sys.stdin.buffer:
+        fd = None
+
+        def arm(stream):
+            nonlocal fd
+            fd = watch_transcript(stream)
+
         try:
-            reply = page(json.loads(line))
-        except (OSError, ValueError) as exc:
-            reply = {"error": str(exc)}
-        print(json.dumps(reply, ensure_ascii=False), flush=True)
+            try:
+                req = json.loads(line)
+                reply = page(req, arm if req.get("watch") else None)
+            except (OSError, ValueError) as exc:
+                reply = {"error": str(exc)}
+            print(json.dumps(reply, ensure_ascii=False), flush=True)
+            if fd is not None and not reply.get("error") and not reply.get("more"):
+                ready, _, _ = select.select([sys.stdin.buffer, fd], [], [])
+                if fd in ready and sys.stdin.buffer not in ready:
+                    print('{"transcriptChanged":true}', flush=True)
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 if __name__ == "__main__":

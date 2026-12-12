@@ -65,7 +65,7 @@ function linkTranscriptRecords(records: ConversationEvent[]): {
 }
 
 // Reconcile notifications and TaskStop receipts using the desktop transcript protocol.
-export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo | null {
+export function activeAgentInfo(records: ConversationEvent[], terminalIdle = false): ActiveAgentInfo | null {
   if (!records.some(e => e.kind === 'agent')) return null
   const { events, agents } = linkTranscriptRecords(records)
   const phases = new Map<string, { phase: AgentPhase; time?: number }>()
@@ -93,7 +93,9 @@ export function activeAgentInfo(records: ConversationEvent[]): ActiveAgentInfo |
       phases.set(agent.key, { phase: agent.phase, time: Number.isFinite(ts) ? ts : undefined })
     }
   }
-  const active = [...phases].filter(([, entry]) => entry.phase === 'running' || entry.phase === 'queued')
+  const active = [...phases].filter(([key, entry]) => terminalIdle
+    ? entry.phase === 'running' && !!children.get(key)
+    : entry.phase === 'running' || entry.phase === 'queued')
   if (!active.length) return null
   const status = active.some(([, entry]) => entry.phase === 'running') ? '工作中' : '已调度'
   const name = labels.get(active[0][0]) || ''
