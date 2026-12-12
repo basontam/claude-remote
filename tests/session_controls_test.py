@@ -303,6 +303,7 @@ class SendNowTest(unittest.TestCase):
         ctrl = object.__new__(controls.Control)
         ctrl.req = {"op":"send-now", "sid":self.sid, "text":text, "generation":"7:123"}
         ctrl.pane, ctrl.generation = "%1", "7:123"
+        ctrl.paste_flag = "1"
         before = self.upper + ["❯"] + self.footer
         after = self.upper + echo + self.footer
         last = echo[-1]
@@ -337,6 +338,7 @@ class SendNowTest(unittest.TestCase):
         for text, echo in (
             ("补充正文", ["❯ 补充正文"]),
             ("跨行中文and English\n\n尾行", ["❯ 跨行中文", "  and English", "", "  尾行"]),
+            ("首行\n末尾", ["❯ [Pasted text #7 +1 line]"]),
             ("多行\n正文\n末尾", ["❯ [Pasted text #7 +2 lines]"]),
             ("超长正文"*5000, ["❯ [Pasted text #8]"]),
         ):
@@ -348,6 +350,48 @@ class SendNowTest(unittest.TestCase):
                 self.assertIn("paste-buffer -p -d -b ttmux-send-now-", ctrl.guarded_command.call_args.args[0])
                 ctrl.keys.assert_called_once_with("C-x", "C-s")
                 ctrl.send_now_allowed.assert_called_with("2.1.400")
+
+    def test_tmux_missing_paste_flag_matches_empty_guard_and_frames_once(self):
+        text = "插话 test\n第二行"
+        ctrl = self.fixture(text, ["❯ 插话 test", "  第二行"])
+        ctrl.paste_flag = ""
+        ctrl.screen_binding = ("2:$1:3", "9", "/dev/pts/3")
+        del ctrl.guarded_command, ctrl.keys
+        payload = b"\x1b[200~" + text.replace("\n", "\r").encode() + b"\x1b[201~"
+        controls.subprocess.check_output.return_value = payload
+        controls.tmux.return_value = ""
+        self.assertEqual(ctrl.run(), {"submission":"written"})
+        self.assertEqual(controls.subprocess.run.call_args.kwargs["input"], payload)
+        paste, keys = [c.args for c in controls.tmux.call_args_list if c.args[0] == "if-shell"]
+        self.assertIn(",1:0:0:0:0:0:2:4::2:$1:3:9:/dev/pts/3}", paste[4])
+        self.assertIn("paste-buffer -r -d -b ttmux-send-now-", paste[5])
+        self.assertIn("::2:$1:3:9:/dev/pts/3}", keys[4])
+        self.assertEqual(keys[5], "send-keys -t %1 C-x C-s")
+
+    def test_explicitly_disabled_paste_is_not_an_unknown_flag(self):
+        ctrl = object.__new__(controls.Control)
+        ctrl.req = {"op":"send-now", "identity":"2:$1:3", "text":"补充"}
+        ctrl.target, ctrl.pane = "=known:", "%1"
+        with patch.object(controls, "tmux", return_value="2:$1:3|%1|9|0|0|1|1|2|1|/dev/pts/3|0") as tmux:
+            with self.assertRaisesRegex(controls.NativeOnly, "括号粘贴"):
+                ctrl.send_now()
+            self.assertIn("|#{bracket_paste_flag}", tmux.call_args.args[-1])
+            tmux.assert_called_once()
+
+    def test_guard_failure_before_and_after_paste_never_retries(self):
+        for results in (["changed", ""], ["", "changed", ""]):
+            with self.subTest(results=results):
+                ctrl = self.fixture("补充", ["❯ 补充"])
+                ctrl.screen_binding = ("2:$1:3", "9", "/dev/pts/3")
+                del ctrl.guarded_command, ctrl.keys
+                controls.tmux.side_effect = results
+                if results[0] == "changed":
+                    with self.assertRaises(controls.Unsent):
+                        ctrl.run()
+                else:
+                    self.assertEqual(ctrl.run(), {"submission":"uncertain"})
+                self.assertEqual(controls.tmux.call_count, len(results))
+                self.assertIn(":1:2:$1:3:9:/dev/pts/3}", controls.tmux.call_args_list[0].args[4])
 
     def test_queued_messages_and_notifications_do_not_block_native_steer(self):
         for hint in ("Queued · ctrl+x ctrl+s to send now", "Press up to edit", "2 background agents"):

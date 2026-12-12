@@ -1612,7 +1612,7 @@ def draft_echo_matches(lines, cursor, text, top):
     """Match the pasted text inside verified prompt borders, including wrapped rows."""
     x, y = cursor
     if top+1 == y:
-        collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines)?\]", lines[y])
+        collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines?)?\]", lines[y])
         if collapsed and int(collapsed[1] or 0) == text.count("\n"):
             return x == len(lines[y])
     remaining = text
@@ -2037,8 +2037,14 @@ class Control:
         fmt = "#{pid}:#{session_id}:#{session_created}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pane_in_mode}|#{window_panes}|#{session_windows}|#{cursor_x}|#{cursor_y}"
         if captured:
             fmt += "|#{pane_tty}"
+        if req["op"] == "send-now":
+            fmt += "|#{bracket_paste_flag}"
         snapshot = tmux("display", "-p", "-t", self.target, fmt)
         identity, pane, pid, dead, mode, panes, windows, x, y, *tty = snapshot.split("|")
+        if req["op"] == "send-now":
+            self.paste_flag = tty[1]
+            if self.paste_flag not in ("", "1"):
+                raise NativeOnly("远端终端未开启括号粘贴，请在终端模式中核对")
         if (identity, pane, dead, mode, panes, windows) != (req["identity"], self.pane, "0", "0", "1", "1"):
             raise NativeOnly("请在终端模式中核对当前窗格")
         process = claude_process(pid, req["sid"])
@@ -2116,7 +2122,7 @@ class Control:
         actual = "#{session_attached}:#{pane_dead}:#{pane_in_mode}:#{window_linked}:#{session_grouped}:#{pane_synchronized}:#{cursor_x}:#{cursor_y}"
         if self.req["op"] == "send-now":
             actual += ":#{bracket_paste_flag}:#{pid}:#{session_id}:#{session_created}:#{pane_pid}:#{pane_tty}"
-            expected += ":1:" + ":".join(self.screen_binding)
+            expected += ":" + self.paste_flag + ":" + ":".join(self.screen_binding)
         result = tmux("if-shell", "-F", "-t", self.pane, "#{==:" + actual + "," + expected + "}",
                       command, "display-message -p changed")
         if result == "changed":
@@ -2204,7 +2210,13 @@ class Control:
                 or self.req.get("generation") != self.generation or not self.send_now_allowed(version)):
             raise NativeOnly("请核对连接和原生输入框状态")
         buf = "ttmux-send-now-" + secrets.token_hex(16)
+        paste_flag = self.paste_flag
         payload = text.encode("utf-8")
+        # tmux 3.4 即使已开启括号粘贴也会返回空字段。此时与直接写入 PTY 一样
+        # 显式封装一次，-r 保留换行转换后的原始字节，避免 -p 再次添加括号。
+        if not paste_flag:
+            payload = b"\x1b[200~" + payload.replace(b"\n", b"\r") + b"\x1b[201~"
+        paste_option = "-p" if paste_flag else "-r"
         may_have_pasted = False
         try:
             subprocess.run(["tmux","load-buffer","-b",buf,"-"], input=payload,
@@ -2213,12 +2225,12 @@ class Control:
                 raise NativeOnly("本次原生粘贴缓冲区与待发正文不一致")
             _, current = self.screen(True)
             _, hook = read_samples(self.req)
-            if (current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
+            if (self.paste_flag != paste_flag or current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
                     or not self.send_now_allowed(version)):
                 raise NativeOnly("发送前原生输入状态已变化")
             may_have_pasted = True
             try:
-                self.guarded_command("paste-buffer -p -d -b " + buf + " -t " + self.pane)
+                self.guarded_command("paste-buffer " + paste_option + " -d -b " + buf + " -t " + self.pane)
             except Unsent:
                 may_have_pasted = False
                 raise
