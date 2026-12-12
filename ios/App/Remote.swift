@@ -463,15 +463,15 @@ final class Remote: Hashable, ObservableObject {
         return text
     }
 
-    @MainActor func steer(_ raw: String, sid: String, proof: BindingProof, state: Snapshot) async throws -> String {
+    @MainActor func steer(_ raw: String, sid: String, proof: BindingProof, state: Snapshot, queueOnly: Bool = false) async throws -> String {
         let text = try Self.normalizedGuide(raw)
         guard state.exclusive, state.view.phase == "busy", state.view.nativeInput == "busy",
-              state.view.queuedOnScreen != true, (state.view.pendingApprovalCount ?? 0) == 0,
+              (state.view.pendingApprovalCount ?? 0) == 0,
               (state.view.openMenuField ?? "").isEmpty, state.approvals.isEmpty, state.promptLines.isEmpty,
               let generation = state.view.generation, !generation.isEmpty,
               bindings[sid.lowercased()]?.token == proof.token else { return "unavailable" }
         if state.view.sendNow == true {
-            let reply = try await control("send-now",sid,proof,["text":text,"generation":generation])
+            let reply = try await control("send-now",sid,proof,["text":text,"generation":generation,"queueOnly":queueOnly])
             let submission = reply["submission"] as? String ?? "uncertain"
             guard submission == "unavailable" else { return submission }
             let reason = reply["reason"] as? String ?? ""
@@ -480,10 +480,10 @@ final class Remote: Hashable, ObservableObject {
         // Recheck after the transcript read or a definite RPC refusal, before the first byte is written.
         let fresh = try await snapshot(sid,proof)
         guard bindings[sid.lowercased()]?.token == proof.token, fresh.exclusive, fresh.view.generation == generation,
-              fresh.view.phase == "busy", fresh.view.nativeInput == "busy", fresh.view.queuedOnScreen != true,
+              fresh.view.phase == "busy", fresh.view.nativeInput == "busy",
               (fresh.view.openMenuField ?? "").isEmpty, (fresh.view.pendingApprovalCount ?? 0) == 0,
               fresh.approvals.isEmpty, fresh.promptLines.isEmpty else { return "unavailable" }
-        let key = Self.steerKey(fresh.view)
+        let key = queueOnly ? "\u{18}\r" : Self.steerKey(fresh.view)
         _ = try await SSH.shared.run("input",[owner,proof.token,"\u{1b}[200~" + text.replacingOccurrences(of:"\n",with:"\r") + "\u{1b}[201~"])
         try await Task.sleep(for:.milliseconds(120))
         guard bindings[sid.lowercased()]?.token == proof.token else { return "uncertain" }

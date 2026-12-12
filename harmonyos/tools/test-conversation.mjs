@@ -317,6 +317,12 @@ const childEvents = [
   agent('b1','b','queued',{record:'spawn',name:'检查文件'}),
   agent('b2','b','running',{childId:'child-b'})
 ]
+const resumed = [
+  prompt,
+  {...agent('old','prev','completed',{record:'notice',taskId:'child-a'}),time:'2026-12-11T14:05:47Z'},
+  {...agent('new','next','running',{record:'spawn',childId:'child-a'}),time:'2026-12-11T14:53:41Z'}
+]
+assert.equal(conversationRows(resumed,false,true,{},'',false,true).at(-1).agentCount,1)
 const workRows = conversationRows([prompt,...childEvents],true,true,{})
 assert.deepEqual(workRows.map(r=>r.kind), ['user','live-work'])
 assert.match(workRows[1].agentLabel,/2 个子 Agent 工作中/)
@@ -325,6 +331,12 @@ const firstDone = agent('notice-a','','completed',{record:'notice',taskId:'child
 const background = conversationRows([...mainFinished,firstDone],false,true,{})
 assert.equal(background.at(-1).text,'子 Agent 工作中 · 检查文件')
 assert.equal(background.at(-2).text,'结果已就绪')
+const idleAgent = conversationRows([...mainFinished, firstDone], false, true, {}, '', false, true)
+assert.equal(idleAgent.at(-1).agentCount, 1)
+assert.equal(idleAgent.at(-1).kind, 'live-agents')
+assert.equal(conversationRows([...mainFinished,firstDone,agent('done-b','','completed',{record:'notice',taskId:'child-b'})],false,true,{},'',false,true).at(-1).id,'out')
+assert.ok(!conversationRows([prompt, childEvents[0]],false,true,{},'',false,true).some(r => r.agentCount))
+assert.equal(conversationRows([prompt],true,true,{},'3 个后台子 Agent 运行中',true).at(-1).agentCount,3)
 const bgShell = conversationRows(mainFinished,false,true,{},'1 个后台命令运行中')
 assert.equal(bgShell.at(-1).kind,'live-agents')
 assert.match(bgShell.at(-1).text,/后台命令运行中/)
@@ -706,6 +718,11 @@ const focusAndDupe = [
 ]
 const focusLiveRows = conversationRows(focusAndDupe, true, true, {})
 assert.equal(focusLiveRows.filter(r => r.kind === 'assistant').length, 1)
+for (const busy of [true,false,true,false]) {
+  const redraw = conversationRows(focusAndDupe,busy,true,{},'',busy,false)
+  assert.equal(redraw.at(-1).focusPhrase, focusLiveRows.at(-1).focusPhrase)
+  assert.equal(redraw.at(-1).id,focusLiveRows.at(-1).id)
+}
 assert.equal(focusLiveRows.at(-1).focusPhrase, 'Inspecting glass bridge and CSS')
 const timedFocusOnly = conversationRows([
   {kind:'user',id:'tf:u',text:'盘点目录',time:'2026-12-05T10:00:00.000Z'},
@@ -753,6 +770,9 @@ assert.ok(!bgShellStopped.some(r => r.kind === 'live-agents'))
 // Direct PTY steer contract on Remote.directSteer
 writes.length = 0
 Object.assign(connection, {owner:'mobile', token:'attached', identity:'pane', session:'tmux', sid:'sid', extendedKeysEnabled:true})
+assert.equal((await connection.directSteer('队列第一条','7:123','ctrl+enter',true,true)).status,'written')
+assert.equal(writes.at(-1).at(-1),'\x18\r')
+writes.length = 0
 const steerDefault = await connection.directSteer('马上改用方案B', '7:123')
 assert.equal(steerDefault.status, 'written')
 assert.deepEqual(writes.map(w => w.at(-1)), ['\x1b[200~马上改用方案B\x1b[201~', '\x18\x13'])

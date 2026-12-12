@@ -144,10 +144,16 @@ final class SessionTests: XCTestCase {
         let written = try await remote.steer(" \u{200b}先核对结果\t",sid:row.id,proof:proof,state:busy)
         XCTAssertEqual(written,"written")
         _ = try await remote.exec("test-steer-queued")
-        let refused = try await remote.steer("第二条",sid:row.id,proof:proof,state:busy)
-        XCTAssertEqual(refused,"unavailable")
+        let queued = try await remote.snapshot(row.id,proof)
+        XCTAssertEqual(queued.view.queuedOnScreen,true)
+        let second = try await remote.steer("第二条",sid:row.id,proof:proof,state:queued,queueOnly:true)
+        let third = try await remote.steer("第三条",sid:row.id,proof:proof,state:queued)
+        XCTAssertEqual([second,third],["written","written"])
         let typed = try await remote.exec("test-steer-bytes")
-        XCTAssertEqual(Data(base64Encoded:typed),Data("\u{1b}[200~先核对结果\u{1b}[201~\u{1b}\r".utf8))
+        let expected = "\u{1b}[200~先核对结果\u{1b}[201~\u{1b}\r"
+            + "\u{1b}[200~第二条\u{1b}[201~\u{18}\r"
+            + "\u{1b}[200~第三条\u{1b}[201~\u{1b}\r"
+        XCTAssertEqual(Data(base64Encoded:typed),Data(expected.utf8))
         _ = try await remote.exec("test-steer-end")
         let other = SessionRow(id:UUID().uuidString.lowercased(),summary:"B",cwd:row.cwd)
         let b = try await remote.attach(other,create:true)

@@ -159,6 +159,29 @@ class TranscriptTests(unittest.TestCase):
         empty = history.page(req)
         self.assertEqual((empty["before"], empty["offset"], empty["events"], empty["more"]), (0, 0, [], False))
 
+    def test_watch_emits_once_and_closes_each_descriptor(self):
+        self.log.write_bytes(self.line("watch"))
+        query = json.dumps(dict(self.req, recent=True, watch=True)).encode() + b"\n"
+        source = io.TextIOWrapper(io.BytesIO(query * 2))
+        output = io.StringIO()
+        descriptors = []
+
+        def arm(stream):
+            descriptors.append(os.dup(stream.fileno()))
+            return descriptors[-1]
+
+        with patch.object(history.sys, "stdin", source), patch.object(history.sys, "stdout", output), \
+                patch.object(history, "watch_transcript", side_effect=arm), \
+                patch.object(history.select, "select", side_effect=lambda fds, *_: ([fds[1]], [], [])):
+            history.serve()
+        first, signal, second, again = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(first, second)
+        self.assertEqual(signal, {"transcriptChanged": True})
+        self.assertEqual(signal, again)
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_persistent_reader_accepts_multiple_queries_after_a_read_error(self):
         self.log.write_bytes(self.line("同一进程读页"))
         requests = (dict(self.req, recent=True), dict(self.req, sid="invalid"), dict(self.req, recent=True))

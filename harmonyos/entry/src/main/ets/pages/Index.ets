@@ -1100,8 +1100,7 @@ struct Index {
   @State quotaSampledAt: number = 0;
   private latestLifecycleQuota?: LifecycleQuota = undefined;
   private lastPersistedOffset: number = -1;
-  private reconciledAgentKeys: Set<string> = new Set();
-  private seenSpawnKeys: Set<string> = new Set();
+  private nextAgentCheck: number = 0;
   @State rail: boolean = true;
   private readonly restingComposerHeight: number = 50;
   @State presentSheet: boolean = true;
@@ -1447,7 +1446,7 @@ struct Index {
       shortTitle = '待选择';
       detail = this.question?.title ? this.question.title.slice(0, 56) : 'Claude 正在等待你的选择';
       actionId = 'question:' + (this.question?.id || 'menu');
-    } else if (live && live.kind === 'live-agents') {
+    } else if (live && (live.kind === 'live-agents' || subagents > 0)) {
       if (shells > 0 && subagents === 0) {
         phase = 'shells';
         shortTitle = shells > 1 ? String(shells) + '个终端' : '后台终端';
@@ -1667,6 +1666,8 @@ struct Index {
     this.stopBgKeepalive();
     if (this.timer < 0) this.timer = setInterval(() => {
       if (this.busy || this.polling) return;
+      if (!this.liveWorkRow && !this.wasWorkingForNotify && !this.sentEchoes.length &&
+          !this.conflict?.busyExternal && Date.now() - this.lastControlAt < 900) return;
       if (!this.live) {
         if (this.canAutoReconnect() && !this.connecting && !this.resumePromise && this.reconnectTimer < 0) {
           this.scheduleReconnect('poll-offline', this.reconnectAttempt === 0);
@@ -1689,7 +1690,7 @@ struct Index {
         if (Date.now() - this.lastLinkCheckAt >= 15000) this.checkLink();
       }
       else if (Date.now() - this.lastLinkCheckAt >= 15000) this.checkLink();
-    }, 2400);
+    }, 350);
   }
   private startBgKeepalive(): void {
     if (this.bgKeepaliveTimer >= 0) return;
@@ -2209,11 +2210,14 @@ struct Index {
   private async refresh(snapshot?:ControlData, forceScrollLatest: boolean = false): Promise<void> {
     this.polling = true;
     try {
-      const pendingReconcile: ActiveAgentRef[] = this.core.cursor > 0
-        ? activeAgentRefs(this.records).filter((a: ActiveAgentRef) => forceScrollLatest || (!this.reconciledAgentKeys.has(a.key) && !this.seenSpawnKeys.has(a.key)))
-        : [];
+      const checkAgents = this.core.cursor > 0 && (forceScrollLatest || Date.now() >= this.nextAgentCheck);
+      const pendingReconcile: ActiveAgentRef[] = checkAgents ? activeAgentRefs(this.records) : [];
       let page = await this.core.messages(pendingReconcile.length > 0 ? pendingReconcile : undefined);
-      for (const a of pendingReconcile) this.reconciledAgentKeys.add(a.key);
+      if (checkAgents) this.nextAgentCheck = Date.now() + 45000;
+      const previousPhase = this.screen.phase;
+      const previousInput = this.screen.nativeInput;
+      const previousBackground = this.screen.backgroundTasks;
+      const wasReady = this.ready;
       const next=reconcileGuides(this.queue,page.events,page.identity,this.core.identity);
       if (next!==this.queue) { this.queue=next; await this.saveQueue(); }
       const follow = forceScrollLatest || !this.messages.length || (!(this.widthVp<600 && this.workspace) && (this.pendingScrollToBottom || this.scroller.isAtEnd()));
@@ -2226,6 +2230,8 @@ struct Index {
         if (nextMore !== this.queue) { this.queue = nextMore; await this.saveQueue(); }
         this.applyLivePage(page);
       }
+      const published = previousPhase === 'busy' && page.events.length > 0 && !page.more && !snapshot;
+      if (published) this.updateRows();
       let data = snapshot || await this.core.control('read');
       if (this.issue===this.refreshError) this.issue='';
       this.refreshError='';
@@ -2280,7 +2286,9 @@ struct Index {
       this.unparsedPromptLines = (!question && data.promptLines && (this.screen.phase === 'menu' || this.screen.phase === 'approval'))
         ? data.promptLines.map((s: string) => s.trim()).filter((s: string) => s.length > 0).slice(-8)
         : [];
-      this.updateRows();
+      if ((!published && (!wasReady || snapshot || forceScrollLatest || page.reset || page.events.length || extraReads)) ||
+          previousPhase !== this.screen.phase || previousInput !== this.screen.nativeInput ||
+          previousBackground !== this.screen.backgroundTasks || question?.id !== prevQuestionId) this.updateRows();
       if (page.events.length > 0) {
         this.lastFalseReprobeAt = Date.now();
         this.verifyVisibleFileRefs(true);
@@ -2378,8 +2386,7 @@ struct Index {
     }
     this.parsedAttachments.clear();
     this.lastPersistedOffset = cached.tailOffset;
-    this.reconciledAgentKeys.clear();
-    this.seenSpawnKeys.clear();
+    this.nextAgentCheck = 0;
     if (!(keepComposer && sameSession)) {
       this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
       this.draft = this.core.get(this.storage('draft-' + s.id));
@@ -2474,7 +2481,7 @@ struct Index {
       this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
       this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
       this.parsedAttachments.clear(); this.lastPersistedOffset = -1;
-      this.reconciledAgentKeys.clear(); this.seenSpawnKeys.clear();
+      this.nextAgentCheck = 0;
       if (keepComposer && sameSession) {
         this.draft = savedDraft;
         this.attachments = savedAttachments;
@@ -3129,8 +3136,7 @@ struct Index {
       this.resetNotifyState();
       this.parsedAttachments.clear();
       this.lastPersistedOffset = -1;
-      this.reconciledAgentKeys.clear();
-      this.seenSpawnKeys.clear();
+      this.nextAgentCheck = 0;
       this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
       this.draft = this.core.get(this.storage('draft-' + s.id));
       this.queue = restoreQueue(this.core.get(this.storage('queue-' + s.id)));
@@ -3285,22 +3291,19 @@ struct Index {
       this.sentEchoes=[];
       this.records=[]; this.refCache.clear(); this.parsedAttachments.clear(); this.earlierBoundary=0;
       this.lastPersistedOffset = -1;
-      this.reconciledAgentKeys.clear();
-      this.seenSpawnKeys.clear();
+      this.nextAgentCheck = 0;
     }
     if (page.before!==undefined) this.earlierBoundary=page.before;
     let added: Message[] = [];
     if (page.events.length) {
       const existing = new Set<string>(this.records.map((r: Message) => r.id));
       for (const m of page.events) {
-        if (m.kind === 'agent' && m.agent?.record === 'spawn' && m.agent.key) {
-          this.seenSpawnKeys.add(m.agent.key);
-        }
         if (m.kind==='user' && m.logOffset!==undefined) {
           const index=this.sentEchoes.findIndex((echo:Message) => (m.historyText ?? m.text).replace(/\r\n?/g,'\n')===echo.text && m.logOffset! >= (echo.logOffset ?? 0));
           if (index>=0) this.sentEchoes.splice(index,1);
         }
         if (!existing.has(m.id)) {
+          if (m.kind === 'agent') this.nextAgentCheck = 0;
           existing.add(m.id);
           added.push(m);
         }
@@ -3512,8 +3515,21 @@ struct Index {
   }
   private async guide(targetItemId?: string): Promise<void> {
     const id = targetItemId || this.chosenQueueId;
-    const item = this.queue.find((v: QueuedItem) => v.id === id);
-    if (this.queue.some((v:QueuedItem) => !!v.guide) || !item || item.uncertain) throw Error('请先核对这条消息的远端回执');
+    const pending = this.queue.filter((v:QueuedItem) => !v.guide && !v.uncertain);
+    if (!pending.some((v:QueuedItem) => v.id === id)) return;
+    const sid = this.selected;
+    const identity = this.core.identity;
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i];
+      if (this.selected !== sid || this.core.identity !== identity ||
+          !this.queue.some((v:QueuedItem) => v.id === item.id && !v.guide && !v.uncertain)) {
+        throw Error('会话或队列已变化');
+      }
+      await this.submitGuide(item, i + 1 < pending.length);
+    }
+    await this.refresh();
+  }
+  private async submitGuide(item: QueuedItem, queueOnly: boolean): Promise<void> {
     let state = await this.core.control('read');
     if (!state.exclusive && state.view?.canControl === true) {
       await this.takeoverQuietPeers();
@@ -3535,7 +3551,6 @@ struct Index {
         });
         if (sent) {
           this.dismiss();
-          await this.refresh();
           return;
         }
       } catch (e) {
@@ -3570,14 +3585,9 @@ struct Index {
         });
         if (sent) {
           this.dismiss();
-          await this.refresh();
           return;
         }
       }
-    }
-    if (state.view?.queuedOnScreen === true) {
-      appLog.warn('Steer', 'Blocked by queuedOnScreen phase=' + String(state.view?.phase));
-      throw Error('远端终端已有排队消息，已保留在队列，请等其发出后再插话');
     }
     if (!state.exclusive || state.view?.phase !== 'busy' || state.view?.nativeInput !== 'busy' || !state.view?.generation) {
       appLog.warn('Steer', 'Unavailable exclusive=' + String(state.exclusive === true) +
@@ -3591,10 +3601,8 @@ struct Index {
       }
       throw Error('远端正在重绘或输入框暂不可插话，消息已保留在队列，请稍后重试');
     }
-    const page = await this.core.messages();
-    this.applyLivePage(page);
-    if (!this.core.atTail) throw Error('正在同步会话记录，请稍后再试');
-    const marked = await prepareGuide(steerItem, page.identity, page.offset, this.core.identity);
+    if (!this.core.transcript) this.applyLivePage(await this.core.messages());
+    const marked = await prepareGuide(steerItem, this.core.transcript, this.core.cursor, this.core.identity);
     this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? marked : v);
     try { await this.saveQueue(); } catch (e) {
       this.queue = this.queue.map((v: QueuedItem) => v.id === item.id ? steerItem : v);
@@ -3606,14 +3614,14 @@ struct Index {
     this.scrollToLatest(false);
     let res: SteerResult;
     if (state.view.sendNow === true) {
-      res = await this.core.steer(steerText, state.view.generation);
+      res = await this.core.steer(steerText, state.view.generation, queueOnly);
       if (res.status === 'unavailable' && (!res.reason || /队列为空|账本|部署|版本|核实|不可打印字符/.test(res.reason))) {
         // Fallback to Mac-aligned direct PTY steer when remote ledger/deployment preflight rejects a valid busy empty prompt.
         appLog.info('Steer', 'Falling back to direct PTY steer after send-now refusal: ' + (res.reason || ''));
-        res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+        res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true, queueOnly);
       }
     } else {
-      res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true);
+      res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true, queueOnly);
     }
     this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id ? v : res.status === 'unavailable' ? steerItem : withGuideState(marked, res.status));
     await this.saveQueue();
@@ -3621,8 +3629,7 @@ struct Index {
     if (res.status === 'unavailable') {
       throw Error(res.reason || '远端未接受立即插话，消息仍在队列中');
     }
-    await new Promise<void>((resolve) => setTimeout(resolve, 180));
-    await this.refresh();
+    if (res.status !== 'written') throw Error('远端回执待核对');
   }
   private async withdraw(targetItemId?: string): Promise<void> {
     const id = targetItemId || this.chosenQueueId;
@@ -4990,7 +4997,7 @@ struct Index {
           // Docked Queue Tray directly above the composer (mirrors macOS design):
           // theme-matched surface with 3 compact 1-tap actions: steer now, edit in composer, remove from queue.
           Column({ space: 6 }) {
-            ForEach(this.queue.filter((v: QueuedItem) => !v.guide), (item: QueuedItem, qIdx: number) => {
+            ForEach(this.queue.filter((v: QueuedItem) => !v.guide), (item: QueuedItem) => {
               Row({ space: 6 }) {
                 Text(item.uncertain ? '待核对' : '待发')
                   .fontSize(10.5)
@@ -5012,11 +5019,11 @@ struct Index {
                     Button({ type: ButtonType.Circle }) {
                       SymbolGlyph($r('sys.symbol.paperplane'))
                         .fontSize(15)
-                        .fontColor([qIdx === 0 && !this.busy && this.ready ? ACCENT_BRAND : $r('sys.color.font_secondary')])
+                        .fontColor([!this.busy && this.ready ? ACCENT_BRAND : $r('sys.color.font_secondary')])
                     }.id('queuedSteer-' + item.id)
                       .width(32).height(32).padding(0)
                       .backgroundColor($r('sys.color.comp_background_primary'))
-                      .enabled(qIdx === 0 && !this.busy && this.ready && !this.queue.some((v: QueuedItem) => !!v.guide))
+                      .enabled(!this.busy && this.ready && !item.uncertain)
                       .accessibilityText('立即插话发送')
                       .onClick(() => this.run(() => this.guide(item.id)))
                   }

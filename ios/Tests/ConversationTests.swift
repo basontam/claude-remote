@@ -28,6 +28,25 @@ import XCTest
         XCTAssertFalse(expanded.contains { $0.kind == "result" })
     }
 
+    func testLongReplyScrollItemsPreserveContentAndIdentityAfterPrepending() throws {
+        let body = (1...50).map { "### 小节 \($0)\n\n内容 \($0)" }.joined(separator: "\n\n")
+        let events = [Event(raw: ["id":"u", "kind":"user", "text":"整理记录"]),
+                      Event(raw: ["id":"a", "kind":"assistant", "text":body])]
+        func items(_ events: [Event]) throws -> [TranscriptItem] {
+            let rows = try Conversation.rows(events, active:false, fold:true, overrides:[:], background:"", busy:false, cwd:cwd)
+            return TranscriptItem.items(for:rows).filter { $0.row.id == "a" }
+        }
+        let parts = try items(events)
+        let first = try XCTUnwrap(parts.first)
+        XCTAssertGreaterThan(parts.count, 1)
+        XCTAssertEqual(parts.flatMap { $0.blocks }, Array(0..<(first.row.blocks?.count ?? 0)))
+        XCTAssertEqual(parts.filter(\.showsAuthor).map(\.id), [first.id])
+        XCTAssertEqual(parts.filter(\.isLast).count, 1)
+        XCTAssertEqual(parts.last?.row.text, body)
+        let older = [Event(raw: ["id":"older", "kind":"user", "text":"前一轮"])]
+        XCTAssertEqual(try items(older + events).map(\.id), parts.map(\.id))
+    }
+
     func testLiveAgentAndBusyAcrossEndMarker() throws {
         let events = try fixture()
         let rows = try Conversation.rows(Array(events.prefix(5)), active: true, fold: true, overrides: [:], background: "", busy: true, cwd: cwd)

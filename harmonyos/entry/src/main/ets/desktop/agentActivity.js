@@ -12,7 +12,12 @@ function linkAgentPage(state, events) {
   const { agents, pendingAgentNotices, pendingAgentUpdates, agentStops } = state;
   const shells = getShells(state);
   const otherTools = /* @__PURE__ */ new Set();
-  for (const { id, agent, kind, name, tool, backgroundTaskId } of events) {
+  const startedAt = state.agentStartedAt ??= /* @__PURE__ */ new Map();
+  for (const { id, time, agent, kind, name, tool, backgroundTaskId } of events) {
+    if (agent && (agent.record === "spawn" || agent.record === "update" && agent.phase === "running")) {
+      const stamp = Date.parse(time);
+      if (Number.isFinite(stamp)) startedAt.set(agent.key, Math.min(startedAt.get(agent.key) ?? Infinity, stamp));
+    }
     if (agent?.record === "spawn") {
       if (!agents.has(agent.key)) agents.set(agent.key, agent.childId || "");
       if (id.endsWith(":agent")) shells.regularTools.add(agent.key);
@@ -49,6 +54,7 @@ function linkAgentPage(state, events) {
     const agent = event.agent;
     const linked = agent.taskId ? byChild.get(agent.taskId) : void 0;
     const key = agents.has(agent.key) ? !linked || linked === agent.key ? agent.key : void 0 : linked;
+    if (key && Date.parse(event.time) < (startedAt.get(key) ?? -Infinity)) return void 0;
     return key ? { ...event, agent: { ...agent, key } } : void 0;
   }
   const output = [];
@@ -265,7 +271,7 @@ function linkTranscriptRecords(records) {
   );
   return { events, agents };
 }
-function activeAgentInfo(records) {
+function activeAgentInfo(records, terminalIdle = false) {
   if (!records.some((e) => e.kind === "agent")) return null;
   const { events, agents } = linkTranscriptRecords(records);
   const phases = /* @__PURE__ */ new Map();
@@ -293,7 +299,7 @@ function activeAgentInfo(records) {
       phases.set(agent.key, { phase: agent.phase, time: Number.isFinite(ts) ? ts : void 0 });
     }
   }
-  const active = [...phases].filter(([, entry]) => entry.phase === "running" || entry.phase === "queued");
+  const active = [...phases].filter(([key, entry]) => terminalIdle ? entry.phase === "running" && !!children.get(key) : entry.phase === "running" || entry.phase === "queued");
   if (!active.length) return null;
   const status = active.some(([, entry]) => entry.phase === "running") ? "\u5DE5\u4F5C\u4E2D" : "\u5DF2\u8C03\u5EA6";
   const name = labels.get(active[0][0]) || "";

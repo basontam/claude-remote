@@ -4,6 +4,17 @@ import SwiftUI
 @testable import ClaudeRemote
 
 @MainActor final class MobileUpdateTests: XCTestCase {
+    func testGuideReceiptsKeepOlderMessagesAndMigrateSingleReceipt() throws {
+        let old = Guide(id:"first", text:"one", uncertain:false, guide:"written", log:"a", offset:20, process:"p", digest:"a")
+        var box = Outbox(guide:old)
+        var new = old
+        new.id = "second"; new.text = "two"; new.digest = "b"
+        box.guides.append(new)
+        let stored = try JSONDecoder().decode(Outbox.self, from:JSONEncoder().encode(box))
+        XCTAssertEqual(stored.guides,[old,new])
+        XCTAssertNil(stored.guide)
+    }
+
     func testGuideNormalizesPasteAndRejectsTerminalMarkers() throws {
         XCTAssertEqual(try Remote.normalizedGuide("  第一行\r\nA\tB\u{2060}\u{00a0}C  "), "第一行\nA  B C")
         for text in [" /model", "!ls", "[Image #1]", "[...Truncated text #2]", "[Pasted text #3]", "a\u{0085}b"] {
@@ -29,7 +40,7 @@ import SwiftUI
         XCTAssertEqual(WorkActivity.phase(snapshot,liveWork:true,tool:true,agents:true),.agents)
         XCTAssertEqual(WorkActivity.phase(snapshot,liveWork:false,agents:true,shells:true),.shells)
         XCTAssertEqual(WorkActivity.phase(snapshot,liveWork:false,agents:true,terminalIdle:true),.agents)
-        XCTAssertNil(WorkActivity.phase(snapshot,liveWork:true,tool:true,agents:true,terminalIdle:true))
+        XCTAssertEqual(WorkActivity.phase(snapshot,liveWork:true,tool:true,agents:true,terminalIdle:true),.agents)
         XCTAssertNil(WorkActivity.phase(snapshot,liveWork:true,tool:true,terminalIdle:true))
         snapshot.view.phase = "menu"
         XCTAssertEqual(WorkActivity.phase(snapshot,liveWork:true),.question)

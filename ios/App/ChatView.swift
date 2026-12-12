@@ -6,10 +6,15 @@ import UniformTypeIdentifiers
 struct Outbox: Codable {
     var waiting: [String] = []
     var pending: String?
-    var guide: Guide?
+    var guide: Guide? // Pre-1.0.30 outboxes stored one receipt.
+    var receipts: [Guide]?
+    var guides: [Guide] {
+        get { receipts ?? guide.map { [$0] } ?? [] }
+        set { receipts = newValue; guide = nil }
+    }
 }
 
-struct Guide: Codable {
+struct Guide: Codable, Equatable {
     var id: String
     var text: String
     var uncertain: Bool
@@ -33,6 +38,7 @@ final class ChatState: ObservableObject {
     private var echoes: [Event] = []
     private var overrides: [String: Bool] = [:]
     @Published private(set) var rows: [ConversationRow] = []
+    private(set) var transcriptItems: [TranscriptItem] = []
     @Published private(set) var revision = 0
     @Published var fold = UserDefaults.standard.object(forKey: "chat.fold") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fold, forKey: "chat.fold"); overrides = [:]; rebuild() }
@@ -106,8 +112,10 @@ final class ChatState: ObservableObject {
         storage = "chat.\(remote.hostID).\(row.id)"
         draft = UserDefaults.standard.string(forKey: storage + ".draft") ?? ""
         outbox = UserDefaults.standard.data(forKey: storage + ".outbox").flatMap { try? JSONDecoder().decode(Outbox.self, from: $0) } ?? Outbox()
-        if outbox.guide?.guide == "writing" {
-            outbox.guide?.guide = "uncertain"; outbox.guide?.uncertain = true
+        outbox.guides = outbox.guides.map { item in
+            var saved = item
+            if saved.guide == "writing" { saved.guide = "uncertain"; saved.uncertain = true }
+            return saved
         }
         attachments = UserDefaults.standard.stringArray(forKey: storage + ".attachments") ?? []
         var cached: Page?
@@ -162,7 +170,7 @@ final class ChatState: ObservableObject {
                         try Task.checkCancellation()
                         if apply(page) || rows.isEmpty { try await rebuildFromPoll() }
                         if page.more == true { continue }
-                        try await Task.sleep(for: .seconds(2))
+                        try await Task.sleep(for: .milliseconds(blocked.externallyBusy ? 350 : 2000))
                         if blocked.externallyBusy, let fresh = try? await remote.inspectSession(row.id),
                            fresh.active || fresh.state == "absent" || (fresh.state == "unmapped" && fresh.instances.count == 1 && fresh.instances[0].status == "idle") { break }
                     } while !Task.isCancelled
@@ -179,6 +187,7 @@ final class ChatState: ObservableObject {
                 if connection.paused || connection.status != .connected || (connection.background && !observedWork && !WorkActivity.shared.needsObservation(activityObserver)) {
                     try await Task.sleep(for:.seconds(1)); continue
                 }
+                let cycle = ContinuousClock.now
                 if !working && !polling {
                     polling = true
                     do {
@@ -186,6 +195,9 @@ final class ChatState: ObservableObject {
                         let page = try await nextPage()
                         try Task.checkCancellation()
                         let changed = apply(page)
+                        // Publish streaming text before waiting for the separate terminal snapshot.
+                        let published = changed && snapshot.view.phase == "busy" && page.more != true
+                        if published { try await rebuildFromPoll() }
                         var state = try await remote.snapshot(row.id, binding)
                         if !state.exclusive, state.view.canControl == true, Date() >= nextPeerCheck {
                             nextPeerCheck = Date().addingTimeInterval(8)
@@ -199,13 +211,13 @@ final class ChatState: ObservableObject {
                         let phaseChanged = visualKey(snapshot) != visualKey(state)
                         lastControlAt = .now
                         if snapshot != state { snapshot = state }
-                        if changed || phaseChanged { try await rebuildFromPoll() }
+                        if (changed && !published) || phaseChanged { try await rebuildFromPoll() }
                         considerCompletion()
                         if let sid = UUID(uuidString:row.id) {
                             let action = rows.last { $0.kind == "live-work" || $0.kind == "live-agents" }
                             let live = action?.kind == "live-work" ? action : nil
                             let tool = live?.activeToolName?.isEmpty == false
-                            let agents = live?.activeToolName == "Agent" || action?.kind == "live-agents"
+                            let agents = (action?.agentCount ?? 0) > 0 || (!terminalIdle && live?.activeToolName == "Agent")
                             let phase = WorkActivity.phase(state,liveWork:live != nil,tool:tool,agents:agents,thinking:live?.activeToolName == "thinking" || (!tool && live?.text.contains("思考") == true), shells:action?.shellOnly == true, terminalIdle:terminalIdle)
                             let detail = WorkActivity.detail(phase:phase,live:action,events:events,snapshot:state)
                             if phase != nil { observedWork = true }
@@ -213,7 +225,7 @@ final class ChatState: ObservableObject {
                         }
                         await checkFileReferences()
                         try Task.checkCancellation()
-                        if state.writable && outbox.guide == nil && outbox.pending == nil && !queue.isEmpty && !working { await deliverQueued(binding) }
+                        if state.writable && outbox.guides.isEmpty && outbox.pending == nil && !queue.isEmpty && !working { await deliverQueued(binding) }
                         polling = false
                         if page.more == true { continue }
                     } catch {
@@ -225,7 +237,8 @@ final class ChatState: ObservableObject {
                         lastRefreshError = reason; issue = reason; snapshot = Snapshot(); rebuild()
                     }
                 }
-                try await Task.sleep(for:.milliseconds(connection.background ? 6000 : 1200))
+                let interval = connection.background ? 6000 : (observedWork || !echoes.isEmpty ? 350 : 1050)
+                try await Task.sleep(until:cycle.advanced(by:.milliseconds(interval)),clock:.continuous)
             }
         } catch {
             if !Task.isCancelled { issue = error.localizedDescription; ended = true }
@@ -247,21 +260,21 @@ final class ChatState: ObservableObject {
         rebuild(advance: false)
     }
 
-    private var projection: TranscriptProjection {
+    private func projection(for source: [Event]) -> TranscriptProjection {
         let phase = snapshot.view.phase ?? ""
-        return TranscriptProjection(events:events,active:conflict?.externallyBusy == true || ["busy","approval"].contains(phase) || Parser.parse(snapshot.promptLines,snapshot.promptStyledLines) != nil,
+        return TranscriptProjection(events:source,active:conflict?.externallyBusy == true || ["busy","approval"].contains(phase) || Parser.parse(snapshot.promptLines,snapshot.promptStyledLines) != nil,
             fold:fold,overrides:overrides,background:snapshot.view.backgroundTasks ?? "",busy:phase == "busy" || snapshot.view.nativeInput == "busy",
             cwd:row.cwd,idle:terminalIdle,pendingNew:!echoes.isEmpty)
     }
 
     private func rebuild(advance: Bool = true) {
-        do { try publish(projection.rows(in:Conversation.context),advance:advance) }
+        do { try publish(projection(for: events).rows(in:Conversation.context),advance:advance) }
         catch { issue = error.localizedDescription }
     }
 
     private func rebuildFromPoll() async throws {
         let revisionAtStart = refRevision
-        let projected = try await liveProjector.rows(projection)
+        let projected = try await liveProjector.rows(projection(for: events))
         try Task.checkCancellation()
         // A local action may already have rendered newer fold, queue or echo state.
         guard revisionAtStart == refRevision else { return }
@@ -272,7 +285,7 @@ final class ChatState: ObservableObject {
         var next = projected
         let live = next.last.flatMap { ["live-work","live-agents"].contains($0.kind) ? $0 : nil }
         if live != nil { next.removeLast() }
-        if let guide = outbox.guide {
+        for guide in outbox.guides {
             let index = next.firstIndex { ($0.logOffset ?? -1) >= guide.offset } ?? next.endIndex
             var raw: [String:Any] = ["id":"guide-" + guide.id,"kind":"user","text":guide.text]
             if guide.uncertain { raw["footer"] = "远端回执待核对" }
@@ -283,6 +296,7 @@ final class ChatState: ObservableObject {
             for echo in echoes { next.append(try localRow(echo)) }
         }
         if let live { next.append(live) }
+        transcriptItems = TranscriptItem.items(for: next)
         rows = next
         refRevision += 1
         if advance { revision += 1 }
@@ -338,14 +352,13 @@ final class ChatState: ObservableObject {
         return id
     }
 
-    private var reconciledAgents = Set<String>()
-
+    private var nextAgentCheck = Date.distantPast
     private func nextPage() async throws -> Page {
-        let refs = rows.contains { $0.kind == "live-agents" } && !log.isEmpty && offset > 0
+        let checkAgents = !log.isEmpty && offset > 0 && Date() >= nextAgentCheck
+        let refs = checkAgents
             ? (try Conversation.call("activeAgentRefs",[events.map(\.raw)]).toArray() as? [[String:String]] ?? []) : []
-        let pending = refs.filter { !reconciledAgents.contains($0["key"] ?? "") }
-        let page = try await remote.page(row,identity:log,offset:offset,agents:pending)
-        if !page.reset && page.identity == log { reconciledAgents.formUnion(pending.compactMap { $0["key"] }) }
+        let page = try await remote.page(row,identity:log,offset:offset,agents:refs)
+        if checkAgents { nextAgentCheck = Date().addingTimeInterval(45) }
         return page
     }
 
@@ -357,39 +370,45 @@ final class ChatState: ObservableObject {
         } catch { cacheNeedsReplace = true; AppLog.shared.write("ERROR","LocalStore",error.localizedDescription) }
     }
 
+    private func unseenEvents(_ incoming: [Event]) -> [Event] {
+        guard !incoming.isEmpty else { return [] }
+        var known = Set(events.lazy.map(\.id))
+        return incoming.filter { known.insert($0.id).inserted }
+    }
+
     @discardableResult private func apply(_ page: Page) -> Bool {
         let reset = page.reset || log != page.identity
         if reset {
-            events = []; echoes = []; reconciledAgents.removeAll()
+            events = []; echoes = []; nextAgentCheck = .distantPast
             if log != page.identity { overrides = [:]; existingFiles = []; checkedMissing = [:] }
             before = 0
         }
         let oldBefore = before
         if let earlier = page.before { before = earlier }
-        var known = Set(events.map(\.id))
-        let added = page.events.filter { known.insert($0.id).inserted }
+        let added = unseenEvents(page.events)
         for event in added where event.raw["kind"] as? String == "user" {
             let text = (event.raw["historyText"] as? String ?? event.text).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             if let cursor = event.raw["logOffset"] as? Int, let i = echoes.firstIndex(where: {
                 $0.text == text && cursor >= ($0.raw["logOffset"] as? Int ?? 0)
             }) { echoes.remove(at: i) }
         }
-        let oldGuide = outbox.guide?.guide
-        if let guide = outbox.guide, let identity = proof?.identity {
+        let previous = outbox.guides
+        if !previous.isEmpty, !page.events.isEmpty, let identity = proof?.identity {
             do {
-                let item = try JSONSerialization.jsonObject(with: JSONEncoder().encode(guide))
-                let value = try Conversation.call("reconcileGuides", [[item],page.events.map(\.raw),page.identity,identity])
-                if let array = value.toArray(), let first = array.first as? [String:Any] {
-                    let updated = try JSONDecoder().decode(Guide.self, from: Remote.json(first))
-                    if guide.guide != updated.guide || guide.commandId != updated.commandId || guide.deliveryId != updated.deliveryId { outbox.guide = updated }
-                } else { outbox.guide = nil }
+                let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode(previous))
+                let result = try Conversation.call("reconcileGuides", [items,page.events.map(\.raw),page.identity,identity])
+                if let array = result.toArray() {
+                    let updated = try JSONDecoder().decode([Guide].self, from: JSONSerialization.data(withJSONObject: array))
+                    if previous != updated { outbox.guides = updated }
+                }
             } catch { issue = error.localizedDescription }
         }
+        if added.contains(where: { $0.raw["kind"] as? String == "agent" }) { nextAgentCheck = .distantPast }
         events.append(contentsOf: added)
         let moved = offset != page.offset || before != oldBefore
         log = page.identity; offset = page.offset
         if reset || moved || !added.isEmpty || cacheNeedsReplace { persist(added, reset ? .replace : .append) }
-        return reset || !added.isEmpty || oldGuide != outbox.guide?.guide
+        return reset || !added.isEmpty || previous != outbox.guides
     }
 
     private func deliverQueued(_ binding: BindingProof) async {
@@ -433,18 +452,30 @@ final class ChatState: ObservableObject {
                 let page = try await self.remote.page(self.row, identity: self.log, offset: self.offset, before: start)
                 guard self.proof?.token == token, (token != nil || self.conflict != nil), page.identity == self.log, !page.reset, page.offset == start, let next = page.before, next < start
                 else { throw RemoteError("历史记录已变化，请重新接回") }
-                var known = Set(self.events.map(\.id))
-                let added = page.events.filter { known.insert($0.id).inserted }; self.events.insert(contentsOf: added, at: 0)
-                self.before = next
-                self.rebuild(advance: false)
-                self.persist(added,.prepend)
+                let added = unseenEvents(page.events)
+                // Folding or changing session ownership can occur while the history is projected.
+                // Commit the new cursor with the matching rows only after the result is current.
+                while true {
+                    let version = refRevision
+                    let combined = added + events
+                    let projected = try await liveProjector.rows(projection(for: combined))
+                    try Task.checkCancellation()
+                    guard proof?.token == token, (token != nil || conflict != nil),
+                          log == page.identity, before == start else { return }
+                    guard version == refRevision else { continue }
+                    try publish(projected, advance: false)
+                    events = combined
+                    before = next
+                    persist(added, .prepend)
+                    break
+                }
                 if next == 0 || self.rows.contains(where: { !original.contains($0.id) }) { break }
             }
         } catch { if !Task.isCancelled { issue = error.localizedDescription } }
     }
 
     var queuesInput: Bool {
-        !queue.isEmpty || outbox.pending != nil || outbox.guide != nil || ["busy","approval"].contains(snapshot.view.phase ?? "") ||
+        !queue.isEmpty || outbox.pending != nil || !outbox.guides.isEmpty || ["busy","approval"].contains(snapshot.view.phase ?? "") ||
             !(snapshot.view.openMenuField ?? "").isEmpty || Parser.parse(snapshot.promptLines,snapshot.promptStyledLines) != nil
     }
 
@@ -452,7 +483,7 @@ final class ChatState: ObservableObject {
         let text = message, oldDraft = draft, oldFiles = attachments, cursor = offset
         act { proof in
             _ = try Remote.validatedMessage(text)
-            if !self.queue.isEmpty || self.outbox.pending != nil || self.outbox.guide != nil {
+            if !self.queue.isEmpty || self.outbox.pending != nil || !self.outbox.guides.isEmpty {
                 self.queue.append(text); self.draft = ""; self.attachments = []
                 return
             }
@@ -503,55 +534,63 @@ final class ChatState: ObservableObject {
         }
     }
 
-    func clearGuide() { outbox.guide = nil; rebuild() }
+    func clearGuide() { outbox.guides.removeAll(where: \.uncertain); rebuild() }
 
     func guide(_ index: Int) {
-        guard queue.indices.contains(index), outbox.guide == nil else { return }
-        let text = queue[index]
+        guard queue.indices.contains(index) else { return }
+        let batch = queue
         act { proof in
-            var state = try await self.exclusiveControl(proof)
-            if state.view.phase == "busy" && state.view.nativeInput != "busy" {
-                try await Task.sleep(for:.milliseconds(350))
-                state = try await self.exclusiveControl(proof)
+            while self.polling { try await Task.sleep(for:.milliseconds(40)) }
+            for (i, text) in batch.enumerated() {
+                guard self.proof?.token == proof.token, self.queue.first == text else { throw RemoteError("会话或队列已变化") }
+                try await self.submitGuide(text, proof:proof, queueOnly:i + 1 < batch.count)
             }
-            if state.writable {
-                guard self.outbox.pending == nil, self.queue.indices.contains(index), self.queue[index] == text else { throw RemoteError("队列已变化") }
-                var box = self.outbox; box.waiting.remove(at:index); box.pending = text; self.outbox = box
-                let cursor = self.offset
-                if try await self.remote.send(text,self.row.id,proof,queued:true) {
-                    self.outbox.pending = nil; self.rememberSent(text,cursor:cursor); return
-                }
-                box = self.outbox; box.pending = nil; box.waiting.insert(text,at:min(index,box.waiting.count)); self.outbox = box
-                throw RemoteError("输入状态已变化，消息保留在队列中")
-            }
-            let guideText = try Remote.normalizedGuide(text)
-            guard state.view.phase == "busy", state.view.nativeInput == "busy", Parser.parse(state.promptLines,state.promptStyledLines) == nil,
-                  state.view.queuedOnScreen != true, state.view.generation?.isEmpty == false,
-                  (state.view.openMenuField ?? "").isEmpty, (state.view.pendingApprovalCount ?? 0) == 0, state.approvals.isEmpty
-            else { throw RemoteError("当前状态只支持普通排队") }
-            let page = try await self.remote.page(self.row, identity: self.log, offset: self.offset)
-            self.apply(page)
-            guard page.more != true, self.queue.indices.contains(index), self.queue[index] == text else { throw RemoteError("队列或日志已更新，请重试") }
-            let hash = SHA256.hash(data: Data(guideText.utf8)).map { String(format: "%02x", $0) }.joined()
-            var marked = Guide(id: UUID().uuidString, text: guideText, uncertain: false, guide: "writing", log: page.identity,
-                               offset: page.offset, process: proof.identity, digest: hash)
-            var box = self.outbox
-            box.waiting.remove(at: index)
-            box.guide = marked; self.outbox = box; self.rebuild()
-            let submission = try? await self.remote.steer(guideText,sid:self.row.id,proof:proof,state:state)
-            guard self.outbox.guide?.id == marked.id, self.outbox.guide?.guide == "writing" else { return }
-            if submission == "unavailable" {
-                var restored = self.outbox
-                restored.guide = nil; restored.waiting.insert(text, at: min(index,restored.waiting.count))
-                self.outbox = restored; self.rebuild()
-                throw RemoteError("远端未接受引导，消息仍在队列中")
-            }
-            if submission == "written" { self.lastUserSend = Date() }
-            marked.guide = submission == "written" ? "written" : "uncertain"
-            marked.uncertain = marked.guide == "uncertain"
-            self.outbox.guide = marked
-            self.rebuild()
         }
+    }
+
+    private func submitGuide(_ text: String, proof: BindingProof, queueOnly: Bool) async throws {
+        var state = try await self.exclusiveControl(proof)
+        if state.view.phase == "busy" && state.view.nativeInput != "busy" {
+            try await Task.sleep(for:.milliseconds(350))
+            state = try await self.exclusiveControl(proof)
+        }
+        if state.writable {
+            guard self.outbox.pending == nil, self.queue.first == text else { throw RemoteError("队列已变化") }
+            var box = self.outbox; box.waiting.removeFirst(); box.pending = text; self.outbox = box
+            let cursor = self.offset
+            if try await self.remote.send(text,self.row.id,proof,queued:true) {
+                self.outbox.pending = nil; self.rememberSent(text,cursor:cursor); return
+            }
+            box = self.outbox; box.pending = nil; box.waiting.insert(text,at:0); self.outbox = box
+            throw RemoteError("输入状态已变化，消息保留在队列中")
+        }
+        let guideText = try Remote.normalizedGuide(text)
+        guard state.view.phase == "busy", state.view.nativeInput == "busy", Parser.parse(state.promptLines,state.promptStyledLines) == nil,
+              state.view.generation?.isEmpty == false,
+              (state.view.openMenuField ?? "").isEmpty, (state.view.pendingApprovalCount ?? 0) == 0, state.approvals.isEmpty
+        else { throw RemoteError("当前状态只支持普通排队") }
+        if self.log.isEmpty { self.apply(try await self.nextPage()) }
+        guard self.queue.first == text else { throw RemoteError("队列已变化") }
+        let hash = SHA256.hash(data: Data(guideText.utf8)).map { String(format: "%02x", $0) }.joined()
+        var marked = Guide(id: UUID().uuidString, text: guideText, uncertain: false, guide: "writing", log: self.log,
+                           offset: self.offset, process: proof.identity, digest: hash)
+        var box = self.outbox
+        box.waiting.removeFirst()
+        box.guides.append(marked); self.outbox = box; self.rebuild()
+        let submission = try? await self.remote.steer(guideText,sid:self.row.id,proof:proof,state:state,queueOnly:queueOnly)
+        guard let slot = self.outbox.guides.firstIndex(where: { $0.id == marked.id }) else { return }
+        if submission == "unavailable" {
+            var restored = self.outbox
+            restored.guides.remove(at:slot); restored.waiting.insert(text, at:0)
+            self.outbox = restored; self.rebuild()
+            throw RemoteError("远端未接受引导，消息仍在队列中")
+        }
+        if submission == "written" { self.lastUserSend = Date() }
+        marked.guide = submission == "written" ? "written" : "uncertain"
+        marked.uncertain = marked.guide == "uncertain"
+        self.outbox.guides[slot] = marked
+        self.rebuild()
+        if marked.uncertain { throw RemoteError("远端回执待核对") }
     }
 
     func respond(_ request: Approval, _ action: String) {
@@ -593,18 +632,6 @@ struct ChatView: View {
         _chat = StateObject(wrappedValue: ChatState(remote, destination))
     }
 
-    private var authorRows: Set<String> {
-        var ids = Set<String>()
-        var needsAuthor = true
-        for row in chat.rows {
-            if row.kind == "user" { needsAuthor = true }
-            if needsAuthor, row.suppressAuthor != true, row.inProcess != true, ["process","assistant","live-work"].contains(row.kind) {
-                ids.insert(row.id); needsAuthor = false
-            }
-        }
-        return ids
-    }
-
     var body: some View {
         ScrollViewReader { scroller in
             ScrollView {
@@ -619,13 +646,14 @@ struct ChatView: View {
                     if chat.proof != nil && chat.rows.isEmpty {
                         ContentUnavailableView("开始对话", systemImage: "bubble.left.and.text.bubble.right", description: Text(chat.row.cwd))
                     }
-                    let authors = authorRows
-                    ForEach(chat.rows) { row in
-                        TranscriptRow(row: row, showsAuthor:authors.contains(row.id), existingFiles: chat.existingFiles, root: chat.projectRoot, chat:chat, copied:copiedReplyID == row.id, copyReply:{
+                    ForEach(chat.transcriptItems) { item in
+                        let row = item.row
+                        TranscriptRow(item: item, existingFiles: chat.existingFiles, root: chat.projectRoot, chat:chat, copied:copiedReplyID == row.id, copyReply:{
                             UIPasteboard.general.string = row.text
                             copiedReplyID = row.id
                         }, toggleTurn: chat.toggleTurn) { selectedFile = $0 }
-                            .id(row.id)
+                            .padding(.bottom, item.isLast ? 0 : -7)
+                            .id(item.id)
                     }
                     ForEach(chat.snapshot.approvals) { item in
                         VStack(alignment: .leading, spacing: 8) {
@@ -667,9 +695,9 @@ struct ChatView: View {
             .onChange(of: chat.revision) { _, _ in
                 if follow { scroller.scrollTo("bottom", anchor: .bottom) }
             }
-            .onChange(of: chat.before) { old, next in
-                if next < old, let anchor = historyAnchor {
-                    scroller.scrollTo(anchor, anchor: .top); historyAnchor = nil
+            .onChange(of: historyAnchor) { _, anchor in
+                if let anchor {
+                    scroller.scrollTo(TranscriptItem.ID(row: anchor, firstBlock: 0), anchor: .top); historyAnchor = nil
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -766,8 +794,11 @@ struct ChatView: View {
 
     private func loadHistory() async {
         guard chat.before > 0, !chat.working else { return }
-        follow = false; historyAnchor = chat.rows.first?.id
+        let boundary = chat.before
+        let anchor = chat.rows.first?.id
+        follow = false
         await chat.earlier()
+        if !Task.isCancelled && chat.before < boundary { historyAnchor = anchor }
     }
 
     private var queueItems: some View {
@@ -779,10 +810,10 @@ struct ChatView: View {
                         QueuedAttachmentBody(text:text,chat:chat) { selectedFile = $0 }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Button {
-                        guard chat.queue.first == text else { return }
+                        guard chat.queue.indices.contains(index), chat.queue[index] == text else { return }
                         chat.guide(index)
                     } label: { Image(systemName:"paperplane").frame(width:44,height:44) }
-                    .accessibilityLabel("立即插话发送").disabled(index != 0 || chat.outbox.guide != nil || chat.proof == nil)
+                    .accessibilityLabel("立即插话发送").disabled(chat.working || chat.proof == nil)
                     Button {
                         guard chat.queue.indices.contains(index), chat.queue[index] == text else { return }
                         let removed = chat.queue.remove(at:index)
@@ -827,7 +858,7 @@ struct ChatView: View {
                 Text([label, chat.snapshot.view.model, chat.snapshot.view.effort].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if chat.outbox.guide?.uncertain == true {
+            if chat.outbox.guides.contains(where: \.uncertain) {
                 Button("已核对远端回执") { chat.clearGuide() }.disabled(chat.working)
             }
             if chat.queue.count == 1 {

@@ -524,9 +524,9 @@ export class Remote {
     const reply = JSON.parse(await this.exec('python3 -I -B -c ' + quote(script), this.controls + '\n' + JSON.stringify(fields) + '\n')) as Envelope;
     return reply;
   }
-  async steer(text: string, generation: string): Promise<SteerResult> {
+  async steer(text: string, generation: string, queueOnly: boolean = false): Promise<SteerResult> {
     try {
-      const reply = await this.rpc('send-now',{'text':text,'generation':generation});
+      const reply = await this.rpc('send-now',{'text':text,'generation':generation,'queueOnly':queueOnly});
       if (!reply.ok || reply.data?.reason) {
         const reason = reply.data?.reason || '远端未接受立即插话';
         appLog.warn('Steer', 'send-now unavailable: ' + reason);
@@ -543,7 +543,7 @@ export class Remote {
       return { status: 'uncertain', reason: msg };
     }
   }
-  async directSteer(text: string, generation: string, sendNowHint?: string, extendedKeys: boolean = false): Promise<SteerResult> {
+  async directSteer(text: string, generation: string, sendNowHint?: string, extendedKeys: boolean = false, queueOnly: boolean = false): Promise<SteerResult> {
     const owner = this.owner;
     const token = this.token;
     const sid = this.sid, identity = this.identity, session = this.session;
@@ -553,7 +553,7 @@ export class Remote {
     const invalid = validateSteerText(normalizedText);
     if (invalid) return { status: 'unavailable', reason: invalid };
     if (!sameTarget() || !generation) return { status: 'unavailable', reason: '当前会话连接已变化' };
-    const seq = steerSequenceForHint(sendNowHint, extendedKeys || this.extendedKeysEnabled);
+    const seq = queueOnly ? '\x18\r' : steerSequenceForHint(sendNowHint, extendedKeys || this.extendedKeysEnabled);
     try {
       await request('input', [owner, token, '\x1b[200~' + normalizedText.replace(/\n/g, '\r') + '\x1b[201~']);
       await new Promise<void>((resolve) => setTimeout(resolve, 120));

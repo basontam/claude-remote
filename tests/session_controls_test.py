@@ -268,7 +268,38 @@ class SendNowTest(unittest.TestCase):
     upper = ["普通历史", "", "✻ 正在处理…", "──────"]
     footer = ["──────", "Esc to interrupt"]
 
-    def fixture(self, text, echo, *, changed=None, queue=True, last_queue=True, approval=False):
+    def test_sudo_monitor_must_connect_the_pane_to_the_foreground_docker_pty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def proc(pid, name, parent, group, session, tty, foreground):
+                directory = root / pid
+                directory.mkdir(exist_ok=True)
+                fields = ["S", parent, group, session, tty, foreground] + ["0"] * 13 + ["123"]
+                (directory / "stat").write_text(f"{pid} ({name}) " + " ".join(map(str, fields)))
+                (directory / "status").write_text("Uid:\t1000\t0\t0\t0\n")
+            proc("10", "sudo", 1, 10, 10, 34818, 10)
+            proc("11", "sudo", 10, 11, 11, 34820, 12)
+            proc("12", "docker", 11, 12, 11, 34820, 12)
+            device = SimpleNamespace(st_mode=controls.stat.S_IFCHR, st_rdev=34820)
+            with patch.object(controls, "Path", side_effect=lambda _, *parts: root.joinpath(*parts)), \
+                    patch.object(controls.os, "minor", return_value=4, create=True), \
+                    patch.object(controls.os, "lstat", return_value=device) as lstat, \
+                    patch.object(controls.subprocess, "check_output", return_value="-ixon -icanon;") as stty:
+                def allowed():
+                    return controls.nested_sudo_tty_raw("12", "10", 34818, 34820)
+                self.assertTrue(allowed())
+                lstat.assert_called_with("/dev/pts/4")
+                self.assertEqual(stty.call_args.args[0], ["sudo", "-n", "--", "/usr/bin/stty", "-F", "/dev/pts/4", "-a"])
+                stty.return_value = "ixon -icanon;"
+                self.assertFalse(allowed())
+                stty.reset_mock()
+                proc("11", "sudo", 99, 11, 11, 34820, 12)
+                self.assertFalse(allowed())
+                proc("11", "sudo", 10, 11, 11, 34820, 13)
+                self.assertFalse(allowed())
+                stty.assert_not_called()
+
+    def fixture(self, text, echo, *, changed=None, approval=False):
         ctrl = object.__new__(controls.Control)
         ctrl.req = {"op":"send-now", "sid":self.sid, "text":text, "generation":"7:123"}
         ctrl.pane, ctrl.generation = "%1", "7:123"
@@ -276,9 +307,9 @@ class SendNowTest(unittest.TestCase):
         after = self.upper + echo + self.footer
         last = echo[-1]
         width = sum(2 if controls.unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in last)
-        snapshots = iter([(before, {"nativeInput":"busy"}, (2,4)),
-                          (before, {"nativeInput":"busy"}, (2,4)),
-                          (after, {"phase":changed or "busy"}, (width,4+len(echo)-1))])
+        snapshots = iter([(before, {"nativeInput":"busy"}, (2,len(self.upper))),
+                          (before, {"nativeInput":"busy"}, (2,len(self.upper))),
+                          (after, {"phase":changed or "busy"}, (width,len(self.upper)+len(echo)-1))])
 
         def screen(writing):
             self.assertTrue(writing)
@@ -287,7 +318,6 @@ class SendNowTest(unittest.TestCase):
 
         ctrl.screen = Mock(side_effect=screen)
         ctrl.send_now_allowed = Mock(return_value=True)
-        ctrl.send_now_log = Mock(return_value=Path("fixture"))
         ctrl.guarded_command = Mock()
         ctrl.keys = Mock()
         controls_clock = patch.object(controls.time, "sleep")
@@ -295,8 +325,6 @@ class SendNowTest(unittest.TestCase):
             controls_clock, patch.object(controls, "tmux"),
             patch.object(controls, "read_samples", side_effect=[
                 ({"version":"2.1.400"}, {}), ({}, {}), ({}, {"kind":"approval"} if approval else {})]),
-            patch.object(controls, "native_queue_snapshot", side_effect=[
-                (1,2,10) if queue else None, (1,2,20), (1,2,30) if last_queue else None]),
             patch.object(controls.subprocess, "run"),
             patch.object(controls.subprocess, "check_output", return_value=text.encode("utf-8")),
         ]
@@ -320,16 +348,41 @@ class SendNowTest(unittest.TestCase):
                 self.assertIn("paste-buffer -p -d -b ttmux-send-now-", ctrl.guarded_command.call_args.args[0])
                 ctrl.keys.assert_called_once_with("C-x", "C-s")
                 ctrl.send_now_allowed.assert_called_with("2.1.400")
-                self.assertEqual([c.args[2:] for c in controls.native_queue_snapshot.call_args_list],
-                                 [(), ((1,2,10),), ((1,2,20),)])
 
-    def test_remote_queue_and_unknown_states_never_send_chord(self):
-        ctrl = self.fixture("原文", ["❯ 原文"], queue=False)
-        with self.assertRaisesRegex(controls.NativeOnly, "队列为空"):
+    def test_queued_messages_and_notifications_do_not_block_native_steer(self):
+        for hint in ("Queued · ctrl+x ctrl+s to send now", "Press up to edit", "2 background agents"):
+            with self.subTest(hint=hint):
+                self.upper = [hint, "──────"]
+                self.footer = ["──────", "Esc to interrupt", hint]
+                ctrl = self.fixture("补充", ["❯ 补充"])
+                ctrl.run()
+                ctrl.guarded_command.assert_called_once()
+                ctrl.keys.assert_called_once_with("C-x", "C-s")
+
+    def test_cli_steer_hint_without_spinner_or_interrupt_still_allows_input(self):
+        rows = ["──────", "❯", "──────", "Queued · ctrl+x ctrl+s to send now"]
+        view = controls.analyze_screen(rows, 2, 1)
+        self.assertEqual(view.get("nativeInput"), "busy")
+        self.assertTrue(view.get("queuedOnScreen"))
+        self.assertNotIn("nativeInput", controls.analyze_screen(rows + ["Esc to deny"], 2, 1))
+        self.assertNotIn("nativeInput", controls.analyze_screen(rows + ["Esc to close"], 2, 1))
+
+    def test_queue_submit_before_the_last_draft(self):
+        ctrl = self.fixture("第一条", ["❯ 第一条"])
+        ctrl.req["queueOnly"] = True
+        self.assertEqual(ctrl.run(), {"submission":"written"})
+        ctrl.keys.assert_called_once_with("C-x", "Enter")
+
+    def test_approval_before_paste_does_not_touch_input(self):
+        ctrl = self.fixture("补充", ["❯ 补充"])
+        controls.read_samples.side_effect = [({"version":"2.1.400"}, {"kind":"approval"})]
+        with self.assertRaises(controls.NativeOnly):
             ctrl.run()
         ctrl.guarded_command.assert_not_called()
         ctrl.keys.assert_not_called()
-        for opts in ({"changed":"approval"}, {"changed":"menu"}, {"approval":True}, {"last_queue":False}):
+
+    def test_approval_and_menu_never_send_chord(self):
+        for opts in ({"changed":"approval"}, {"changed":"menu"}, {"approval":True}):
             with self.subTest(opts=opts):
                 ctrl = self.fixture("原文", ["❯ 原文"], **opts)
                 self.assertEqual(ctrl.run(), {"submission":"uncertain"})
@@ -352,38 +405,11 @@ class SendNowTest(unittest.TestCase):
         self.assertFalse(verify("first\nlast", ["❯ first", "", "  last"]))
         self.assertFalse(verify("first\nlast", ["❯ [Pasted text #7 +2 lines]"]))
         self.assertFalse(verify("first\nlast", ["❯ [Pasted text #7 +1 lines] more"]))
-        self.assertFalse(controls.native_queue_screen_clear(self.upper + ["❯"] + self.footer + ["Queued · ctrl+x ctrl+s to send now"], 3, 5))
 
     def test_send_now_rejects_command_and_native_marker_before_reading_screen(self):
         for text in ("", "/effort", "!echo test", "[Pasted text #1]", "正文\x13"):
             with self.subTest(text=text), self.assertRaises(controls.NativeOnly):
                 controls.send_now_text(text)
-
-    def test_long_ledger_uses_recent_complete_turn_and_incremental_records(self):
-        with tempfile.TemporaryDirectory() as temp, \
-                patch.object(controls.os, "O_NOFOLLOW", 0, create=True), \
-                patch.object(controls.os, "O_NONBLOCK", 0, create=True):
-            path = Path(temp)/"conversation.jsonl"
-            with path.open("wb") as stream:
-                stream.write((b'{"type":"assistant","padding":"' + b'x'*1024 + b'"}\n')*9000)
-
-            def add(**fields):
-                with path.open("ab") as stream:
-                    stream.write((json.dumps({"sessionId":self.sid, **fields})+"\n").encode())
-
-            self.assertIsNone(controls.native_queue_snapshot(path, self.sid))
-            add(type="system", subtype="turn_duration")
-            first = controls.native_queue_snapshot(path, self.sid)
-            self.assertIsNotNone(first)
-            add(type="assistant")
-            second = controls.native_queue_snapshot(path, self.sid, first)
-            self.assertGreater(second[2], first[2])
-            add(type="queue-operation", operation="enqueue")
-            self.assertIsNone(controls.native_queue_snapshot(path, self.sid, second))
-            self.assertIsNone(controls.native_queue_snapshot(path, self.sid))
-            add(type="queue-operation", operation="dequeue")
-            self.assertIsNotNone(controls.native_queue_snapshot(path, self.sid))
-            self.assertIsNone(controls.native_queue_snapshot(path, self.sid, second))
 
     def test_busy_input_accepts_dim_prompt_suggestion(self):
         plain = ["──────", "❯\xa01）按ULAE1占比", "──────", "esc to interrupt"]
@@ -435,9 +461,9 @@ class SendNowTest(unittest.TestCase):
         ctrl.screen = Mock(side_effect=lambda writing: (lambda r, p, c: (setattr(ctrl, "cursor", c) or (r, p)))(*next(snapshots)))
         self.assertEqual(ctrl.run(), {"submission": "written"})
         ctrl.keys.assert_called_once_with("C-Enter")
-        # 已有远端队列提示时仍必须拒绝
+        # 原生队列提示不影响核对当前草稿
         queued_after = self.upper + ["❯ 补充正文", "──────", "Queued · ctrl+enter to send now"]
-        self.assertFalse(controls.native_draft_matches(queued_after, (10, 4), "补充正文"))
+        self.assertTrue(controls.native_draft_matches(queued_after, (10, 4), "补充正文"))
 
     def test_ensure_extended_keys_is_idempotent_and_cached_on_worker(self):
         calls = []

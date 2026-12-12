@@ -285,7 +285,9 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
   const displayTurns = mergeContinuationTurns(grouped);
   const rows=[];
   const effectiveTerminalBg = terminalIdle ? '' : backgroundLabel;
-  const agentInfo = terminalIdle ? null : activeAgentInfo(records);
+  const agentInfo = activeAgentInfo(records, terminalIdle);
+  const footerAgents = effectiveTerminalBg.match(/(?:(\d+)\s*个\s*)?后台子\s*Agent\s*运行中/i);
+  const agentCount = Math.max(agentInfo?.count || 0, footerAgents ? Number(footerAgents[1] || 1) : 0);
   const shellInfo = terminalIdle ? null : activeBackgroundShellInfo(records);
   const termShellCount = parseTerminalShellCount(effectiveTerminalBg);
   const shellCount = Math.max(shellInfo ? shellInfo.count : 0, termShellCount);
@@ -344,7 +346,9 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
     const id = dt.head.id;
     const isLast = turnIndex === displayTurns.length - 1;
     const hasPendingTool = isLast && !dt.ended && !(terminalIdle && !hasActiveBg) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
-    const turnActive = (active || hasPendingTool || terminalBusy) && isLast && !dt.ended;
+    // A partial redraw can lose the busy footer. Keep the same focus row until idle or turn end.
+    const hasFocus = isLast && !dt.ended && !terminalIdle && turn.some(e=>e.kind==='assistant' && e.text && isTransientFocusPhrase(e.text));
+    const turnActive = (active || hasPendingTool || terminalBusy || hasFocus) && isLast && !dt.ended;
     const blocks = commandBlocks(turn);
     if (!blocks.length) return;
     const isDividerOnly = blocks.every(b=>b.type==='command-divider');
@@ -385,7 +389,7 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
         ...(liveFocusPhrase ? { focusPhrase: liveFocusPhrase } : {}),
         agentLabel:bgLabel,
         agentName:agentInfo ? agentInfo.name : '',
-        agentCount:agentInfo ? agentInfo.count : 0,
+        agentCount,
         agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
         liveAgents:liveAgents,
         shellCount:shellCount,
@@ -440,13 +444,13 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       detail:bgLabel || '正在执行',
       runningCmd:bgLabel || '正在执行',
       activeToolId:'terminal:busy',
-      activeToolName:shellCount > 0 && !(agentInfo && agentInfo.count > 0) ? 'Bash' : (bgLabel ? 'Agent' : 'thinking'),
+      activeToolName:shellCount > 0 && !agentCount ? 'Bash' : (bgLabel ? 'Agent' : 'thinking'),
       cmdStartedAt:shellStartedAt || (agentInfo ? agentInfo.startedAt : 0),
       startedAt:0,
       liveSteps:[],
       agentLabel:bgLabel,
       agentName:agentInfo ? agentInfo.name : '',
-      agentCount:agentInfo ? agentInfo.count : 0,
+      agentCount,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
       liveAgents:liveAgents,
       shellCount:shellCount,
@@ -461,7 +465,7 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       text:bgLabel || `${shellCount} 个后台终端运行中`,
       agentLabel:bgLabel,
       agentName:agentInfo ? agentInfo.name : '',
-      agentCount:agentInfo ? agentInfo.count : 0,
+      agentCount,
       agentStartedAt:agentInfo ? agentInfo.startedAt : 0,
       startedAt:(agentInfo && agentInfo.startedAt) || shellStartedAt || 0,
       liveAgents:liveAgents,

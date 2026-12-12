@@ -20,6 +20,17 @@ describe('父会话子任务状态关联', () => {
     expect(linkAgentPage(state(), [notice('child1', 'completed')])).toEqual([])
   })
 
+  it('旧完成通知不能结束复用子会话 ID 的续跑', () => {
+    const capture = state()
+    const old = { ...notice('child','completed','old'), time:'2026-12-11T14:05:47Z' }
+    const resumed = { ...spawn('new'), time:'2026-12-11T14:53:41Z' }
+    expect(linkAgentPage(capture,[old])).toEqual([])
+    expect(linkAgentPage(capture,[resumed,launch('new','child')])).toHaveLength(2)
+    expect(linkAgentPage(capture,[old])).toEqual([])
+    const done = { ...notice('child','completed','new'), time:'2026-12-11T15:14:39Z' }
+    expect(linkAgentPage(capture,[done])).toEqual([done])
+  })
+
   it('分页晚关联时补发通知，重复使用的子 ID 需要明确工具归属', () => {
     const capture = state()
     const ended = notice('child1', 'completed')

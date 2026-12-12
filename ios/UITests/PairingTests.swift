@@ -114,6 +114,24 @@ extension PairingTests {
         XCTAssertTrue(app.navigationBars["季度 报告.PDF"].waitForExistence(timeout:12))
     }
 
+    func testPrependingLongReplyKeepsCurrentPageVisible() throws {
+        let app = try connectLocalHost()
+        app.buttons["打开侧边栏"].tap()
+        let session = app.buttons["历史分页验收"]
+        XCTAssertTrue(session.waitForExistence(timeout: 20))
+        session.tap()
+        let load = app.buttons["载入更早的消息"]
+        XCTAssertTrue(load.waitForExistence(timeout: 15))
+        load.tap()
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: load)
+        waitForExpectations(timeout: 15)
+        XCTAssertTrue(app.staticTexts["你，当前分页问题"].firstMatch.isHittable)
+
+        app.scrollViews.firstMatch.swipeDown()
+        let older = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "历史小节 "))
+        XCTAssertTrue(older.allElementsBoundByIndex.contains { $0.isHittable })
+    }
+
     func testBrowsingHistoryWhileNewToolEventsArrive() throws {
         let app = try connectLocalHost()
         app.buttons["打开侧边栏"].tap()

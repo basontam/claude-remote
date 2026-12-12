@@ -74,9 +74,8 @@ final class WorkActivity {
         if !snapshot.approvals.isEmpty || snapshot.view.phase == "approval" || (snapshot.view.pendingApprovalCount ?? 0) > 0 { return .approval }
         if Parser.parse(snapshot.promptLines,snapshot.promptStyledLines) != nil || snapshot.view.phase == "menu" { return .question }
         if shells { return .shells }
-        if agents && !liveWork { return .agents }
-        if terminalIdle { return nil }
         if agents { return .agents }
+        if terminalIdle { return nil }
         if thinking { return .thinking }
         if tool { return .tool }
         if liveWork || snapshot.view.phase == "busy" || snapshot.view.nativeInput == "busy" || !(snapshot.view.backgroundTasks ?? "").isEmpty { return .working }
@@ -131,7 +130,9 @@ final class WorkActivity {
         guard observer == token else { return }
         let now = Date()
         if let current = activity, current.activityState == .ended || current.activityState == .dismissed {
-            closedTurn = visibleTurn
+            // Respect a manual dismissal. An early server Stop can end an activity
+            // while a confirmed child is still working in the same turn.
+            closedTurn = current.activityState == .ended && phase == .agents ? nil : visibleTurn
             retire(current); stopWatching(); activity = nil; idleSince = nil
         }
         if phase == nil && idle { closedTurn = nil }
@@ -149,7 +150,7 @@ final class WorkActivity {
         visibleTurn = turn
         var state = WorkAttributes.ContentState(phase:phase,detail:detail)
         state.activeCount = phase == .shells ? live?.shellCount : phase == .agents ? live?.agentCount : nil
-        var timestamp = (phase == .shells ? live?.shellStartedAt : live?.kind == "live-agents" ? live?.agentStartedAt : live?.cmdStartedAt) ?? live?.startedAt
+        var timestamp = (phase == .shells ? live?.shellStartedAt : phase == .agents ? live?.agentStartedAt : live?.cmdStartedAt) ?? live?.startedAt
         if let lastSend, now.timeIntervalSince(lastSend) < 30,
            (timestamp ?? 0) < (lastSend.timeIntervalSince1970 - 2) * 1000 {
             timestamp = lastSend.timeIntervalSince1970 * 1000

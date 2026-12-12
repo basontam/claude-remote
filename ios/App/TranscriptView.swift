@@ -1,8 +1,41 @@
 import SwiftUI
 
-struct TranscriptRow: View {
+// Keep long replies in the outer scroll layout so an offscreen section needs no views.
+struct TranscriptItem: Identifiable {
+    struct ID: Hashable {
+        let row: String
+        let firstBlock: Int
+    }
     let row: ConversationRow
+    let blocks: Range<Int>
     let showsAuthor: Bool
+    var id: ID { ID(row: row.id, firstBlock: blocks.lowerBound) }
+    var isLast: Bool { blocks.upperBound == (row.blocks?.count ?? 0) }
+
+    static func items(for rows: [ConversationRow]) -> [Self] {
+        var items: [Self] = []
+        var needsAuthor = true
+        for row in rows {
+            if row.kind == "user" { needsAuthor = true }
+            let showsAuthor = needsAuthor && row.suppressAuthor != true && row.inProcess != true
+                && ["process", "assistant", "live-work"].contains(row.kind)
+            if showsAuthor { needsAuthor = false }
+            let count = row.blocks?.count ?? 0
+            if row.kind == "assistant" && row.inProcess != true && count > 12 {
+                for start in stride(from: 0, to: count, by: 6) {
+                    items.append(Self(row: row, blocks: start..<min(start + 6, count), showsAuthor: showsAuthor && start == 0))
+                }
+            } else {
+                items.append(Self(row: row, blocks: 0..<count, showsAuthor: showsAuthor))
+            }
+        }
+        return items
+    }
+}
+
+struct TranscriptRow: View {
+    let item: TranscriptItem
+    private var row: ConversationRow { item.row }
     let existingFiles: Set<String>
     let root: String
     let chat: ChatState
@@ -15,7 +48,7 @@ struct TranscriptRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if showsAuthor {
+            if item.showsAuthor {
                 Label {
                     Text("Claude").font(.subheadline.weight(.semibold))
                 } icon: {
@@ -40,10 +73,15 @@ struct TranscriptRow: View {
                 }.padding(.leading, 28).frame(maxWidth: .infinity, alignment: .trailing)
             case "assistant":
                 VStack(alignment: .leading, spacing: 9) {
-                    ForEach(Array((row.blocks ?? []).enumerated()), id: \.offset) { _, block in
-                        MarkdownSection(remote:chat.remote,block: block, compact: row.inProcess == true, existingFiles: existingFiles, root: root, open: open)
+                    if let blocks = row.blocks {
+                        ForEach(item.blocks, id: \.self) { index in
+                            MarkdownSection(remote: chat.remote, block: blocks[index], compact: row.inProcess == true,
+                                            existingFiles: existingFiles, root: root, open: open)
+                        }
                     }
-                    fileLinks(row.files?.filter { $0.isPDF || (row.inProcess != true && existingFiles.contains($0.existenceKey(root))) })
+                    if item.isLast {
+                        fileLinks(row.files?.filter { $0.isPDF || (row.inProcess != true && existingFiles.contains($0.existenceKey(root))) })
+                    }
                 }
                 .padding(.leading, row.inProcess == true ? 10 : 0)
                 .overlay(alignment: .leading) {
@@ -126,8 +164,8 @@ struct TranscriptRow: View {
                 Label(row.name ?? (row.kind == "notice" ? "会话提示" : row.kind), systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
                 Text(row.text).textSelection(.enabled)
             }
-            let hasReply = row.kind == "assistant" && row.liveProse != true && !row.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
-            if row.turnStats != nil || (hasReply && row.inProcess != true) {
+            let hasReply = item.isLast && row.kind == "assistant" && row.liveProse != true && !row.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+            if item.isLast && (row.turnStats != nil || (hasReply && row.inProcess != true)) {
                 VStack(alignment:.leading,spacing:0) {
                     Divider()
                     HStack(spacing:8) {
@@ -147,7 +185,7 @@ struct TranscriptRow: View {
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }.padding(.top,4)
-            } else if let footer = row.footer, !footer.isEmpty {
+            } else if item.isLast, let footer = row.footer, !footer.isEmpty {
                 Text(footer).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("turn-stats")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)

@@ -22,6 +22,22 @@ function fixture(){
 }
 
 describe('终端对话预览',()=>{
+  it('同一句英文进度在标记变色、变暗和重绘时保持，原生隐藏及新轮次不沿用',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● Previous']))
+      const phrase='Checking existing tests'
+      for(const style of ['',esc+'2m',esc+'38;5;209m','']){
+        const preview=await draw(content(['● Previous','❯ test',style+'●'+esc+'0m '+phrase+' · summary',status('Working…')],'esc to interrupt'))
+        expect(preview?.parts).toEqual([{kind:'assistant',text:phrase}])
+      }
+      const hidden=await draw(content(['● Previous','❯ test',esc+'8m● '+phrase+esc+'0m',status('Working…')],'esc to interrupt'))
+      expect(hidden?.parts).toEqual([])
+      const next=await draw(content(['● Previous','❯ test','❯ next','● New answer.']))
+      expect(next?.parts.some(p=>p.kind==='assistant'&&p.text===phrase)).toBe(false)
+    }finally{term.dispose()}
+  })
+
   it('编号与自定义具名窗格上边框允许渲染终端活动状态，并拒绝宽度不匹配边框',async()=>{
     const {term,write}=fixture()
     try{

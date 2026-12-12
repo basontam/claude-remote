@@ -56,12 +56,12 @@
 		B00000000000000000000009 = {
 			isa = XCBuildConfiguration;
 			name = Debug;
-			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.0"; CURRENT_PROJECT_VERSION = 14; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
+			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.30"; CURRENT_PROJECT_VERSION = 16; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
 		};
 		B0000000000000000000000A = {
 			isa = XCBuildConfiguration;
 			name = Release;
-			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.0"; CURRENT_PROJECT_VERSION = 14; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
+			buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = com.seasonsztan.clauderemote.ios.work; PRODUCT_NAME = WorkWidget; INFOPLIST_FILE = Config/Widget.plist; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = "Claude Remote"; SKIP_INSTALL = YES; APPLICATION_EXTENSION_API_ONLY = YES; MARKETING_VERSION = "1.0.30"; CURRENT_PROJECT_VERSION = 16; CODE_SIGN_STYLE = Automatic; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; LD_RUNPATH_SEARCH_PATHS = ("$(inherited)","@executable_path/Frameworks","@executable_path/../../Frameworks"); };
 		};
 		B0000000000000000000000B = {
 			isa = XCConfigurationList;
@@ -164,8 +164,8 @@
 				"INFOPLIST_KEY_UISupportedInterfaceOrientations" = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				"INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription" = "将你选择的远端图片保存到系统相册。";
 				"INFOPLIST_KEY_NSLocalNetworkUsageDescription" = "连接你添加的局域网 SSH 主机以访问 Claude 会话。";
-				"MARKETING_VERSION" = "1.0.0";
-				"CURRENT_PROJECT_VERSION" = "14";
+				"MARKETING_VERSION" = "1.0.30";
+				"CURRENT_PROJECT_VERSION" = "16";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
 				"HEADER_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/include\"");
@@ -195,8 +195,8 @@
 				"INFOPLIST_KEY_UISupportedInterfaceOrientations" = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				"INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription" = "将你选择的远端图片保存到系统相册。";
 				"INFOPLIST_KEY_NSLocalNetworkUsageDescription" = "连接你添加的局域网 SSH 主机以访问 Claude 会话。";
-				"MARKETING_VERSION" = "1.0.0";
-				"CURRENT_PROJECT_VERSION" = "14";
+				"MARKETING_VERSION" = "1.0.30";
+				"CURRENT_PROJECT_VERSION" = "16";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"SWIFT_OBJC_BRIDGING_HEADER" = "App/SSHBridge.h";
 				"HEADER_SEARCH_PATHS" = ("$(inherited)", "\"$(SRCROOT)/.build/$(PLATFORM_NAME)/include\"");

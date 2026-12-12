@@ -46,7 +46,8 @@ async def main(device):
     footer_sid = str(uuid.uuid4())
     scrolling_sid = str(uuid.uuid4())
     table_sid = str(uuid.uuid4())
-    sessions = {key: {"token": "", "receipt": ""} for key in (primary_sid, footer_sid, scrolling_sid, table_sid)}
+    history_sid = str(uuid.uuid4())
+    sessions = {key: {"token": "", "receipt": ""} for key in (primary_sid, footer_sid, scrolling_sid, table_sid, history_sid)}
     channels = {}
 
     class Server(asyncssh.SSHServer):
@@ -87,7 +88,7 @@ async def main(device):
             await channel.stdin.read()
             response = "\n".join(json.dumps({"id": key, "summary": title, "mtime": stamp,
                                              "cwd": "/workspace/claude", "hasConversation": True}, ensure_ascii=False)
-                                 for key, title, stamp in ((primary_sid, "测试会话", 2), (footer_sid, "复制回归会话", 1), (scrolling_sid, "运行中翻阅历史", 0), (table_sid, "长表格验收", -1)))
+                                 for key, title, stamp in ((primary_sid, "测试会话", 2), (footer_sid, "复制回归会话", 1), (scrolling_sid, "运行中翻阅历史", 0), (table_sid, "长表格验收", -1), (history_sid, "历史分页验收", -2)))
         elif command == "/usr/local/bin/serversync-session version":
             response = "1"
         elif command.startswith("grep -q ") and "/usr/local/bin/serversync-session" in command:
@@ -235,6 +236,20 @@ async def main(device):
             response = {"identity": "log-1", "offset": len(events), "reset": reset, "events": events[cursor:]}
             if reset:
                 response["before"] = 0
+
+            if req["sid"] == history_sid:
+                recent = [{"id":"recent-u","kind":"user","text":"当前分页问题"},
+                          {"id":"recent-a","kind":"assistant","text":"当前分页回复"}]
+                if "before" in req:
+                    assert req["before"] == 2
+                    older = "\n\n".join(f"### 历史小节 {i}\n\n这是旧页第 {i} 条正文。" for i in range(1,51))
+                    response = {"identity":"log-1","offset":2,"before":0,"reset":False,
+                                "events":[{"id":"older-u","kind":"user","text":"旧页问题"},
+                                          {"id":"older-a","kind":"assistant","text":older}]}
+                else:
+                    response = {"identity":"log-1","offset":4,"reset":reset,"events":recent if reset else []}
+                    if reset:
+                        response["before"] = 2
 
         elif command.startswith("python3") and "serve" in command:
             req = json.loads((await channel.stdin.read()).splitlines()[1])
