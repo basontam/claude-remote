@@ -5,6 +5,8 @@ import {quote,sshArgs,sshExecutable,type RemoteAttach} from './remoteAttach'
 
 const sessions=new WeakMap<RemoteAttach,ReturnType<typeof openReader>>()
 const historySessions=new WeakMap<RemoteAttach,ReturnType<typeof openReader>>()
+let onChange:((client:RemoteAttach)=>void)|undefined
+export function onTranscriptChanged(listener:(client:RemoteAttach)=>void){onChange=listener}
 const bootstrap="import base64,sys; scope={'__name__':'transcript'}; exec(compile(base64.b64decode(sys.stdin.buffer.readline()), '<transcript>', 'exec'), scope); scope['serve']()"
 
 function openReader(client:RemoteAttach,host:string,key:string,readTimeoutMs=18000,maxLineBytes=8*1024*1024){
@@ -28,6 +30,10 @@ function openReader(client:RemoteAttach,host:string,key:string,readTimeoutMs=180
   child.stdin.on('error',close)
   child.on('close',()=>close(Object.assign(Error('会话记录连接已关闭'),{stderr})))
   lines.on('line',line=>{
+    if(line==='{"transcriptChanged":true}'){
+      if(!closed && sessions.get(client)?.key===key && !client.lifetime.signal.aborted)onChange?.(client)
+      return
+    }
     if(!pending||Buffer.byteLength(line)>maxLineBytes){close(Error('会话记录响应无效'));return}
     const request=pending
     pending=undefined

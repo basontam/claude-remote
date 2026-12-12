@@ -67,6 +67,7 @@ export function useSessionControls(
   queueRequestId?: number | string,
   onStaleChoices?: (field: ControlField) => void,
   readLocalInput?: () => LocalTerminalInput | undefined,
+  immediate = false,
 ) {
   const key = target ? [target.id, target.sid, target.identity, target.token].join('|') : ''
   const live = useRef('')
@@ -257,7 +258,7 @@ export function useSessionControls(
       : undefined
 
   const cached = exactCached ?? lkgCached
-  const inputBlocked = !native?.generation || !!local?.pending || !!local?.menu || hasPendingIntents
+  const inputBlocked = !native?.generation || !!local?.pending || !!local?.menu || (hasPendingIntents && !(immediate && phase === 'busy'))
   const blocked = phase !== 'idle' || inputBlocked
   const current = useRef({
     scope,
@@ -589,8 +590,7 @@ export function useSessionControls(
 
   useEffect(() => {
     if (!queueWaiting || !key || !visible || !bridge || local?.pending || local?.menu || document.hidden) return
-    // 0ms 本地 PTY 直通快路径：连接已验证独占时，4ms 后同步读取本地 xterm 屏幕状态，
-    // 确认空闲/忙碌空输入框且无审批/菜单/草稿时直接签发本地直通回执，省去提交前 SSH op:read 往返；
+    // 忙碌时只在 CLI 明示快捷键时直通。否则由远端先确认粘贴后的草稿，再按实际提示插话。
     // 若本地状态不明确或外层门槛未消费，180ms 内自动落回正常远端 op:read 核验。
     let fallbackCancel: (() => void) | undefined
     const directTimer = setTimeout(() => {
@@ -616,6 +616,7 @@ export function useSessionControls(
         native.exclusive &&
         !inputBlocked &&
         localPhase &&
+        (localPhase === 'idle' || !!snap?.sendNowHint) &&
         localPhase === current.current.phase
       ) {
         const candidate: QueueIdleReceipt = {
@@ -628,7 +629,7 @@ export function useSessionControls(
           nativeInput: localPhase,
           localDirect: true,
           ...(localPhase === 'busy'
-            ? { sendNow: !snap?.queuedOnScreen, sendNowHint: snap?.sendNowHint }
+            ? { sendNow: true, sendNowHint: snap?.sendNowHint }
             : {}),
         }
         if (now > receiptObstruction(candidate)) {

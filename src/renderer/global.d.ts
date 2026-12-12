@@ -48,6 +48,7 @@ declare global {
         wake(): Promise<void>
         onStatus(cb:(id:number,s:RemoteStatus)=>void): ()=>void
         onDirectoryChanged(cb:(id:number)=>void):()=>void
+        onTranscriptChanged(cb:(id:number,token:string)=>void):()=>void
         onApprovalsChanged?(cb:(id:number)=>void):()=>void
       }
       pty: {

@@ -56,6 +56,20 @@ export function collectAgents(records:ConversationEvent[]){
   }
   return agents
 }
+
+// 主回合的结束不等于后台任务结束。只有带子会话 ID 的运行回执或 CLI 明示的数量
+// 可以跨过空闲提示，单独的历史 spawn 仍由空闲防抖清除。
+export function runningAgentSummary(agents:Map<string,Agent>,footerCount=0){
+  let count=0,confirmed=0
+  let earliest:number|undefined
+  for(const agent of agents.values()){
+    if(agent.phase!=='running'&&agent.phase!=='queued')continue
+    count++
+    if(agent.phase==='running'&&agent.childId)confirmed++
+    if(agent.startedAt&&(earliest==null||agent.startedAt<earliest))earliest=agent.startedAt
+  }
+  return {count:Math.max(count,footerCount),confirmed:Math.max(confirmed,footerCount),earliest}
+}
 const phaseLabels={running:'运行中',queued:'排队中',completed:'已完成',failed:'失败',stopped:'已停止',unknown:'待确认'}
 function formatAgentClock(startedAt?:number, now=Date.now()){
   const sec=Math.max(1,Math.floor((now-(startedAt||now))/1000))

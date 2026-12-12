@@ -1,3 +1,5 @@
+// Claude Code chat:queueSubmit，先按顺序入列，再用一次 chat:sendNow 提交。
+export const QUEUE_SUBMIT_KEYS='\x18\r'
 export type ControlField = 'model' | 'effort'
 export type ControlPhase = 'unknown' | 'idle' | 'busy' | 'approval' | 'draft' | 'menu'
 export interface ControlUsage {

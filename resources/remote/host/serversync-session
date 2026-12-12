@@ -86,7 +86,12 @@ for(const n of fs.readdirSync('/proc').filter(n=>/^\d+$/.test(n))) {
     } else {
       activeIds = cliIds;
     }
-    if(!activeIds.size){unknown.push(+n);continue}
+    if(!activeIds.size){
+      // A CLI login has no conversation UUID or registry entry.
+      const commandIndex = comm==='node' && /(?:@anthropic-ai\/claude-code\/cli\.js|\/bin\/claude)$/.test(args[1]||'') ? 2 : 1;
+      if(!regEntries.length && args[commandIndex]==='auth' && args[commandIndex+1]==='login')continue;
+      unknown.push(+n);continue
+    }
     if(!id){
       const env=fs.readFileSync(base+'/environ','utf8').split('\0');
       const val=k=>(env.find(e=>e.startsWith(k+'='))||'').slice(k.length+1);

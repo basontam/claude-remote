@@ -2,7 +2,7 @@ import React,{useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState} fro
 import type {RemoteBinding,RemoteStatus} from '../../shared/remoteWorkspace'
 import {createPortal} from 'react-dom'
 import StatusQuotas from './StatusQuotas'
-import {modeLabels,effortLabels,composerModelTitle,modelName,modelOptionIndex,selectablePermissionModes,samePermissionMode,type ApprovalAction,type RemoteApprovalItem} from '../../shared/sessionControls'
+import {QUEUE_SUBMIT_KEYS,modeLabels,effortLabels,composerModelTitle,modelName,modelOptionIndex,selectablePermissionModes,samePermissionMode,type ApprovalAction,type RemoteApprovalItem} from '../../shared/sessionControls'
 import {useSessionControls} from './useSessionControls'
 import ConversationApprovalCard from './ConversationApprovalCard'
 import TerminalPromptCard from './TerminalPromptCard'
@@ -132,13 +132,12 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     {id:pty,sid:remote.claudeSessionId,token:status.clientToken,identity:status.identity}:undefined
   const outgoing=React.useSyncExternalStore(outbox.subscribe,outbox.get)
   const head=outgoing.items.find(item=>item.cursor)??outgoing.items[0]
-  const firstWaiting=outbox.next(true)
   const next=outbox.next()
   const [slowHead,setSlowHead]=useState<number>()
   const queueWaiting=!!target && visible && !raw && !popup && outgoing.baseline===target.token && next?.identity===target.identity
   const verifyEnd=!!target && visible && !raw && !popup && head?.identity===target.identity && head?.state==='received' && !!head.busySince && outgoing.items.length>1
   const requestId=next && head ? [head.id,next.id,next.after,next.forceToken?'立即':'顺序'].join('-') : undefined
-  const control=useSessionControls(target,paneId,visible,popup==='model'||popup==='effort'?popup:undefined,()=>{setPopup('');openTerminal()},screenMode,raw,queueWaiting||verifyEnd,requestId,staleField=>setPopup(staleField),readLocalInput)
+  const control=useSessionControls(target,paneId,visible,popup==='model'||popup==='effort'?popup:undefined,()=>{setPopup('');openTerminal()},screenMode,raw,queueWaiting||verifyEnd,requestId,staleField=>setPopup(staleField),readLocalInput,!!next?.forceToken)
   useEffect(()=>{onExtendedKeys?.(control.extendedKeys)},[control.extendedKeys,onExtendedKeys])
   const isControlBusy = connected && (control.phase === 'busy' || control.phase === 'approval')
   const isPromptBusy = Boolean(managed && connected && (control.phase === 'busy' || terminalRuntime?.screenBusy))
@@ -190,19 +189,22 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     if(index===control.checked){closePopup();return}
     void control.choose(field,index).then(applied=>{if(applied)setPopup('')})
   },[requested,visible,raw,field,target?.token,control.choices,control.menu,control.canSelect,control.canQueueControls,control.phase,control.changedScope,control.readError,control.lookupError,control.shared,control.scope,control.reportedModel])
-  const forceBlocked=!!control.menu||!!control.pending||controlBarrier||['approval','menu','draft'].includes(control.phase)
+  const forceBlocked=!!control.menu||!!control.pending||(controlBarrier&&!isPromptBusy)||['approval','menu','draft'].includes(control.phase)
   useEffect(()=>{
     if(queueWaiting&&next&&control.queueBusyAt)outbox.observeQueueWait(next.id,control.queueBusyAt)
   },[outbox,queueWaiting,next,control.queueBusyAt])
   useEffect(()=>{
     const proof=control.queueDrain
-    if(!queueWaiting || controlBarrier || !target || !next || !proof)return
+    if(!queueWaiting || !target || !next || !proof)return
+    if(controlBarrier && !(next.forceToken && proof.nativeInput==='busy'))return
     const nativeBusy=proof.nativeInput==='busy'
     // 忙碌时普通消息先停留在输入框上方的待发队列栏中，支持随时一键插话发送、编辑或删除；
     // 仅当用户主动点击立即插话（forceToken）或远端回到空闲（!nativeBusy）时送入终端。
     if(nativeBusy&&!next.forceToken)return
     if(next.forceToken && (target.token!==next.forceToken || nativeBusy&&(!proof.sendNow||!proof.exclusive))){
-      outbox.refuse(next.id);setNotice('此时无法单独送出这条消息，可按普通消息发送或撤回编辑。');return
+      const cause=target.token!==next.forceToken?'connection-changed':!proof.exclusive?'shared':'no-send-now'
+      console.error('[steer] rejected before paste',cause)
+      outbox.refuse(next.id);setNotice('当前连接或输入状态已变化，请确认后重新插话。');return
     }
     if(!control.takeQueueDrain(outbox.threshold(next),next.queued&&!next.forceToken,!!next.forceToken||nativeBusy))return
     const wantsSteer = !!next.forceToken && nativeBusy
@@ -211,16 +213,18 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     if (wantsSteer) {
       if (proof.localDirect) {
         const liveSnap = readLocalInput?.() ?? control.localInput
-        if (!liveSnap || liveSnap.phase !== 'busy' || !liveSnap.emptyPrompt || liveSnap.queuedOnScreen) {
+        if (!liveSnap || liveSnap.phase !== 'busy' || !liveSnap.emptyPrompt) {
+          console.error('[steer] terminal state changed before paste')
           outbox.refuse(next.id)
-          setNotice('终端状态已变化或存在原生排队，已暂停插队，可按普通消息发送或重试。')
+          setNotice('终端输入状态已变化，请确认后重新插话。')
           return
         }
         action = 'directSteer'
-        steerSequence = steerSequenceForHint(liveSnap.sendNowHint ?? proof.sendNowHint, control.extendedKeys)
+        steerSequence = steerSequenceForHint(liveSnap.sendNowHint, control.extendedKeys)
       } else {
         action = 'sendNow'
       }
+      if(outbox.queueBeforeSteer(next))steerSequence=QUEUE_SUBMIT_KEYS
     }
     if(!outbox.begin(next.id,target.identity,wantsSteer))return
     void outbox.prepareLongMessage(next.id,next.text).then(prepared=>{
@@ -230,7 +234,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           setTimeout(()=>{window.dispatchEvent(new CustomEvent('ttmux:conversation-wake',{detail:{paneId}}))},120)
         }
         if(result.reason)setNotice(result.reason)
-        else if((action==='sendNow'||action==='directSteer')&&result.status==='unavailable')setNotice('远端未接受单条立即送出。消息仍在队列，可按普通消息发送或撤回编辑。')
+        else if((action==='sendNow'||action==='directSteer')&&result.status==='unavailable')setNotice('远端未接受本次插话。消息仍在本地，可重试或撤回编辑。')
       },()=>outbox.written(next.id,'uncertain'))
       else outbox.written(next.id,'unavailable')
     },()=>outbox.written(next.id,'unavailable'))
@@ -653,11 +657,20 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           setNotice('请先在终端模式中处理审批、菜单或已有草稿。');return
         }
         if(!text){
-          if(force&&firstWaiting)outbox.requestImmediate(firstWaiting.id,target.identity,target.token)
+          if(!force||outbox.requestImmediate(target.identity,target.token))return
+          // 远端本身已有排队消息时只透传快捷键，不重复粘贴消息或发送空行。
+          const snap=readLocalInput?.()??control.localInput
+          if(!outgoing.writer&&!control.shared&&snap?.phase==='busy'&&snap.emptyPrompt&&
+             (snap.queuedOnScreen||outgoing.items.some(item=>item.state==='native-queued'&&item.identity===target.identity))){
+            const keys=steerSequenceForHint(snap.sendNowHint,control.extendedKeys)
+            void window.ttmux.pty.writePromptKey(target,keys).then(ok=>{
+              if(!ok)setNotice('终端连接已变化，请确认后重新插话。')
+            },()=>setNotice('请在终端中核对插话状态。'))
+          }
           return
         }
-        const id=outbox.enqueue(text,target.identity,['busy','approval','draft','menu'].includes(control.phase)||isPromptBusy||!!control.menu||!!control.pending)
-        if(force)outbox.requestImmediate(id,target.identity,target.token)
+        outbox.enqueue(text,target.identity,['busy','approval','draft','menu'].includes(control.phase)||isPromptBusy||!!control.menu||!!control.pending)
+        if(force)outbox.requestImmediate(target.identity,target.token)
       }
     }else{
       if(!ready.current||pty==null)return
@@ -794,7 +807,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
       {visibleOutboxItems.map(item=>{
         const showStatus=item.state!=='waiting'&&item.state!=='editing'
         const statusText={waiting:'排队中','offline-waiting':'待重连',editing:'',writing:'发送中',awaiting:'待确认','native-queued':'远端排队',received:'已收到',refused:'未发送',uncertain:'待核对'}[item.state]
-        const canSendNow=item.state==='waiting'&&!!target&&item.identity===target.identity&&firstWaiting?.id===item.id&&!item.forceToken&&!forceBlocked&&!control.shared
+        const canSendNow=item.state==='waiting'&&!!target&&item.identity===target.identity&&!item.forceToken&&!forceBlocked&&!control.shared&&!busy
         return <div className="outbox-row" key={item.id} data-state={item.state}>
           <span className="outbox-grip" aria-hidden="true">
             <svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor">
@@ -814,13 +827,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
           {showStatus&&<small className="outbox-badge" role="status">{statusText}</small>}
           <span className="outbox-actions">
             {item.state==='waiting'&&<>
-              <button type="button" className="outbox-icon-btn send-now" aria-label="立即插话发送" title={canSendNow?`立即插话发送（直接插入当前运行中的回合）`:firstWaiting?.id!==item.id?'请先送出上一条待发消息':'当前暂不可立即插话'} disabled={!canSendNow} onClick={()=>{
-                if(target){
-                  setNotice('')
-                  outbox.requestImmediate(item.id,target.identity,target.token)
-                  window.dispatchEvent(new CustomEvent('ttmux:conversation-scroll-bottom',{detail:{paneId}}))
-                }
-              }}>
+              <button type="button" className="outbox-icon-btn send-now" aria-label="立即插话发送" title={canSendNow?'立即发送排队消息和当前草稿':'当前暂不可立即插话'} disabled={!canSendNow} onClick={()=>submit(true)}>
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M10 3.2 4.3 16.2 10 13.4l5.7 2.8L10 3.2Z"/></svg>
               </button>
               <button type="button" className="outbox-icon-btn" aria-label="编辑待发消息" title="编辑" onClick={()=>outbox.edit(item.id)}>

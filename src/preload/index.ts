@@ -67,6 +67,11 @@ contextBridge.exposeInMainWorld('ttmux', {
     verifyFile:(id:number,key:string,path:string,pair:{local:string;remote:string},projectRoot?:string)=>ipcRenderer.invoke('remote:verify-file',id,key,path,pair,projectRoot),
     directory: (id:number)=>ipcRenderer.invoke('remote:directory',id),
     createFolder: (id:number,key:string,path:string,name:string,projectRoot?:string)=>ipcRenderer.invoke('remote:create-folder',id,key,path,name,projectRoot),
+    onTranscriptChanged:(cb:(id:number,token:string)=>void)=>{
+      const listener=(_:Electron.IpcRendererEvent,id:number,token:string)=>cb(id,token)
+      ipcRenderer.on('remote:transcript-changed',listener)
+      return ()=>ipcRenderer.removeListener('remote:transcript-changed',listener)
+    },
     onDirectoryChanged:(cb:(id:number)=>void)=>{
       const listener=(_:Electron.IpcRendererEvent,id:number)=>cb(id)
       ipcRenderer.on('remote:directory-changed',listener)

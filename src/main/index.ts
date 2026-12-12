@@ -31,7 +31,7 @@ import { forceDetachPeers, onControlIdleObserved, onVerifiedSessionContext, setu
 import { closeAllHostWorkers, closeControlWorker, closeIdleControlWorker, closeIdleHostWorkers, probeHostCommands, probeHostConfirm, probeHostEnsure, probeHostInspect, probeHostVersion, warmupHostSession } from './sessionControlWorker'
 import { bindManagedContext, receiveVerifiedContext, reconcileRemoteIdle, setupClaudeMonitorIPC, updateActiveSubagents } from './claudeMonitor'
 import { setupNotchBridgeIPC } from './notchBridge'
-import { quotaSample } from '../shared/sessionControls'
+import { QUEUE_SUBMIT_KEYS, quotaSample } from '../shared/sessionControls'
 import { setupVaultIPC } from './vault'
 import { setupUrlDetectorIPC } from './urlDetector'
 import { buildAppMenu, loadRecent, addRecent, clearRecent } from './appMenu'
@@ -40,6 +40,7 @@ import { updateMacDockProgress } from './macDockProgress'
 import { applyBallSettingsFromConfig, createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
 import { setupQuakeHotkey, teardownQuakeHotkey } from './hotkey'
 import { mlog, logRendererFailure } from './log'
+import { onTranscriptChanged } from './transcriptReader'
 import { buildInstallCommand } from './usageRelay'
 import relaySource from '../../resources/remote/ttmux-relay.py?raw'
 import { type ProcessRecord, isProcessRecordMatch, isAgentProcessRecord, isAgentPgrepLine, isRemoteLauncherRecord, isRemoteLauncherPgrepLine } from './agentProcess'
@@ -629,7 +630,13 @@ ipcMain.handle('pty:submit-message',async(event,target:import('../shared/session
   let reason:string|undefined
   const status=!client?'unavailable':mode==='directSteer'?
     await client.submitDirectSteer(target,text,sequence,value=>{reason=value}):mode==='sendNow'?
-    await submitNativeSendNow(client,target,text,value=>{reason=value}):await client.submitMessage(target,text,mode)
+    await submitNativeSendNow(client,target,text,value=>{reason=value},sequence===QUEUE_SUBMIT_KEYS):await client.submitMessage(target,text,mode)
+  if((mode==='sendNow'||mode==='directSteer')&&status!=='written'){
+    // 仅记录固定分类，无正文、远端原始错误或连接凭据。
+    const cause=!client?'disconnected':reason?.includes('回执')?'receipt':
+      reason?.includes('输入框')?'screen':reason?.includes('正在处理')?'busy':'unconfirmed'
+    logRendererFailure(`[steer] ${mode} ${status} ${cause}`)
+  }
   return detailed===true?{status,reason:reason??(!client?'终端连接已断开。':undefined)}:status
 })
 ipcMain.handle('pty:clear-draft',(_event,target:import('../shared/sessionControls').ControlTarget,lines=1)=>{
@@ -729,6 +736,12 @@ ipcMain.handle('pty:isRemoteLaunched', async (_event, id: number) => {
 
 setupFileSystemIPC()
 onActiveSubagentsChanged(updateActiveSubagents)
+onTranscriptChanged(client=>{
+  if(!mainWindow || mainWindow.isDestroyed() || client.status.phase!=='connected')return
+  for(const [id,entry] of remotes){
+    if(entry===client)mainWindow.webContents.send('remote:transcript-changed',id,client.status.clientToken)
+  }
+})
 onRemoteTurnEnded(reconcileRemoteIdle)
 onControlIdleObserved(reconcileRemoteIdle)
 onSessionCwdObserved((client, cwd) => {

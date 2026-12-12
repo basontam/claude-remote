@@ -80,21 +80,26 @@ export class ConversationOutbox {
     })
     this.publish(next)
   }
-  next(manual=false){
-    if(this.snapshot.writer||this.snapshot.items.some(item=>['awaiting','uncertain','native-queued'].includes(item.state)))return
-    let editingBefore=false
-    for(const item of this.snapshot.items){
-      if(item.state==='received')continue
-      if(item.state==='editing'){editingBefore=true;continue}
-      if(item.state==='waiting'&&(manual||!editingBefore||item.forceToken))return item
-      return
-    }
+  next(){
+    const {writer,items}=this.snapshot
+    if(writer)return
+    // 已交给 CLI 的消息保留回执跟踪，不重复粘贴，也不阻止用户主动插话。
+    const forced=items.find(item=>item.state==='waiting'&&item.forceToken)
+    if(forced)return forced
+    if(items.some(item=>['awaiting','uncertain','native-queued'].includes(item.state)))return
+    const first=items.find(item=>item.state!=='received')
+    return first?.state==='waiting'?first:undefined
   }
-  requestImmediate(id:number,identity:string,token:string){
-    const item=this.next(true)
-    if(item?.id!==id||item.identity!==identity||item.forceToken)return false
-    this.change(id,{forceToken:token,after:Date.now()})
+  requestImmediate(identity:string,token:string){
+    const pending=(item:OutgoingMessage)=>item.identity===identity&&item.state==='waiting'&&!item.forceToken
+    if(!this.snapshot.items.some(pending))return false
+    const after=Date.now()
+    this.publish(this.snapshot.items.map(item=>pending(item)?{...item,forceToken:token,after}:item))
     return true
+  }
+  queueBeforeSteer(item:OutgoingMessage){
+    return !!item.forceToken&&this.snapshot.items.some(other=>other.id>item.id&&other.state==='waiting'&&
+      other.identity===item.identity&&other.forceToken===item.forceToken)
   }
   edit(id:number){
     const item=this.snapshot.items.find(entry=>entry.id===id)
@@ -155,14 +160,20 @@ export class ConversationOutbox {
     this.lastWrite=Date.now()
     const item=this.snapshot.items.find(item=>item.id===id)
     if(item?.state!=='writing'){this.publish(this.snapshot.items);return}
-    if(result==='unavailable')this.change(id,{state:'refused',cursor:undefined,busySince:undefined,digest:undefined})
-    else this.change(id,{state:result==='written'?'awaiting':'uncertain'})
+    if(result==='unavailable')this.refuse(id)
+    else if(result==='uncertain')this.stopBatch(id,{state:'uncertain'})
+    else this.change(id,{state:'awaiting'})
   }
   unconfirmed(id:number){
     const item=this.snapshot.items.find(item=>item.id===id)
     if(item&&['writing','awaiting'].includes(item.state))this.change(id,{state:'uncertain'})
   }
-  refuse(id:number){this.change(id,{state:'refused'})}
+  private stopBatch(id:number,patch:Partial<OutgoingMessage>){
+    // 前一条发送失败后，后续消息留在本地，不能绕过失败项单独触发插话。
+    this.publish(this.snapshot.items.map(item=>item.id===id?{...item,...patch}:
+      item.state==='waiting'&&item.forceToken?{...item,forceToken:undefined}:item))
+  }
+  refuse(id:number){this.stopBatch(id,{state:'refused',cursor:undefined,busySince:undefined,digest:undefined})}
   retry(id:number){
     const item=this.snapshot.items.find(item=>item.id===id)
     if(item?.state==='refused'&&item.text)this.change(id,{state:'waiting',after:Date.now(),forceToken:undefined,

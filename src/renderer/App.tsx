@@ -1630,7 +1630,7 @@ export default function App() {
   const localStart = currentPane?.localStart
   const localFileCwd = !currentPane?.remote && localStart && localStart.requestedCwd===currentPane?.cwd &&
     localStart.workspaceCwd===(activeWorkspace?.cwd || '') ? localStart.cwd : activeWorkspace?.cwd || currentPane?.cwd || ''
-  const connectionLabel=currentPane?.remote ? (currentPane.deferredRestore?'待恢复':terminalReady(currentPane)?'SSH 已连接':phase==='paused'||phase==='waiting'?'SSH 已断开':'SSH 连接中') :
+  const connectionLabel=currentPane?.remote ? (currentPane.deferredRestore?'待恢复':terminalReady(currentPane)?'SSH 已连接':phase==='paused' && currentPane.remoteStatus?.blockKind?'会话接入暂停':phase==='paused'||phase==='waiting'?'SSH 已断开':'SSH 连接中') :
     currentPane?.ptyId!=null?'本地终端已就绪':currentPane?.localStartError?'本地终端未就绪，点击本机重试':'正在打开终端'
   const syncSelection=settingsOpen?loadSyncSettings():undefined
   const usageHost=(module==='ServerSync'?syncSelection?.host:currentPane?.remote?.host) || syncSelection?.host || ''

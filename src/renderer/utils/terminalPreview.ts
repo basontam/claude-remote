@@ -193,9 +193,11 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
           parts.push({kind:'tool',name:name||(agentMilestone?'Agent':inferCollapsedToolName(trimmed))})
           continue
         }
-        if(!row.neutral)continue
         // 剥离终端行尾的 `· summary` 附属标记，便于与 .jsonl thinkingSummary 正文精准对齐去重
         const cleanText=text.replace(/\s+·\s+summary\s*$/i,'')
+        // CLI 会在进度圆点上交替使用默认色、暗色和强调色。已排除工具行与隐藏单元，
+        // 只让可见的进度短语跨样式帧保留，普通彩色工具输出仍不进入正文。
+        if(!row.neutral&&!(row.statusMark&&isTransientFocusPhrase(cleanText)))continue
         reply={kind:'assistant',text:cleanText.slice(0,8000)}
         parts.push(reply)
         continue

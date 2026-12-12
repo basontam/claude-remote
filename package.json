@@ -1,6 +1,6 @@
 {
   "name": "ttmux",
-  "version": "1.0.26",
+  "version": "1.0.30",
   "type": "module",
   "description": "Claude Remote 远端终端与工作区同步",
   "main": "dist/main/index.cjs",
