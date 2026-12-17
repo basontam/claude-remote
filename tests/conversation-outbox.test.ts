@@ -1,6 +1,6 @@
 import {describe,expect,it,vi} from 'vitest'
-import {ConversationOutbox} from '../src/renderer/components/ConversationOutbox'
-import {pendingConversationMessage} from '../src/renderer/components/ConversationTimeline'
+import {ConversationOutbox,terminalDraftOwner} from '../src/renderer/components/ConversationOutbox'
+import {emptyTimeline,optimisticConversationMessages,pendingConversationMessage} from '../src/renderer/components/ConversationTimeline'
 import type {ConversationEvent,ConversationHistoryUpdate} from '../src/shared/conversation'
 
 const tmux='1:$1:1'
@@ -12,6 +12,61 @@ function prompt(id:string,text:string,offset:number):ConversationEvent{
   return {id,text,kind:'user',time:'',cwd:'',logOffset:offset,history:'user_message'}
 }
 describe('会话发件箱',()=>{
+  it('附件路径在分隔空格处折行时仍归属原插话，路径不同不合并',()=>{
+    const q=new ConversationOutbox()
+    q.history(history({mode:'baseline',offset:10}),tmux)
+    const path='"/workspace/claude/example/.tmp/年度 报告.pdf"'
+    const id=q.enqueue('分析附件 '+path,tmux,false)
+    q.begin(id,tmux)
+    const items=q.get().items
+    expect(terminalDraftOwner(items,tmux,'分析附件\n'+path)).toBe(items[0])
+    expect(terminalDraftOwner(items,tmux,'分析附件\n'+path.replace('年度 ','年度'))).toBeUndefined()
+    expect(items[0].state).toBe('writing')
+  })
+
+  it('插话折行留在终端时只展示核对项，不凭回显认定送达，手动提交的回执可完成核对',()=>{
+    const q=new ConversationOutbox()
+    q.history(history({mode:'baseline',offset:10}),tmux)
+    const text='请把前10项的统计口径改为按月'
+    const id=q.enqueue(text,tmux,false)
+    q.begin(id,tmux)
+    const echo='请把前10项的统计口径\n改为按月'
+    expect(terminalDraftOwner(q.get().items,tmux,echo)?.state).toBe('writing')
+    q.written(id,'uncertain')
+    const items=q.get().items
+    expect(terminalDraftOwner(items,tmux,echo)).toBe(items[0])
+    expect(terminalDraftOwner(items,tmux,'请把前10项的统计口径')).toBeUndefined()
+    expect(terminalDraftOwner(items,tmux,echo+'，另补一条')).toBeUndefined()
+    expect(terminalDraftOwner(items,'另一会话',echo)).toBeUndefined()
+    expect(pendingConversationMessage(items[0],emptyTimeline())).toBeUndefined()
+    expect(optimisticConversationMessages(items,emptyTimeline())).toEqual([])
+    expect(q.next()).toBeUndefined()
+    const user=prompt('手动提交',text,13)
+    q.history(history({events:[{type:'native-queued',user:{...user,history:'native_queued',kind:'native-queue'}}]}),tmux)
+    expect(q.get().items[0].state).toBe('native-queued')
+    expect(terminalDraftOwner(q.get().items,tmux,echo)).toBeUndefined()
+    q.history(history({events:[{type:'user-message',user:{...user,id:'已接收',history:'queued_command'}}]}),tmux)
+    expect(q.get().items[0].state).toBe('received')
+    expect(q.next()).toBeUndefined()
+  })
+  it('多行按完整正文确认一次，首行相同不会确认，迟到回执同时清掉待确认与临时气泡',()=>{
+    const q=new ConversationOutbox()
+    q.history(history({mode:'baseline',offset:10}),tmux)
+    const id=q.enqueue('主题：\n第二行',tmux,false)
+    q.begin(id,tmux)
+    q.written(id,'written')
+    q.history(history({events:[{type:'user-message',user:prompt('other','主题：\n其他内容',11)}]}),tmux)
+    expect(q.get().items[0].state).toBe('awaiting')
+    q.unconfirmed(id)
+    const user=prompt('u','主题：\r\n第二行',22)
+    const timeline={...emptyTimeline(),identity:'日志一',records:[user]}
+    expect(optimisticConversationMessages(q.get().items,timeline)).toEqual([])
+    expect(pendingConversationMessage(q.get().items[0],timeline)).toBeUndefined()
+    q.history(history({events:[{type:'user-message',user}]}),tmux)
+    expect(q.get().items[0].state).toBe('received')
+    q.history(history({events:[{type:'turn-ended',user,end:{...user,kind:'end'}}]}),tmux)
+    expect(q.get().items).toEqual([])
+  })
   it('空闲首发、上轮遗留收件以及旧的忙态不会产生排队回执',()=>{
     const q=new ConversationOutbox()
     q.history(history({mode:'baseline',offset:10}),tmux)

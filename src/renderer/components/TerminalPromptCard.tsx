@@ -74,13 +74,16 @@ export default function TerminalPromptCard({ prompt, confirmed, sendSteps, share
     }
   }
 
-  const displayOptions = prompt.options.filter(o => !o.isSubmit)
   const submitOption = prompt.options.find(o => o.isSubmit)
+  const review = Boolean(prompt.isSubmitTab && submitOption && !prompt.multiSelect)
+  const displayOptions = prompt.options.filter(o => !o.isSubmit &&
+    !(review && prompt.canCancel && /^(?:cancel|取消)$/i.test(o.label)))
   const choiceOptions = displayOptions.filter(o => !o.freeText)
   const freeTextOptions = displayOptions.filter(o => o.freeText)
   const isQuestionKind = prompt.kind === 'question'
   const activeTabIdx = prompt.activeTabIndex ?? (prompt.tabs ? prompt.tabs.findIndex(t => t.active) : -1)
   const hasMultiTabs = Boolean(prompt.tabs && prompt.tabs.length > 1)
+  const showActions = isQuestionKind || prompt.multiSelect || hasMultiTabs || Boolean(submitOption)
   const isLastPage = !hasMultiTabs || Boolean(prompt.isSubmitTab) || (activeTabIdx >= 0 && activeTabIdx >= (prompt.tabs?.length ?? 1) - 1)
   const horizontalChoices =
     !isQuestionKind &&
@@ -259,7 +262,7 @@ export default function TerminalPromptCard({ prompt, confirmed, sendSteps, share
             <span className="terminal-prompt-option-body"><strong>{yesOpt.label}</strong></span>
           </button>
         </div>
-      ) : (
+      ) : choiceOptions.length > 0 && (
         <div
           className="terminal-prompt-options"
           data-layout={horizontalChoices ? 'horizontal' : 'vertical'}
@@ -371,13 +374,13 @@ export default function TerminalPromptCard({ prompt, confirmed, sendSteps, share
         </div>
       )}
 
-      {(isQuestionKind || prompt.multiSelect || hasMultiTabs || shared || error) && (
+      {(showActions || shared || error) && (
         <footer className="terminal-prompt-footer">
           <div className="terminal-prompt-footer-left">
             {shared && <small className="terminal-prompt-shared">多端共享会话，操作将同步到远端</small>}
             {error && <small className="terminal-prompt-error" role="alert">{error}</small>}
           </div>
-          {(isQuestionKind || prompt.multiSelect || hasMultiTabs) && (
+          {showActions && (
             <div className="terminal-prompt-footer-actions">
               {(prompt.canCancel || hasMultiTabs) && (
                 <button
@@ -396,7 +399,7 @@ export default function TerminalPromptCard({ prompt, confirmed, sendSteps, share
               >
                 {busyKey === 'submit' || busyKey === 'nextTab'
                   ? '处理中…'
-                  : isLastPage
+                  : review ? '提交答案' : isLastPage
                     ? (submitOption?.label && !/^next$/i.test(submitOption.label) ? submitOption.label : '提交')
                     : '下一步'}
               </button>

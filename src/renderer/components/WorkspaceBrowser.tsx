@@ -3,6 +3,7 @@ import type {SplitNode, PaneInfo} from '../App'
 import BrowserPane from './BrowserPane'
 import SplitContainer, {type SplitContainerProps} from './SplitContainer'
 import type {BrowserRequest,OpenBrowser} from './BrowserActions'
+import {isClaudeSignIn} from '../../shared/claudeAuth'
 
 export function collectLeafPaneIds(node:SplitNode):number[] {
   return node.type==='leaf'?[node.paneId]:[...collectLeafPaneIds(node.first),...collectLeafPaneIds(node.second)]
@@ -30,7 +31,15 @@ const WorkspaceBrowser = forwardRef<WorkspaceBrowserHandle,SplitContainerProps>(
   const open=useCallback<OpenBrowser>((source,target)=>{
     if(!mounted.current || !current.current.leaves.includes(source) || !current.current.panes.has(source))return false
     if(target?.kind==='web'){
-      try{const u=new URL(target.url);if(!['http:','https:'].includes(u.protocol))return false;target={kind:'web',url:u.href}}catch{return false}
+      try{
+        const u=new URL(target.url)
+        if(!['http:','https:'].includes(u.protocol))return false
+        if(isClaudeSignIn(u)){
+          void window.ttmux.url.openExternal(u.href)
+          return true
+        }
+        target={kind:'web',url:u.href}
+      }catch{return false}
     }
     const legacy=current.current.leaves.some(id=>current.current.panes.get(id)?.type==='browser')
     if(!legacy){

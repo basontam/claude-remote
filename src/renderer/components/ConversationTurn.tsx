@@ -10,8 +10,7 @@ import ToolRow from './ConversationToolRow'
 import ConversationWorkSummary from './ConversationWorkSummary'
 import FileTypeIcon,{ClaudeMark} from './FileTypeIcon'
 import {deliveryReference,referenceKey,type deliveryMessage,type DeliveryReference} from './fileReference'
-import {blocksContainEvent,formatTurnStats,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock,type TurnStats} from '../utils/conversationWork'
-import {isTransientFocusPhrase} from '../utils/terminalPreview'
+import {blocksContainEvent,formatTurnStats,isMonitorBlock,partitionTurnBlocks,summarizeWorkProcess,type TurnBlock,type TurnStats} from '../utils/conversationWork'
 import {formatCompactSummaryDivider,formatLocalCommandDivider,parseLocalCommandEvent} from '../utils/localCommand'
 import {parseUserAttachments,type UserAttachment} from '../utils/userAttachments'
 
@@ -140,7 +139,7 @@ function groupTurnBlocks(turn:Event[],activeMatch?:string):TurnBlock[]{
       // 防止 .jsonl 重试或流式重发产生两条完全相同的相邻正文气泡
       const prevBlock=blocks.at(-1)
       if(e.kind==='assistant'&&prevBlock?.type==='event'&&prevBlock.event.kind==='assistant'&&
-        prevBlock.event.text.trim()&&prevBlock.event.text.trim()===e.text.trim()){
+        prevBlock.event.thinkingSummary===e.thinkingSummary&&prevBlock.event.text.trim()&&prevBlock.event.text.trim()===e.text.trim()){
         continue
       }
       blocks.push({type:'event',event:e})
@@ -259,7 +258,7 @@ export default memo(function ConversationTurn({
   const observed=live?.cwd===root?live.changes:undefined
   const verified=observed??native
   const finalReply=turn.filter(e=>e.kind==='assistant').at(-1)
-  const first=turn.find(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
+  const first=turn.find(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start'||e.kind==='monitor')
   const reply=turn.filter(e=>e.kind==='assistant').map(e=>e.text).join('\n\n')
   const blocks=useMemo(()=>groupTurnBlocks(turn,activeMatch),[turn,activeMatch])
   const partition=useMemo(()=>partitionTurnBlocks(blocks,results,finalPhaseStartId),[blocks,results,finalPhaseStartId])
@@ -330,7 +329,7 @@ export default memo(function ConversationTurn({
         ?false
         :!autoCollapse
           ?true
-          :!settledCompleted
+          :!settledCompleted&&!partition.process.every(isMonitorBlock)
 
   const renderBlock=(block:TurnBlock,suppressAuthor=false)=>{
     if(block.type==='command-divider'){
@@ -349,7 +348,8 @@ export default memo(function ConversationTurn({
     const e=block.event
     return <article key={e.id} data-chat-event={e.id} ref={el=>{if(el)nodes.set(e.id,el);else nodes.delete(e.id)}} className={'chat-message '+e.kind} data-match={activeMatch===e.id?'true':undefined}>
       {!suppressAuthor&&e===first&&<div className="chat-author"><ClaudeMark/>Claude{e.time&&<time>{new Date(e.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false})}</time>}</div>}
-      {e.kind==='thinking'?<ConversationThinking text={e.text} redacted={e.redacted}/>:
+      {e.kind==='monitor'?<><strong>{e.description||'后台监控'}</strong><div>{e.text}</div></>:
+       e.kind==='thinking'?<ConversationThinking text={e.text} redacted={e.redacted}/>:
        e.kind==='start'?<ToolRow event={e} result={results.get(e.tool||'')} root={root} connected={connected} open={r=>void open(r,e.id)} terminal={openTerminal}/>:
        e.kind==='assistant'?<ConversationMarkdown value={messageFor(e).markdown} root={root} cwd={messageFor(e).cwd} source={e.id} references={messageFor(e).refs} open={open} canLink={canLink} linkVersion={linkVersion} ptyId={ptyId} directoryKey={directoryKey} connected={connected}/>:
        e.kind==='user'?<UserMessageContent event={e} root={root} ptyId={ptyId} directoryKey={directoryKey} connected={connected} open={open}/>:e.text}</article>
@@ -357,7 +357,7 @@ export default memo(function ConversationTurn({
 
   const activeLiveInline=!completed && liveHandledByBar
   const firstClaudeIdx=useMemo(()=>blocks.findIndex(
-    b=>b.type==='tool-group'||(b.type==='event'&&(b.event.kind==='assistant'||b.event.kind==='thinking'||b.event.kind==='start')),
+    b=>b.type==='tool-group'||isMonitorBlock(b)||(b.type==='event'&&(b.event.kind==='assistant'||b.event.kind==='thinking'||b.event.kind==='start')),
   ),[blocks])
 
   const liveSegments=useMemo(()=>{
@@ -372,10 +372,8 @@ export default memo(function ConversationTurn({
       bucket=[]
     }
     for(const block of blocks.slice(firstClaudeIdx)){
-      if(block.type==='event'&&block.event.kind==='assistant'&&block.event.thinkingSummary&&isTransientFocusPhrase(block.event.text)){
-        continue
-      }
-      const isProcess=block.type==='tool-group'||(block.type==='event'&&(block.event.kind==='thinking'||block.event.kind==='start'))
+      const isProcess=block.type==='tool-group'||isMonitorBlock(block)||(block.type==='event'&&(
+        block.event.kind==='thinking'||block.event.kind==='start'||block.event.thinkingSummary))
       if(isProcess){
         bucket.push(block)
       }else{

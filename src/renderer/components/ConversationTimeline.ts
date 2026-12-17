@@ -1,5 +1,6 @@
+import {isPastePlaceholder,matchesPrompt} from '../utils/terminalPreview'
 import {mergeEvents,type ConversationEvent,type ConversationHistoryEvent,type ConversationHistoryUpdate,type TranscriptPage} from '../../shared/conversation'
-import type {OutgoingMessage} from './ConversationOutbox'
+import {matchesReceipt,type OutgoingMessage} from './ConversationOutbox'
 
 export interface ConversationTimeline {
   records:ConversationEvent[]
@@ -87,16 +88,16 @@ export function advanceHistory(history:ConversationTimeline,page:TranscriptPage,
   return {next,reset,user:current.user,commands:current.commands,update,ended}
 }
 
-export function pendingConversationMessage(head:(OutgoingMessage&{digest?:string})|undefined,timeline:ConversationTimeline,session?:string){
-  if(!head||head.state==='received'||head.state==='refused'||head.state==='editing'||head.state==='offline-waiting'||head.state==='waiting'&&head.queued)return undefined
-  const cursor=head.cursor
-  if(!cursor||cursor.identity!==timeline.identity&&cursor.identity!=='absent:'+session)return head
-  const text=head.text.replace(/\r\n?/g,'\n')
-  const arrived=timeline.records.some(record=>(record.history==='user_message'||record.history==='queued_command')&&
-    record.logOffset!==undefined&&record.logOffset>=cursor.offset&&
-    (record.historyDigest!==undefined?record.historyDigest===head.digest:
-      (record.historyText??record.text).replace(/\r\n?/g,'\n')===text))
-  return arrived?undefined:head
+function hasReceipt(item:OutgoingMessage,timeline:ConversationTimeline,session?:string){
+  const cursor=item.cursor
+  if(!cursor||cursor.identity!==timeline.identity&&cursor.identity!=='absent:'+session)return false
+  return timeline.records.some(record=>(record.history==='user_message'||record.history==='queued_command')&&
+    record.logOffset!==undefined&&record.logOffset>=cursor.offset&&matchesReceipt(item,record))
+}
+
+export function pendingConversationMessage(head:OutgoingMessage|undefined,timeline:ConversationTimeline,session?:string){
+  if(!head||head.state==='uncertain'||head.state==='received'||head.state==='refused'||head.state==='editing'||head.state==='offline-waiting'||head.state==='waiting'&&head.queued)return undefined
+  return hasReceipt(head,timeline,session)?undefined:head
 }
 
 /**
@@ -112,22 +113,9 @@ export function optimisticConversationMessages(
   const result: OutgoingMessage[] = []
   for (const item of items) {
     // 忙碌时排队的待发消息展示在输入框上方待发队列栏中，待开始实际发送（writing/awaiting）后再进入对话流。
-    if (item.state === 'received' || item.state === 'refused' || item.state === 'editing') continue
+    if (item.state === 'uncertain' || item.state === 'received' || item.state === 'refused' || item.state === 'editing') continue
     if (item.state === 'waiting' && item.queued) continue
-    const cursor = item.cursor
-    if (cursor && (cursor.identity === timeline.identity || cursor.identity === 'absent:' + session)) {
-      const text = item.text.replace(/\r\n?/g, '\n')
-      const arrived = timeline.records.some(
-        record =>
-          (record.history === 'user_message' || record.history === 'queued_command') &&
-          record.logOffset !== undefined &&
-          record.logOffset >= cursor.offset &&
-          (record.historyDigest !== undefined
-            ? record.historyDigest === item.digest
-            : (record.historyText ?? record.text).replace(/\r\n?/g, '\n') === text),
-      )
-      if (arrived) continue
-    }
+    if (hasReceipt(item,timeline,session)) continue
     result.push(item)
   }
   return result
@@ -135,37 +123,38 @@ export function optimisticConversationMessages(
 
 const LOCAL_ONLY_SLASH_CMD = /^\/(?:clear|compact|model|effort|status|exit|quit|help|cost|context|resume|login|logout|doctor|config|permissions|vim|fast|theme|memory|mcp|hooks|agents|tasks|bashes|export|rename|bug|feedback|release-notes|terminal-setup|upgrade|install-github-app|init|add-dir|ide|plugin|reload-plugins|skills|stats|usage|copy|diff|rewind|undo|fork|branch)(?:\s|$)/i
 
-const normalizePromptText = (text: string) => text.replace(/[\s\u00a0\u200b]+/gu, '').normalize()
-const comparablePromptText = (a: string, b: string) =>
-  !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 6 && (a.startsWith(b) || b.startsWith(a))))
-
 /**
  * 终端直输乐观用户气泡：用户在终端模式按回车发消息后，若该条提示词尚未落盘同步进 .jsonl
  * 且不在会话发件箱乐观队列中，则立即在 Claude 实时输出与底部状态胶囊之前展示，
  * 避免「Claude 动作比用户文字先出现」。
  */
 export function terminalOptimisticPrompt(
-  preview: { prompt?: string; active?: boolean; status?: string; thinking?: string; parts?: readonly unknown[] } | undefined,
+  preview: { prompt?: string; fromComposer?: boolean; active?: boolean; status?: string; thinking?: string; parts?: readonly unknown[] } | undefined,
   records: readonly ConversationEvent[],
   after: ConversationEvent | undefined,
   optimisticMessages: readonly OutgoingMessage[],
   externalActive = false,
 ): string | undefined {
   const raw = preview?.prompt?.trim()
-  if (!raw || LOCAL_ONLY_SLASH_CMD.test(raw) || /^\/[^\s]*$/.test(raw)) return undefined
+  if (!raw || preview?.fromComposer || isPastePlaceholder(raw) || LOCAL_ONLY_SLASH_CMD.test(raw) || /^\/[^\s]*$/.test(raw)) return undefined
   const active = externalActive || Boolean(preview?.active || preview?.status || preview?.thinking || preview?.parts?.length)
   if (!active) return undefined
-  const target = normalizePromptText(raw)
-  if (!target) return undefined
-  for (const item of optimisticMessages) {
-    if (comparablePromptText(normalizePromptText(item.text), target)) return undefined
-  }
+  if (optimisticMessages.some(item=>matchesPrompt(raw,item.text))) return undefined
   const anchorIdx = after ? records.findIndex(r => r.id === after.id) : -1
   if (anchorIdx >= 0) {
     for (let i = anchorIdx + 1; i < records.length; i++) {
       const ev = records[i]
-      if (ev.kind === 'user' && comparablePromptText(normalizePromptText(ev.historyText ?? ev.text), target)) {
+      if (ev.kind === 'user' && matchesPrompt(raw,ev.historyText ?? ev.text)) {
         return undefined
+      }
+    }
+    // 正式记录可能早于终端重绘。只回看到本轮边界，不能吞掉下一轮同文消息。
+    for (let i=anchorIdx;i>=0;i--) {
+      const ev=records[i]
+      if(ev.kind==='end')break
+      if(ev.kind==='user'){
+        if(matchesPrompt(raw,ev.historyText??ev.text))return undefined
+        break
       }
     }
     return raw
@@ -173,7 +162,7 @@ export function terminalOptimisticPrompt(
   for (let i = records.length - 1; i >= Math.max(0, records.length - 20); i--) {
     const ev = records[i]
     if (ev.kind === 'user') {
-      if (comparablePromptText(normalizePromptText(ev.historyText ?? ev.text), target)) return undefined
+      if (matchesPrompt(raw,ev.historyText ?? ev.text)) return undefined
       break
     }
   }

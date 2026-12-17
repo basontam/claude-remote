@@ -118,11 +118,8 @@ public sealed class HealthService(ProcessRunner? runner = null)
 
         // 判定逐条对齐原版 check()：
         var dirOk = dirResult is { Success: true };
-        var offline = !string.IsNullOrWhiteSpace(ws.RemoteClaudeConfigDir);
-        var authOutput = offline ? "" : authResult?.Combined ?? "";
-        var (authLooksOk, authSummary) = offline
-            ? CachedOAuthStatus(authResult is { Success: true } ? authResult.StdOut : "")
-            : (authResult is { Success: true } && ContainsLoggedIn(authOutput, "true"), ClaudeAuthSummary(authOutput));
+        var authLooksOk = authResult is { Success: true };
+        var authSummary = authLooksOk ? "Claude CLI 已登录" : "无法确认登录状态，请在对应终端执行 claude auth status。";
         // 出口 IP 探测未启用，故 health 判定不含该项
         var health = (directory is null || dirOk) && authLooksOk
             ? ConnectionHealth.Healthy
@@ -136,7 +133,7 @@ public sealed class HealthService(ProcessRunner? runner = null)
             items.Add(new("远端目录", dirOk, dirOk ? directory : $"缺失 {directory}"));
         items.Add(new("Claude 登录", authLooksOk, authSummary));
 
-        return new WorkspaceHealth(true, dirOk, authOutput, authSummary, health, items);
+        return new WorkspaceHealth(true, dirOk, "", authSummary, health, items);
     }
 
     private static string SshFailureDetail(string? diagnostic)
@@ -153,166 +150,29 @@ public sealed class HealthService(ProcessRunner? runner = null)
         return "SSH 连接检查未通过，请检查主机别名、网络及远端 SSH 服务。";
     }
 
-    /// <summary>
-    /// Claude 登录摘要。语义逐字对齐原版 claudeAuthSummary：
-    ///   含 "loggedIn": true  → JSON 解析 subscriptionType（非空则 capitalized 括注）
-    ///   含 "loggedIn": false → "Not logged in"
-    ///   其他               → "Unavailable"
-    /// 增强点：原版只匹配带空格的 "loggedIn": true，此处空格有无都认（JSON 序列化两种形式都常见）。
-    /// </summary>
-    public static string ClaudeAuthSummary(string output)
-    {
-        if (!ContainsLoggedIn(output, "true"))
-        {
-            if (ContainsLoggedIn(output, "false"))
-            {
-                return "Not logged in";
-            }
-
-            return "Unavailable";
-        }
-
-        // 原版对整个 output 做 JSONSerialization；远端输出可能带前缀，
-        // 此处提取首个 JSON 对象再解析（比原版更稳，语义一致）
-        var json = ExtractFirstJson(output);
-        if (json is not null)
-        {
-            try
-            {
-                using var doc = JsonDocument.Parse(json);
-                if (doc.RootElement.TryGetProperty("subscriptionType", out var sub) &&
-                    sub.ValueKind == JsonValueKind.String)
-                {
-                    var value = sub.GetString();
-                    if (!string.IsNullOrEmpty(value))
-                    {
-                        // 原版 .capitalized：首字母大写
-                        return $"Logged in ({char.ToUpperInvariant(value[0])}{value[1..]})";
-                    }
-                }
-            }
-            catch (JsonException)
-            {
-                // 解析失败按原版兜底返回 "Logged in"
-            }
-        }
-
-        return "Logged in";
-    }
-
-    /// <summary>匹配 "loggedIn": true / "loggedIn":true 两种形式。</summary>
-    private static bool ContainsLoggedIn(string output, string literal) =>
-        output.Contains($"\"loggedIn\": {literal}", StringComparison.Ordinal) ||
-        output.Contains($"\"loggedIn\":{literal}", StringComparison.Ordinal);
-
-    /// <summary>
-    /// 构造 Claude 登录检查命令。
-    ///
-    /// 常规主机直接执行 Claude；受控主机使用 claude-managed 对应的受控容器入口，
-    /// 才能读取容器内保存的登录凭据。包装器不存在时仍保留普通主机的直接执行路径。
-    /// </summary>
+    // 仅使用官方 CLI 的退出状态。账号信息、错误输出均不传回客户端。
     internal static string BuildClaudeAuthCommand(Workspace ws)
     {
-        if (!string.IsNullOrWhiteSpace(ws.RemoteClaudeConfigDir))
-        {
-            var dir = ws.RemoteClaudeConfigDir.Trim();
-            if (!dir.StartsWith('/')) { return "echo invalid-path"; }
-            return "if command -v python3 >/dev/null 2>&1; then exec python3 -I -c " +
-                RemoteScanner.ShellQuote(CachedOAuthProbe.Replace("\r\n", "\n")) + " " +
-                RemoteScanner.ShellQuote(dir) + "; else echo no-python; fi";
-        }
-
+        var dir = ws.RemoteClaudeConfigDir?.Trim().TrimEnd('/');
+        const string status = " auth status </dev/null >/dev/null 2>&1";
         if (WorkspacePathMigration.IsManagedClaudeCommand(ws.ClaudeCommand))
         {
-            // claude-managed 本身只是把参数转交给 run-managed-claude；健康检查使用
-            // 无交互 sudo 直接调用同一包装器，避免把快捷命令误当成容器内命令。
-            return
-                "if test -x /usr/local/bin/claude-managed; then " +
-                "if command -v sudo >/dev/null 2>&1; then " +
-                "sudo -n /usr/local/bin/run-managed-claude claude auth status; " +
-                "else echo 'Claude runtime wrapper requires sudo' >&2; exit 78; fi; " +
-                "else echo '未找到 受控主机的 claude-managed 入口' >&2; exit 127; fi";
+            // 受管容器使用自身的挂载路径。自定义目录无法确认映射时，不检查其他账号。
+            if (!string.IsNullOrEmpty(dir) && dir != "/opt/claude-code/home/.claude")
+                return "exit 78";
+            return "test -x /usr/local/bin/run-managed-claude && sudo -n /usr/local/bin/run-managed-claude claude" + status;
         }
 
         var command = RemoteScanner.ShellQuote(ws.ClaudeCommand);
-        return
-            "if test -x /usr/local/bin/run-managed-claude; then " +
-            "if command -v sudo >/dev/null 2>&1; then " +
-            $"sudo -n /usr/local/bin/run-managed-claude {command} auth status; " +
-            "else echo 'Claude runtime wrapper requires sudo' >&2; exit 78; fi; " +
-            $"else {command} auth status; fi";
-    }
-
-    // Only a fixed status string leaves the remote host.
-    private const string CachedOAuthProbe = """
-        import json, math, pathlib, sys, time
-
-        def status(directory):
-            try:
-                with (directory / ".credentials.json").open(encoding="utf-8") as f:
-                    data = json.load(f)
-            except FileNotFoundError:
-                return "missing"
-            except OSError:
-                return "unreadable"
-            except ValueError:
-                return "invalid"
-            oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-            if not isinstance(oauth, dict) or not isinstance(oauth.get("accessToken"), str) or not oauth["accessToken"].strip():
-                return "no-oauth"
-            expires = oauth.get("expiresAt")
-            if type(expires) not in (int, float) or not math.isfinite(expires) or expires <= 0:
-                return "unknown-expiry"
-            if expires > time.time() * 1000:
-                return "current"
-            return "refresh-needed" if oauth.get("refreshToken") else "expired"
-
-        print(status(pathlib.Path(sys.argv[1])))
-        """;
-
-    internal static (bool Ok, string Detail) CachedOAuthStatus(string status) => status.Trim() switch
-    {
-        "current" => (true, "已找到有效期内的 OAuth 登录记录（离线检查）"),
-        "refresh-needed" => (false, "OAuth 登录记录已到期，需刷新（离线检查）"),
-        "expired" => (false, "OAuth 登录记录已过期（离线检查）"),
-        "unknown-expiry" => (false, "已找到 OAuth 登录记录，有效期未知"),
-        "missing" or "no-oauth" => (false, "指定目录中没有 OAuth 登录记录"),
-        "unreadable" => (false, "SSH 用户无法读取 OAuth 登录记录"),
-        "invalid" => (false, "OAuth 登录记录格式无效"),
-        "invalid-path" => (false, "OAuth 配置目录需使用远端绝对路径"),
-        "no-python" => (false, "远端缺少离线检查所需的 Python 3"),
-        _ => (false, "远端 OAuth 离线检查未完成"),
-    };
-
-    /// <summary>提取文本中首个配平的 { ... } 块。</summary>
-    public static string? ExtractFirstJson(string text)
-    {
-        var start = text.IndexOf('{');
-        if (start < 0)
+        if (!string.IsNullOrEmpty(dir))
         {
-            return null;
+            if (!dir.StartsWith('/')) return "exit 78";
+            return "CLAUDE_CONFIG_DIR=" + RemoteScanner.ShellQuote(dir) + " " + command + status;
         }
 
-        var depth = 0;
-        for (var i = start; i < text.Length; i++)
-        {
-            switch (text[i])
-            {
-                case '{':
-                    depth++;
-                    break;
-                case '}':
-                    depth--;
-                    if (depth == 0)
-                    {
-                        return text[start..(i + 1)];
-                    }
-
-                    break;
-            }
-        }
-
-        return null;
+        return "if test -x /usr/local/bin/run-managed-claude; then " +
+            "sudo -n /usr/local/bin/run-managed-claude " + command + status +
+            "; else " + command + status + "; fi";
     }
 
     private async Task<ProcessResult?> RunSsh(

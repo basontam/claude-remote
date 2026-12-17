@@ -6,7 +6,10 @@ export type PreviewPart={kind:'assistant';text:string}|{kind:'tool';name?:string
 export interface TerminalPreview {
   round:symbol
   prompt?:string
+  fromComposer?:boolean
   parts:PreviewPart[]
+  stream?:{id:number;text:string}
+  summary?:string
   thinking?:string
   active:boolean
   status?:string
@@ -56,10 +59,22 @@ export function readTerminalPreviewScreen(term:Pick<Terminal,'buffer'|'cols'|'ro
   const buf=term.buffer.active
   if(buf.viewportY!==buf.baseY)return
   const cell=buf.getNullCell()
+  let orphaned=false
   const rows=Array.from({length:term.rows},(_,i)=>{
     const line=buf.getLine(buf.viewportY+i)
     if(!line)return {text:'',wrapped:false,neutral:true,statusMark:false}
-    const text=line.translateToString(!buf.getLine(buf.viewportY+i+1)?.isWrapped||i===term.rows-1)
+    // tmux 局部重画后，xterm 的旧续行标记可能仍在。上行已清空或没有排到
+    // 右边界时整段续行都不能拼进新回复。双宽字符换行前允许末列留空。
+    if(!line.isWrapped)orphaned=false
+    if(orphaned)return {text:'',wrapped:false,neutral:false,statusMark:false}
+    const next=i+1<term.rows?buf.getLine(buf.viewportY+i+1):undefined
+    if(next?.isWrapped){
+      const edge=line.getCell(term.cols-1)
+      const fillsEdge=edge&&(edge.getWidth()===0||edge.getChars()||
+        next.getCell(0)?.getWidth()===2&&line.getCell(term.cols-2)?.getChars())
+      orphaned=!fillsEdge||!line.translateToString(true).trim()
+    }
+    const text=line.translateToString(!next?.isWrapped||orphaned)
     const first=line.getCell(Math.max(0,text.search(/\S/u)))
     const rgb=first?.getFgColor()??0
     const neutral=!!first&&!first.isDim()&&!first.isInvisible()&&(
@@ -135,8 +150,9 @@ function afterAnchor(anchor:Screen,screen:Screen):Row[]|undefined {
   }
 }
 
-function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
+function readParts(rows:Row[],toolLabels?:Set<string>):Pick<TerminalPreview,'parts'|'thinking'|'summary'> {
   const parts:PreviewPart[]=[]
+  let summary:string|undefined
   const thinkingLines:string[]=[]
   let reply:Extract<PreviewPart,{kind:'assistant'}>|undefined
   let inThinking=false
@@ -157,7 +173,10 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         continue
       }
       const trimmedLine=line.trim()
-      if(collapsedToolSummary.test(trimmedLine)||liveTimedTaskLine.test(trimmedLine.replace(/^[◯◦○●]\s+/u,''))){
+      const label=trimmedLine.replace(/^[◯◦○●]\s+/u,'')
+      const timed=liveTimedTaskLine.test(label)
+      if(collapsedToolSummary.test(trimmedLine)||timed){
+        if(timed)toolLabels?.add(label.replace(liveTimedMetricSuffix,'').trim())
         reply=undefined
         inThinking=false
         gap=false
@@ -167,6 +186,7 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
       const match=bullet.exec(line)
       if(match){
         reply=undefined
+        summary=undefined
         inThinking=false
         gap=false
         const text=match[1]
@@ -181,24 +201,25 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
         // 工具参数、折叠结果和非正文标记只作阶段证据；若 `●` 后是自然语言正文而下一行紧跟 `⎿ Resuming agent ...`，不得误杀正文。
         const trimmed=text.trim()
         const collapsed=collapsedToolSummary.test(trimmed)
-        const timedTask=liveTimedTaskLine.test(trimmed)
         const agentMilestone=/^Agent\s+["“].+["”]\s+(?:finished|failed|stopped)\b/i.test(trimmed)
         const nextLine=rows[index+1]?.text??''
         const nextIsDetail=/^\s*⎿/u.test(nextLine)
         const nextIsAgentSubline=nextIsDetail&&/^\s*⎿\s*(?:Resuming|Running|Launched|Spawning|Waiting)\s+agent\b/iu.test(nextLine)
         const looksLikeProseSentence=/[。！？.!?：:]$/.test(trimmed)&&!/^(?:Read|Edit|Write|Bash|Grep|Glob|Agent|Task|WebFetch|WebSearch)\b/.test(trimmed)
-        const tool=name||collapsed||timedTask||agentMilestone||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)||
-          (nextIsDetail&&!nextIsAgentSubline&&!looksLikeProseSentence)
+        // 终端重绘时详情行会短暂消失，已确认的工具标题在本轮内仍属工具。
+        const hasToolDetail=nextIsDetail&&!nextIsAgentSubline&&!looksLikeProseSentence
+        if(hasToolDetail)toolLabels?.add(trimmed)
+        const tool=name||collapsed||hasToolDetail||toolLabels?.has(trimmed)||agentMilestone||/^(?:[\p{L}\w.:/-]+\(|(?:Read|Searched|Listed|Ran|Edited|Wrote|Called)\b.*(?:ctrl\+o|to expand))/iu.test(text)
         if(tool){
           parts.push({kind:'tool',name:name||(agentMilestone?'Agent':inferCollapsedToolName(trimmed))})
           continue
         }
-        // 剥离终端行尾的 `· summary` 附属标记，便于与 .jsonl thinkingSummary 正文精准对齐去重
-        const cleanText=text.replace(/\s+·\s+summary\s*$/i,'')
-        // CLI 会在进度圆点上交替使用默认色、暗色和强调色。已排除工具行与隐藏单元，
-        // 只让可见的进度短语跨样式帧保留，普通彩色工具输出仍不进入正文。
-        if(!row.neutral&&!(row.statusMark&&isTransientFocusPhrase(cleanText)))continue
-        reply={kind:'assistant',text:cleanText.slice(0,8000)}
+        if(/\s+·\s+summary\s*$/i.test(text)){
+          summary=text.replace(/\s+·\s+summary\s*$/i,'').trim()
+          continue
+        }
+        if(!row.neutral)continue
+        reply={kind:'assistant',text:text.slice(0,8000)}
         parts.push(reply)
         continue
       }
@@ -220,11 +241,15 @@ function readParts(rows:Row[]):{parts:PreviewPart[];thinking?:string} {
     gap=false
   }
   const thought=thinkingLines.join('\n').slice(-4000).trim()
-  return {parts:parts.slice(-24),...(thought?{thinking:thought}:{})}
+  return {parts:parts.slice(-24),thinking:thought||undefined,summary}
 }
 
 export class TerminalPreviewTracker {
   private previous?:Screen
+  private toolRound?:symbol
+  private toolLabels=new Set<string>()
+  private streamSequence=0
+  private candidate?:{text:string;index:number}
   private anchor?:Screen
   private current?:TerminalPreview
   private knownBuffer?:Screen['buffer']
@@ -234,13 +259,13 @@ export class TerminalPreviewTracker {
     return this.previous?this.current:this.draw(screen)
   }
 
-  arm(active=false,text?:string){
+  arm(active=false,text?:string,fromComposer=false){
     if(active&&this.current?.prompt&&!this.current.active&&!this.current.parts.length&&!this.stopped)
       return this.current={...this.current,active:true}
     if(active)this.stopped=false
     if(!this.current||!this.current.active){
       this.anchor=this.previous
-      this.current={round:Symbol(),prompt:text?.slice(0,8000),active,parts:[]}
+      this.current={round:Symbol(),prompt:text?.slice(0,8000),fromComposer,active,parts:[]}
     }else if(active){
       this.current={...this.current,active}
     }
@@ -249,14 +274,16 @@ export class TerminalPreviewTracker {
 
   stop(){
     this.stopped=true
-    if(this.current)this.current={...this.current,active:false,status:undefined}
+    this.candidate=undefined
+    if(this.current)this.current={...this.current,active:false,status:undefined,stream:undefined,summary:undefined}
     return this.current
   }
 
   draw(screen:Screen|undefined){
     if(!screen){
       this.previous=this.anchor=undefined
-      if(this.current)this.current={...this.current,parts:[],status:undefined}
+      this.candidate=undefined
+      if(this.current)this.current={...this.current,parts:[],status:undefined,stream:undefined,summary:undefined,thinking:undefined}
       return this.current
     }
     const previous=this.previous
@@ -266,17 +293,15 @@ export class TerminalPreviewTracker {
     if(!previous||previous.size!==screen.size){
       if(this.current){
         this.anchor=screen
-        this.current={...this.current,parts:[],status:sameBuffer&&this.current.active&&!this.stopped?screen.status:undefined}
+        if(!sameBuffer)this.candidate=undefined
+        this.current={...this.current,parts:[],stream:sameBuffer?this.current.stream:undefined,summary:undefined,thinking:undefined,
+          status:sameBuffer&&this.current.active&&!this.stopped?screen.status:undefined}
       }
       return this.current
     }
     const newRows=afterAnchor(previous,screen)
     const promptText=(line:string)=>prompt.exec(line)?.[1]?.trim()||undefined
     const submittedRow=(row:Row)=>!row.wrapped&&!!promptText(row.text)
-    const matchesPrompt=(candidate:string,expected:string)=>{
-      const a=normalize(candidate),b=normalize(expected)
-      return !!a&&!!b&&(a===b||Math.min(a.length,b.length)>=6&&(a.startsWith(b)||b.startsWith(a)))
-    }
     const sameTailAs=(base:Screen|undefined,matchIdx:number)=>{
       if(!base)return false
       const tail=screen.rows.slice(matchIdx)
@@ -298,8 +323,9 @@ export class TerminalPreviewTracker {
     if(newPrompt&&screen.busy&&(!this.stopped||!previous.busy)){
       // 追加到业务区的已提交提示符可以独立锚定新一轮，输入框仍在业务区之外。
       const text=promptText(newPrompt.text)
-      const round=this.current&&!this.current.parts.length&&(!this.current.prompt||!!text&&matchesPrompt(text,this.current.prompt))?this.current.round:Symbol()
-      this.current={round,active:true,parts:[]}
+      const pending=this.current&&!this.current.parts.length&&(!this.current.prompt||!!text&&
+        (matchesPrompt(text,this.current.prompt)||this.current.fromComposer&&isPastePlaceholder(text)))?this.current:undefined
+      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,active:true,parts:[]}
       this.anchor={...screen,status:undefined,rows:screen.rows.slice(0,screen.rows.indexOf(newPrompt))}
       this.stopped=false
     }else if(screen.busy&&!this.current?.active&&(!previous.busy||resumedAfterStop)){
@@ -314,7 +340,7 @@ export class TerminalPreviewTracker {
         this.anchor=screen
       }
       const pending=!this.current?.active&&!this.current?.parts.length&&!this.stopped?this.current:undefined
-      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,active:true,parts:[]}
+      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,active:true,parts:[]}
       this.stopped=false
     }
     if(!this.current)return
@@ -332,14 +358,43 @@ export class TerminalPreviewTracker {
       }
     }
     const accepted=rows?lastIndex(rows,submittedRow):-1
-    const submitted=accepted>=0?promptText(rows![accepted].text):undefined
-    if(screen.blocked)return this.current={...this.current,parts:[],thinking:undefined,status:undefined}
+    const firstLine=accepted>=0?promptText(rows![accepted].text):undefined
+    const submitted=firstLine&&this.current.prompt&&(matchesPrompt(firstLine,this.current.prompt)||
+      this.current.fromComposer&&isPastePlaceholder(firstLine))?this.current.prompt:firstLine
+    if(screen.blocked){
+      this.candidate=undefined
+      return this.current={...this.current,parts:[],thinking:undefined,status:undefined,stream:undefined,summary:undefined}
+    }
+    const changed=this.toolRound!==this.current.round||!!submitted&&submitted!==this.current.prompt
+    if(changed){
+      this.toolRound=this.current.round
+      this.toolLabels.clear()
+      this.candidate=undefined
+    }
     // 同一轮首次获取正文要求活动证据，未变化的缓冲区只提供锚点。
-    const extracted=rows&&(screen.busy||this.current.active||submitted||this.current.parts.length)
-      ?readParts(rows.slice(accepted+1)):{parts:[]}
-    return this.current={...this.current,prompt:submitted??this.current.prompt,parts:extracted.parts,thinking:extracted.thinking,
+    const extracted:ReturnType<typeof readParts>=rows&&(screen.busy||this.current.active||submitted||this.current.parts.length)
+      ?readParts(rows.slice(accepted+1),this.toolLabels):{parts:[],summary:undefined,thinking:undefined}
+    if(this.toolLabels.size>24)this.toolLabels=new Set([...this.toolLabels].slice(-24))
+    // 静态圆点行可能是任意工具、子任务或短回复。只有同一段持续追加才提前展示；
+    // 空帧、颜色变化及暂时截短的行不能撤销已展示的正文。
+    const active=!this.stopped&&(screen.busy||this.current.active&&!(previous.busy&&!screen.busy))
+    let stream=changed?undefined:this.current.stream
+    const last=extracted.parts.at(-1)
+    const index=extracted.parts.length-1
+    if(!active||extracted.summary||extracted.thinking||last?.kind==='tool'&&index>=(this.candidate?.index??0)){
+      stream=undefined
+      this.candidate=undefined
+    }else if(last?.kind==='assistant'&&index>=(this.candidate?.index??0)){
+      const prior=this.candidate?.index===index?this.candidate.text:undefined
+      if(prior&&last.text.length>prior.length&&last.text.startsWith(prior)){
+        stream={id:stream?.text===prior?stream.id:++this.streamSequence,text:last.text}
+      }
+      if(!prior?.startsWith(last.text))this.candidate={text:last.text,index}
+    }
+    return this.current={...this.current,prompt:submitted??this.current.prompt,...extracted,stream,
+      fromComposer:!!this.current.fromComposer&&(!submitted||submitted===this.current.prompt),
       status:!this.stopped&&(screen.status!==this.anchor?.status||screen.status===this.current.status)?screen.status:undefined,
-      active:!this.stopped&&(screen.busy||this.current.active&&!(previous.busy&&!screen.busy))}
+      active}
   }
 }
 
@@ -356,6 +411,14 @@ const stripMarkdown=(text:string)=>normalize(
     .replace(/[‘’]/g,"'"),
 )
 const comparable=(a:string,b:string)=>!!a&&!!b&&(a===b||Math.min(a.length,b.length)>=6&&(a.startsWith(b)||b.startsWith(a)))
+export const isPastePlaceholder=(text:string)=>/^\[Pasted (?:text|content) #\d+(?: \+\d+ lines?)?\]$/i.test(text)
+
+// ❯ 只标记多行输入的第一行。这里仅关联显示，不作为发送回执。
+export function matchesPrompt(candidate:string,expected:string){
+  if(!candidate.trim()||!expected.trim())return false
+  if(!candidate.includes('\n')&&expected.includes('\n')&&candidate.trim()===expected.split('\n',1)[0].trim())return true
+  return comparable(normalize(candidate),normalize(expected))
+}
 const assistantComparable=(partText:string,eventText:string)=>{
   const pa=normalize(partText),ea=normalize(eventText)
   if(comparable(pa,ea))return true
@@ -363,22 +426,38 @@ const assistantComparable=(partText:string,eventText:string)=>{
   return comparable(pm,em)
 }
 
+export function displayTerminalPreview(preview:TerminalPreview,records:readonly ConversationEvent[],after?:ConversationEvent){
+  const parts:PreviewPart[]=preview.parts.filter(part=>part.kind==='tool')
+  if(preview.active&&preview.stream)parts.push({kind:'assistant',text:preview.stream.text})
+  return reconcileTerminalPreview({...preview,parts},records,after)
+}
+
 export function reconcileTerminalPreview(preview:TerminalPreview,records:readonly ConversationEvent[],after?:ConversationEvent):PreviewPart[]|undefined {
   const anchor=after?records.indexOf(after):-1
   const recent=records.slice(anchor+1)
-  const promptText=preview.prompt&&normalize(preview.prompt)
-  const submitted=promptText?lastIndex(recent,event=>event.kind==='user'&&comparable(normalize(event.historyText??event.text),promptText)):-1
+  const promptText=preview.prompt?.trim()
+  const submitted=promptText?lastIndex(recent,event=>event.kind==='user'&&matchesPrompt(promptText,event.historyText??event.text)):-1
   const round=submitted>=0?recent.slice(submitted+1):recent
   const confirmed=submitted>=0||anchor>=0
-  const parts=[...preview.parts]
   // 若 preview.round 切换（如后台 shell/子代理完毕续跑或重锚）导致 after 落在当前同一轮的中段，
   // 本轮在 anchor 之前已经落盘并渲染的 assistant 正文必须先从 preview.parts 中去重，避免界面出现两句一模一样的正文。
   const lastUserIdx=lastIndex(records,event=>event.kind==='user')
   const sameActiveTurnBeforeAnchor=anchor>=0&&submitted<0&&(
     !promptText
       ? lastUserIdx<=anchor
-      : (lastUserIdx>=0&&lastUserIdx<=anchor&&comparable(normalize(records[lastUserIdx].historyText??records[lastUserIdx].text),promptText))
+      : (lastUserIdx>=0&&lastUserIdx<=anchor&&matchesPrompt(promptText,records[lastUserIdx].historyText??records[lastUserIdx].text))
   )
+  // 前台 Bash 也会在终端单独显示 description。只匹配本轮完整标题，不能按英文动词或前缀过滤回复。
+  const toolLabels=new Set<string>()
+  const labelKey=(text:string)=>text.trim().replace(/\s+/gu,' ').normalize()
+  if(submitted>=0||sameActiveTurnBeforeAnchor||!promptText||lastUserIdx<0){
+    for(let i=lastUserIdx<0&&promptText?anchor+1:lastUserIdx+1;i<records.length;i++){
+      const event=records[i]
+      const label=event.kind==='start'?event.description:event.kind==='agent'?event.agent?.name:undefined
+      if(label?.trim())toolLabels.add(labelKey(label))
+    }
+  }
+  const parts=preview.parts.filter(part=>part.kind!=='assistant'||!toolLabels.has(labelKey(part.text)))
   const consumeAssistant=(eventText:string,startIdx:number):number=>{
     let i=parts.findIndex((part,index)=>index>=startIdx&&part.kind==='assistant'&&assistantComparable(part.text,eventText))
     if(i<0&&startIdx>0){
@@ -478,45 +557,4 @@ export function filterDuplicateLiveAssistantParts(
     out.push(part)
   }
   return out
-}
-
-// 识别 Claude Code 终端运行中不断原位改写的瞬时英文进度短语（如 "Locating MR path and imports"、
-// "Inspecting fullscreen bridge and CSS"），将其收敛到 Antigravity 风格的单行原位聚焦胶囊，避免正文跳动或增行。
-const transientFocusGerund = /^[A-Z][a-z]{2,}ing\b/
-const nonActionFocusWord = /^(?:Everything|Something|Nothing|Anything|During|Morning|Evening|According|Regarding|Warning)\b/
-const transientFocusNonProse = /[\r\n]|```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|[。！？；：!?]|\|.*\|/
-const cjkFocusChar = /[\u3400-\u9fff\uf900-\ufaff]/
-
-export function normalizeLiveFocusPhrase(text: string): string {
-  return text.trim().replace(liveTimedMetricSuffix, '').trim()
-}
-
-export function isTransientFocusPhrase(text: string): boolean {
-  const trimmed = text.trim()
-  if (!trimmed || trimmed.length > 160) return false
-  if (liveTimedTaskLine.test(trimmed)) return true
-  if (trimmed.length > 140) return false
-  if (transientFocusNonProse.test(trimmed) || cjkFocusChar.test(trimmed)) return false
-  const endsWithEllipsis = /(?:\.\.\.|…)$/.test(trimmed)
-  if (!endsWithEllipsis && /\.\s*$/.test(trimmed)) return false
-  if (nonActionFocusWord.test(trimmed)) return false
-  const words = trimmed.replace(/(?:\.\.\.|…)$/, '').trim().split(/\s+/)
-  if (words.length < 2 || words.length > 18) return false
-  return transientFocusGerund.test(trimmed)
-}
-
-export function splitLiveAssistantParts(
-  parts: readonly Extract<PreviewPart, { kind: 'assistant' }>[],
-): { prose: Array<Extract<PreviewPart, { kind: 'assistant' }>>; focus?: string } {
-  const prose: Array<Extract<PreviewPart, { kind: 'assistant' }>> = []
-  let focus: string | undefined
-  for (const part of parts) {
-    if (isTransientFocusPhrase(part.text)) {
-      const normalized = normalizeLiveFocusPhrase(part.text)
-      if (normalized) focus = normalized
-    } else {
-      prose.push(part)
-    }
-  }
-  return { prose, ...(focus ? { focus } : {}) }
 }

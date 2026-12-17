@@ -338,6 +338,17 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
         statusText:'✻ Germinating... (14m 57s · ↓ 46.6k tokens)',
       })
 
+      await write(frame(['✻ Waiting for 2 background agents to finish',''],'  ⏵⏵ bypass permissions on'))
+      expect(readTerminalRuntimeState(term)).toMatchObject({
+        phase:'busy',screenBusy:true,backgroundRunning:true,backgroundAgentCount:2,waitingAgentCount:2,
+      })
+      const wrapped=viewport(['✻ Waiting for 2 background agents to finish','','──────','❯ 第一行','  第二行','──────'],4,8)
+      expect(readTerminalInputState(wrapped)).toMatchObject({phase:'busy',emptyPrompt:false,draftText:'第一行\n第二行'})
+      expect(readTerminalInputState(wrapped).nativeInput).toBeUndefined()
+      expect(readTerminalRuntimeState(wrapped).waitingAgentCount).toBe(2)
+      const idle=viewport(['● Waiting for 2 background agents to finish','──────','❯','──────','? for shortcuts'],2)
+      expect(readTerminalRuntimeState(idle).waitingAgentCount).toBeUndefined()
+      expect(readTerminalInputState(idle).phase).toBe('idle')
       await write(frame(['  2 local agents · ↓ to manage'],'  esc to cancel · 2 running'))
       expect(readTerminalRuntimeState(term)).toMatchObject({
         phase:'busy',
@@ -364,6 +375,31 @@ describe('0ms 本地终端输入语义检查器与插队键序列',()=>{
         screenBusy:false,
       })
     }finally{term.dispose()}
+  })
+
+  it('主回复 done 后继续识别子智能体和通用任务，后台工作不阻塞输入',()=>{
+    const frame=(body:string[],footer='⏵⏵ bypass permissions on')=>viewport([...body,...prompt,footer],body.length+1)
+    const done='✻ Crunched for 1m 27s · done 10:34 PM'
+    const agents=frame([done+' · 2 local agents still running','','  ◈ max · /effort'])
+    expect(readTerminalInputState(agents).phase).toBe('idle')
+    expect(readTerminalRuntimeState(agents)).toMatchObject({phase:'busy',screenBusy:false,backgroundRunning:true,backgroundAgentCount:2})
+    expect(readTerminalRuntimeState(frame([done+' · 1 task still running']))).toMatchObject({
+      phase:'busy',screenBusy:false,backgroundRunning:true,backgroundTaskCount:1,
+    })
+    expect(readTerminalRuntimeState(frame([done], '  esc to cancel · 2 running'))).toMatchObject({backgroundRunning:true,backgroundTaskCount:2})
+    expect(readTerminalRuntimeState(frame([done],'  ⏵⏵ bypass permissions on · ctrl+x ctrl+k twice to stop background agents'))).toMatchObject({backgroundRunning:true})
+    expect(readTerminalRuntimeState(frame([done+' · 1 agent still running','● 后续回复',done]))).toEqual({phase:'idle',screenBusy:false,backgroundRunning:false})
+    expect(readTerminalRuntimeState(frame(['● 2 tasks still running','● 2 agents still running']))).toEqual({phase:'idle',screenBusy:false,backgroundRunning:false})
+    expect(readTerminalRuntimeState(frame([done],'  ⏵⏵ bypass permissions on · 0 tasks'))).toEqual({phase:'idle',screenBusy:false,backgroundRunning:false})
+  })
+
+  it('终端底栏换行或重绘中仅有原生任务管理提示时，仍显示后台状态',()=>{
+    const wrap=viewport([...prompt,'  ⏵⏵ bypass permissions on · 2 local','  agents · 1 shell · ↓ to manage'],1)
+    expect(readTerminalRuntimeState(wrap)).toMatchObject({backgroundAgentCount:2,backgroundShellCount:1})
+    const redrawing=viewport(['● 回复已完成。','  2 local agents · ↓ to manage','[ttmux-cla0:sudo*'],1)
+    expect(readTerminalRuntimeState(redrawing)).toMatchObject({backgroundRunning:true,backgroundAgentCount:2})
+    const clean=viewport(['● 2 local agents · ↓ to manage','[ttmux-cla0:sudo*  2 agents'],1)
+    expect(readTerminalRuntimeState(clean).backgroundRunning).toBe(false)
   })
 
   it('后台 shell 详情浮层不被误判为 AskUserQuestion 菜单，且未点开时识别 1 shell still running',async()=>{

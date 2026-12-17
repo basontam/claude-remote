@@ -3,6 +3,9 @@ import {renderToStaticMarkup} from 'react-dom/server'
 import {describe,expect,it} from 'vitest'
 import {collectKnownAgentHints,type ConversationEvent} from '../src/shared/conversation'
 import ConversationAgents,{collectAgents,runningAgentSummary} from '../src/renderer/components/ConversationAgents'
+import {backgroundWorkLabel,readTerminalRuntimeState} from '../src/renderer/utils/sessionFooter'
+import {isTurnCompleted} from '../src/renderer/utils/conversationWork'
+import {Terminal} from '@xterm/xterm'
 
 function sidebar(connected:boolean,...updates:NonNullable<ConversationEvent['agent']>[]) {
   const agents=collectAgents(updates.map((agent,i)=>({id:String(i),kind:'agent',cwd:'',time:'',text:'',agent})))
@@ -10,6 +13,50 @@ function sidebar(connected:boolean,...updates:NonNullable<ConversationEvent['age
 }
 
 describe('子智能体历史分组',()=>{
+  it('子智能体先完成时，终端仍在运行的嵌套任务保持可见，消失后不残留计时',async()=>{
+    const term=new Terminal({allowProposedApi:true,cols:100,rows:10})
+    const history:ConversationEvent[]=[
+      {id:'spawn',kind:'agent',cwd:'',text:'',time:'2026-12-13T14:29:00Z',agent:{key:'run',childId:'sub',record:'spawn',phase:'running'}},
+      {id:'done',kind:'agent',cwd:'',text:'',time:'2026-12-13T14:34:31Z',agent:{key:'run',taskId:'sub',record:'notice',phase:'completed'}},
+    ]
+    const agents=collectAgents(history)
+    const frame=async (suffix:string)=>{
+      await new Promise<void>(ok=>term.write('\x1b[2J\x1b[H'+['✻ Crunched for 1m 27s · done 10:36 PM'+suffix,'─'.repeat(100),'❯ ','─'.repeat(100),'  ⏵⏵ bypass permissions on'].join('\r\n'),ok))
+      const runtime=readTerminalRuntimeState(term)
+      const {count}=runningAgentSummary(agents,runtime.backgroundAgentCount)
+      const backgroundLabel=backgroundWorkLabel(count,runtime.backgroundShellCount??0,runtime)
+      const html=renderToStaticMarkup(createElement(ConversationAgents,{agents,connected:true,narrow:false,expanded:false,
+        setExpanded:()=>{},choose:()=>{},close:()=>{},backgroundLabel}))
+      const completed=isTurnCompleted({turn:[],turnIndex:0,totalTurns:1,ended:true,results:new Map(),
+        hasLiveActivity:runtime.backgroundRunning,activeSubagentCount:count,activeBackgroundShellCount:runtime.backgroundShellCount})
+      return {html,completed}
+    }
+    try{
+      for(const [hint,label] of [['2 shells','2 个后台终端'],['1 agent','1 个子智能体'],['2 tasks','2 个后台任务']]){
+        const live=await frame(' · '+hint+' still running')
+        expect(live.completed).toBe(false)
+        expect(live.html).toContain(label+'运行中')
+        expect(live.html).toContain('已完成 1')
+      }
+      const idle=await frame('')
+      expect(idle.completed).toBe(true)
+      expect(idle.html).not.toContain('运行中')
+      expect(collectKnownAgentHints(history).some(h=>h.active)).toBe(false)
+    }finally{term.dispose()}
+  })
+  it('历史页原始回执仅结束相应续跑，当前后台任务继续计时',()=>{
+    const events:ConversationEvent[]=[
+      {id:'n',kind:'agent',time:'2026-12-14T02:00:00Z',cwd:'',text:'',agent:{key:'foreign',record:'notice',taskId:'same',phase:'completed'}},
+      {id:'a',kind:'agent',time:'2026-12-14T01:00:00Z',cwd:'',text:'',agent:{key:'a',record:'spawn',childId:'same',phase:'running'}},
+      {id:'b',kind:'agent',time:'2026-12-14T03:00:00Z',cwd:'',text:'',agent:{key:'b',record:'spawn',childId:'same',phase:'running'}},
+      {id:'e',kind:'end',time:'2026-12-14T03:01:00Z',cwd:'',text:'',history:'end_turn'},
+    ]
+    const agents=collectAgents(events)
+    expect(agents.size).toBe(2)
+    expect(agents.get('a')?.phase).toBe('completed')
+    expect(runningAgentSummary(agents)).toEqual({count:1,confirmed:1,earliest:Date.parse(events[2].time)})
+    expect(collectKnownAgentHints(events).filter(h=>h.active).map(h=>h.key)).toEqual(['b'])
+  })
   it('主回合结束后保留三个已启动的代理，按任务通知逐个收尾，不叠加 CLI 计数',()=>{
     const events:ConversationEvent[]=['a','b','c'].map(key=>({
       kind:'agent',id:key,cwd:'',time:'',text:'',agent:{key,record:'update',phase:'running',childId:'child-'+key},
@@ -67,8 +114,8 @@ describe('子智能体历史分组',()=>{
     expect(agents.get('toolu_a')?.phase).toBe('completed')
     expect(agents.get('toolu_b')?.phase).toBe('running')
     expect(collectKnownAgentHints(events)).toEqual([
-      {key:'toolu_a',childId:'child_a'},
-      {key:'toolu_b',childId:'child_b',active:true},
+      {key:'toolu_a',childId:'child_a',startedAt:Date.parse(events[0].time)},
+      {key:'toolu_b',childId:'child_b',startedAt:Date.parse(events[2].time),active:true},
     ])
   })
 })

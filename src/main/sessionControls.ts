@@ -106,7 +106,7 @@ function runControl(client:RemoteAttach,args:Record<string,unknown>) {
   return runControlOneShot(client, JSON.stringify(args))
 }
 
-export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarget,text:string,report?:(reason:string)=>void,queueOnly=false):Promise<'written'|'unavailable'|'uncertain'> {
+export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarget,text:string,report?:(reason:string,stage?:string)=>void,queueOnly=false):Promise<'written'|'unavailable'|'uncertain'> {
   const unavailable=(reason:string)=>{report?.(reason);return 'unavailable' as const}
   if(typeof text!=='string' || !text.trim())return unavailable('没有可立即送出的正文。')
   if(/^[!/]/.test(text.trimStart()))return unavailable('斜杠命令或 Shell 输入请使用普通排队。')
@@ -118,6 +118,7 @@ export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarg
     Date.now()>=proof.expires)return unavailable('独占连接或立即送出回执已失效，请重新核对或使用普通排队。')
   nativeSendNow.delete(client)
   let entered=false
+  let stage='transport'
   const result=await client.runNativeMessage(target,async()=>{
     entered=true
     let requestObj:Record<string,unknown>
@@ -137,12 +138,13 @@ export async function submitNativeSendNow(client:RemoteAttach,target:ControlTarg
         ? (await runPersistentControl(client, requestObj)).stdout
         : (await runControlOneShot(client, payload)).stdout
       const response=JSON.parse(rawOut)
+      if(['paste','screen','interaction','echo','recheck','submit'].includes(response.stage))stage=response.stage
       if(response.submission==='written' || response.submission==='uncertain')return response.submission
       return typeof response.reason==='string'?unavailable(response.reason.slice(0,160)):'uncertain'
     }catch{return 'uncertain'}
   })
   if(!entered)return unavailable('终端连接已变化，或已有发送正在进行。')
-  if(result==='uncertain')report?.('正文可能已经贴入或提交，请先在终端模式中核对，避免重复发送。')
+  if(result==='uncertain')report?.('正文可能已经贴入或提交，请先在终端模式中核对，避免重复发送。',stage)
   return result
 }
 

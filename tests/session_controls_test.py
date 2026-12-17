@@ -389,7 +389,7 @@ class SendNowTest(unittest.TestCase):
                     with self.assertRaises(controls.Unsent):
                         ctrl.run()
                 else:
-                    self.assertEqual(ctrl.run(), {"submission":"uncertain"})
+                    self.assertEqual(ctrl.run(), {"submission":"uncertain", "stage":"submit"})
                 self.assertEqual(controls.tmux.call_count, len(results))
                 self.assertIn(":1:2:$1:3:9:/dev/pts/3}", controls.tmux.call_args_list[0].args[4])
 
@@ -411,6 +411,113 @@ class SendNowTest(unittest.TestCase):
         self.assertNotIn("nativeInput", controls.analyze_screen(rows + ["Esc to deny"], 2, 1))
         self.assertNotIn("nativeInput", controls.analyze_screen(rows + ["Esc to close"], 2, 1))
 
+    def test_busy_footer_disappears_when_own_paste_becomes_a_draft(self):
+        for hint, queue, keys in (
+                ("Esc to interrupt", False, ("C-x", "C-s")),
+                ("ctrl+enter to send now", False, ("C-Enter",)),
+                ("Esc to interrupt", True, ("C-x", "Enter"))):
+            with self.subTest(hint=hint, queue=queue):
+                text = "请用新的方式重新计算这组数据好吗"
+                ctrl = self.fixture(text, ["❯\xa0" + text])
+                ctrl.req["queueOnly"] = queue
+                border = "─" * 142
+                footer = [border, "  opus-5-5 · ctx 65% · 5h 9%", "  ⏵⏵ bypass permissions on (shift+tab to cycle)"]
+                before = [border, "❯", *footer, hint]
+                after = [border, "❯\xa0" + text, *footer]
+                self.assertEqual(controls.analyze_screen(after, 34, 1)["phase"], "draft")
+                # 带输入的底栏必须仍然禁止新粘贴，只有原来的发送操作可以完成。
+                self.assertNotIn("nativeInput", controls.analyze_screen(after, 34, 1))
+
+                def screen(writing):
+                    pasted = ctrl.guarded_command.called
+                    rows = after if pasted else before
+                    ctrl.cursor = (34 if pasted else 2, 1)
+                    return rows, controls.analyze_screen(rows, *ctrl.cursor)
+
+                ctrl.screen.side_effect = screen
+                self.assertEqual(ctrl.run(), {"submission":"written"})
+                ctrl.guarded_command.assert_called_once()
+                ctrl.keys.assert_called_once_with(*keys)
+
+    def test_wrapped_steer_while_waiting_for_background_agents(self):
+        self.upper = ["✻ Waiting for 2 background agents to finish", "", "─" * 24]
+        self.footer = ["─" * 24, "⏵⏵ bypass permissions on"]
+        echo = ["❯ 请把前10项的统计口径", "  改为按月"]
+        text = "".join(row[2:] for row in echo)
+        ctrl = self.fixture(text, echo)
+        snapshot = ctrl.screen.side_effect
+
+        def screen(writing):
+            rows, _ = snapshot(writing)
+            if rows[len(self.upper)] == "❯":
+                rows = [*rows, "Esc to interrupt"]
+            return rows, controls.analyze_screen(rows, *ctrl.cursor)
+
+        ctrl.screen.side_effect = screen
+        self.assertEqual(ctrl.run(), {"submission":"written"})
+        ctrl.guarded_command.assert_called_once()
+        ctrl.keys.assert_called_once_with("C-x", "C-s")
+        rows = self.upper + echo + self.footer
+        view = controls.analyze_screen(rows, *ctrl.cursor)
+        self.assertEqual(view["backgroundTasks"], "2 个后台子 Agent 运行中")
+        self.assertNotIn("nativeInput", view)
+        self.assertEqual(controls.analyze_screen(rows + ["Esc to deny"], *ctrl.cursor)["phase"], "approval")
+        self.assertEqual(controls.analyze_screen(rows + ["Esc to close"], *ctrl.cursor)["phase"], "menu")
+        self.assertEqual(controls.analyze_screen(["● Waiting for 2 background agents to finish"] + rows[1:], *ctrl.cursor)["phase"], "draft")
+
+    def test_redraw_after_paste_only_resamples_never_repastes(self):
+        ctrl = self.fixture("补充", ["❯ 补充"])
+        snapshot = ctrl.screen.side_effect
+
+        def screen(writing):
+            if ctrl.screen.call_count == 3:
+                raise controls.ScreenChanged("重绘")
+            return snapshot(writing)
+
+        ctrl.screen.side_effect = screen
+        self.assertEqual(ctrl.run(), {"submission":"written"})
+        ctrl.guarded_command.assert_called_once()
+        ctrl.keys.assert_called_once_with("C-x", "C-s")
+
+    def test_wrapped_attachment_steer(self):
+        body = "示例2024年信息披露报告"
+        attachment = '"/workspace/claude/example_pdf_analysis/.tmp/示例在线财产保险股份有限公司2024年年度信息披露报告.pdf"'
+        text = body + " " + attachment
+        self.upper = ["─" * 110]
+        self.footer = ["─" * 110, "Esc to interrupt"]
+        self.assertGreater(controls.display_width(text), 110)
+        self.assertLess(controls.display_width(attachment), 108)
+        for first, second in [(body, attachment), (body+" ", attachment),
+                              (text[:-10], text[-10:])]:
+            with self.subTest(first=first):
+                ctrl = self.fixture(text, ["❯ "+first, "  "+second])
+                self.assertEqual(ctrl.run(), {"submission":"written"})
+                ctrl.guarded_command.assert_called_once()
+                ctrl.keys.assert_called_once_with("C-x", "C-s")
+        for other in (attachment[:-1], attachment.replace("2024","2025"), attachment + "x"):
+            rows = self.upper + ["❯ "+body, "  "+other] + self.footer
+            self.assertFalse(controls.native_draft_matches(rows, (2+controls.display_width(other), 2), text))
+        rows = self.upper + ["❯ "+body, "  "+attachment] + self.footer
+        self.assertFalse(controls.native_draft_matches(rows, (2, 2), text))
+
+    def test_wrapped_steer_does_not_submit_edited_or_incomplete_echo(self):
+        for echo in (["❯ 测试", "  已编辑"], ["❯ 测试"], ["❯ 测试", "  续行"]):
+            with self.subTest(echo=echo):
+                ctrl = self.fixture("测试续行", echo)
+                snapshot = ctrl.screen.side_effect
+
+                def screen(writing):
+                    if ctrl.screen.call_count < 3:
+                        return snapshot(writing)
+                    rows = self.upper + echo + self.footer
+                    ctrl.cursor = (2, len(self.upper) + len(echo) - 1)
+                    return rows, controls.analyze_screen(rows, *ctrl.cursor)
+
+                ctrl.screen.side_effect = screen
+                self.assertEqual(ctrl.run(), {"submission":"uncertain", "stage":"echo"})
+                ctrl.guarded_command.assert_called_once()
+                ctrl.keys.assert_not_called()
+
     def test_queue_submit_before_the_last_draft(self):
         ctrl = self.fixture("第一条", ["❯ 第一条"])
         ctrl.req["queueOnly"] = True
@@ -429,7 +536,7 @@ class SendNowTest(unittest.TestCase):
         for opts in ({"changed":"approval"}, {"changed":"menu"}, {"approval":True}):
             with self.subTest(opts=opts):
                 ctrl = self.fixture("原文", ["❯ 原文"], **opts)
-                self.assertEqual(ctrl.run(), {"submission":"uncertain"})
+                self.assertEqual(ctrl.run(), {"submission":"uncertain", "stage":"recheck" if opts.get("approval") else "interaction"})
                 ctrl.guarded_command.assert_called_once()
                 ctrl.keys.assert_not_called()
 
@@ -439,7 +546,7 @@ class SendNowTest(unittest.TestCase):
                 ctrl = self.fixture("原文", ["❯ 原文"])
                 original = ctrl.screen.side_effect
                 ctrl.screen.side_effect = lambda writing: original(writing) if ctrl.screen.call_count < 3 else Mock(side_effect=error)()
-                self.assertEqual(ctrl.run(), {"submission":"uncertain"})
+                self.assertEqual(ctrl.run(), {"submission":"uncertain", "stage":"screen"})
                 ctrl.keys.assert_not_called()
 
     def test_echo_rejects_mismatch_and_handles_trimmed_empty_rows(self):

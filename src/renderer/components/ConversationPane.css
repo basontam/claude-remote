@@ -14,7 +14,10 @@
 .chat-thread{position:relative;display:flex;height:100%;min-height:0;flex-direction:column}
 /* Codex / Antigravity 风格独立顶栏与可折叠查找条，绝不浮在消息流上方造成遮挡 */
 .chat-thread-bar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:38px;padding:4px var(--chat-gutter);border-bottom:1px solid color-mix(in srgb,var(--desk-line) 75%,transparent);background:var(--desk-plane);color:var(--desk-muted)}
-.chat-thread-meta{min-width:0;flex:1 1 auto;overflow:hidden}
+.chat-thread-meta{min-width:0;flex:1 1 auto;overflow:hidden;display:flex;align-items:center;gap:10px}
+.chat-background,.agent-background{color:var(--desk-link);font-size:var(--chat-meta);font-weight:500}
+.chat-background{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agent-background{padding:6px 5px 10px}
 .chat-thread-meta .chat-tag{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .chat-tag-project{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .chat-search{flex:none;display:inline-flex;align-items:center;gap:4px;color:var(--desk-muted)}
@@ -54,6 +57,8 @@
 .cli-composer[data-locked=true] textarea::placeholder{color:var(--desk-muted);opacity:.85}
 .cli-composer[data-locked=true] button:disabled{cursor:not-allowed}
 .chat-turn{margin-bottom:22px}.chat-message{overflow-wrap:anywhere}
+.chat-message.monitor{margin:6px 0;color:var(--desk-muted);font-size:13px;white-space:pre-wrap}
+.chat-message.monitor strong{color:var(--desk-ink);font-weight:500}
 .chat-message.user{white-space:pre-wrap;width:fit-content;max-width:70%;margin:25px 0 21px auto;background:#e9f3ff;color:var(--desk-ink);border-radius:15px 15px 4px 15px;padding:9px 15px;text-align:left}
 .chat-pending-meta{text-align:right;margin:-15px 2px 10px auto;font-size:11.5px;color:var(--desk-muted)}
 [data-theme=dark] .chat-message.user{background:#26394b}
@@ -602,10 +607,6 @@
 /* 官方风格三点旋转动效 + 统一底部实时活动胶囊（正文直出 + 后台动作/子智能体收敛于此） */
 .claude-orbit-spinner{display:inline-block;flex:none;vertical-align:middle}
 .chat-live-preview[data-continuation=true]{margin-top:-6px;padding-top:0;border-top:none}
-/* Antigravity 风格原位聚焦胶囊：瞬时英文进度短语固定单行占位，文本原位平滑替换，不增行也不跳动 */
-.chat-live-focus-bar{margin:8px 0 4px;max-width:min(100%,72ch);min-height:34px;box-sizing:border-box;display:flex;align-items:center;padding:6px 14px;border-radius:10px;background:color-mix(in srgb,var(--desk-field) 88%,var(--desk-plane));color:var(--desk-muted);font-size:13.5px;line-height:1.45;font-weight:450;overflow:hidden}
-[data-theme=dark] .chat-live-focus-bar{background:color-mix(in srgb,var(--desk-field) 94%,var(--desk-plane))}
-.chat-live-focus-text{min-width:0;flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .chat-live-work-wrap{margin:10px 0 8px;max-width:min(100%,72ch);display:flex;flex-direction:column;gap:6px}
 .chat-live-work-wrap[data-failed=true] .chat-live-work-bar{border-color:color-mix(in srgb,#d97706 42%,var(--desk-line))}
 .chat-live-work-bar{display:flex;align-items:center;gap:7px;padding:7px 11px;border-radius:11px;border:1px solid color-mix(in srgb,var(--desk-line) 85%,transparent);background:color-mix(in srgb,var(--desk-field) 72%,var(--desk-plane));font-size:13px;line-height:1.4;color:var(--desk-ink);transition:background .12s ease,border-color .12s ease}

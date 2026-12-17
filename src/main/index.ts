@@ -628,14 +628,15 @@ ipcMain.handle('pty:submit-message',async(event,target:import('../shared/session
   requireWorkspaceWindow(event)
   const client=remotes.get(target?.id)
   let reason:string|undefined
+  let failureStage:string|undefined
   const status=!client?'unavailable':mode==='directSteer'?
     await client.submitDirectSteer(target,text,sequence,value=>{reason=value}):mode==='sendNow'?
-    await submitNativeSendNow(client,target,text,value=>{reason=value},sequence===QUEUE_SUBMIT_KEYS):await client.submitMessage(target,text,mode)
+    await submitNativeSendNow(client,target,text,(value,stage)=>{reason=value;failureStage=stage},sequence===QUEUE_SUBMIT_KEYS):await client.submitMessage(target,text,mode)
   if((mode==='sendNow'||mode==='directSteer')&&status!=='written'){
     // 仅记录固定分类，无正文、远端原始错误或连接凭据。
     const cause=!client?'disconnected':reason?.includes('回执')?'receipt':
       reason?.includes('输入框')?'screen':reason?.includes('正在处理')?'busy':'unconfirmed'
-    logRendererFailure(`[steer] ${mode} ${status} ${cause}`)
+    logRendererFailure(`[steer] ${mode} ${status} ${failureStage??cause}`)
   }
   return detailed===true?{status,reason:reason??(!client?'终端连接已断开。':undefined)}:status
 })

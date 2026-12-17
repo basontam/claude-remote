@@ -1,5 +1,5 @@
 import React,{memo,useEffect,useId,useLayoutEffect,useMemo,useRef,useState} from 'react'
-import {mergeEvents,terminalAgentPhase,type ConversationEvent,type Reference} from '../../shared/conversation'
+import {agentNoticeKey,agentRunIndex,mergeEvents,terminalAgentPhase,type ConversationEvent,type Reference} from '../../shared/conversation'
 import {deliveryReference,referenceKey} from './fileReference'
 import {modelTitle} from '../../shared/sessionControls'
 import Icon from './WorkbenchIcon'
@@ -16,23 +16,15 @@ interface Agent {
 }
 export function collectAgents(records:ConversationEvent[]){
   const agents=new Map<string,Agent>()
-  const byChild=new Map<string,string|null>()
-  for(const event of records){
-    const update=event.agent
-    if(event.kind!=='agent'||!update?.key||!update.childId||update.record==='notice')continue
-    const prev=byChild.get(update.childId)
-    if(prev===undefined)byChild.set(update.childId,update.key)
-    else if(prev!==update.key)byChild.set(update.childId,null)
-  }
+  const {children,starts}=agentRunIndex(records)
   for(const event of records){
     const update=event.agent
     if(event.kind!=='agent'||!update)continue
-    const linked=update.taskId?byChild.get(update.taskId):undefined
-    const key=update.key||(update.record==='notice'&&linked?linked:'')
+    const key=update.record==='notice'?agentNoticeKey(event,children,starts):update.key
     if(!key)continue
     let agent=agents.get(key)
     if(!agent){
-      const firstTs=Date.parse(event.time)
+      const firstTs=starts.get(key)??Date.parse(event.time)
       agent={key,source:event.id,cwd:event.cwd,name:'子任务',phase:'unknown',startedAt:Number.isFinite(firstTs)?firstTs:undefined,activity:[],result:[],files:new Map()}
       agents.set(agent.key,agent)
     }
@@ -132,10 +124,11 @@ const AgentRow=memo(function AgentRow({id,name,index,label,active,startedAt,sele
 
 interface ListProps {
   agents:Map<string,Agent>;selected?:Agent;choose:(key:string)=>void;close:()=>void
+  backgroundLabel?:string
   connected:boolean;narrow:boolean;expanded:boolean;setExpanded:(expanded:boolean)=>void
   earlier?:()=>void;loadingEarlier?:boolean
 }
-export default function ConversationAgents({agents,selected,choose,close,connected,narrow,expanded,setExpanded,earlier,loadingEarlier}:ListProps){
+export default function ConversationAgents({agents,selected,choose,close,connected,narrow,expanded,setExpanded,earlier,loadingEarlier,backgroundLabel}:ListProps){
   const historyId=useId()
   const rows=useMemo(()=>[...agents.values()].map((agent,index)=>({agent,index})),[agents])
   const completed=useMemo(()=>rows.filter(({agent})=>agent.phase==='completed'),[rows])
@@ -147,6 +140,7 @@ export default function ConversationAgents({agents,selected,choose,close,connect
   }}>
     <header className="agent-header"><h2>子智能体</h2><button type="button" aria-label="收起子智能体" onClick={close}>收起</button></header>
     <div className="agent-list">
+      {connected&&backgroundLabel&&<div className="agent-background" role="status">{backgroundLabel}</div>}
       {rows.filter(({agent})=>agent.phase!=='completed').map(renderRow)}
       {completed.length>0&&<>
         <button type="button" className="agent-history-toggle" aria-label={`已完成 ${completed.length}，${expanded?'已展开':'已收起'}`} aria-expanded={expanded} aria-controls={historyId} onClick={()=>setExpanded(!expanded)}>

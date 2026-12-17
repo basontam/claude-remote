@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConversationEvent, TranscriptPage } from '../src/shared/conversation'
+import { collectKnownAgentHints, mergeEvents, type ConversationEvent, type TranscriptPage } from '../src/shared/conversation'
 import type { RemoteAttach } from '../src/main/remoteAttach'
 import { onSessionCwdObserved, readEarlierTranscript, readSubagentTranscript, readTranscript } from '../src/main/conversation'
 
@@ -47,6 +47,28 @@ const pending = () => {
 beforeEach(() => transport.mockReset())
 
 describe('主进程会话前翻', () => {
+  it('在原缓存游标补回四条不同工具 ID 的完成通知，重连后不误关第七次续跑', async () => {
+    const at = (minute: number) => new Date(Date.UTC(2026, 11, 14, 0, minute)).toISOString()
+    const resume = (i: number) => event(i + ':agent', { time: at(i * 10),
+      agent: { key: 'run-' + i, record: 'spawn', childId: 'same', phase: 'running' } })
+    const end = (i: number, key: string) => event('agent-notice:' + String(i).repeat(64), { time: at(i * 10 + 5),
+      agent: { key, taskId: 'same', record: 'notice', phase: i === 2 ? 'failed' : 'completed' } })
+    const cache = [resume(1),resume(2),end(2,'run-2'),resume(3),resume(4),resume(5),end(5,'run-5'),resume(6)]
+    const hints = collectKnownAgentHints(cache)
+    expect(hints.filter(h => h.active)).toHaveLength(4)
+    transport.mockResolvedValueOnce(tail({reset:false, events:[6,4,3,1].map(i => end(i,'foreign-' + i))}))
+    const page = await readTranscript(connect(),identity,300,hints)
+    expect(page.events.map(e => e.agent?.key)).toEqual(['run-6','run-4','run-3','run-1'])
+    const healed = mergeEvents(cache,page)
+    expect(collectKnownAgentHints(healed).filter(h => h.active)).toEqual([])
+    const reopened = [...healed,resume(7)]
+    const older = { ...end(6,'foreign-6'), time: at(75) }
+    transport.mockResolvedValueOnce(tail({reset:false,events:[older,end(0,'unknown')]}))
+    const replay = await readTranscript(connect(),identity,300,collectKnownAgentHints(reopened))
+    expect(replay.events.map(e => e.agent?.key)).toEqual(['run-6'])
+    expect(collectKnownAgentHints(mergeEvents(reopened,replay)).filter(h => h.active).map(h => h.key)).toEqual(['run-7'])
+  })
+
   it('接回请求最近一页，前翻补齐结果并且可打开历史子会话', async () => {
     const client = connect()
     transport.mockResolvedValueOnce(tail({ events: [notice, launch] }))

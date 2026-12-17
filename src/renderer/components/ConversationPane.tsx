@@ -9,7 +9,6 @@ import ConversationAgents,{AgentReader,collectAgents,runningAgentSummary,useAgen
 import ConversationMarkdown from './ConversationMarkdown'
 import {CopyText,linkedText} from './ChatMarkdown'
 import ConversationSelection from './ConversationSelection'
-import ConversationThinking from './ConversationThinking'
 import ConversationTurn,{type WorkExpandSignal} from './ConversationTurn'
 import {closeStreamingMarkdown} from '../utils/streamingMarkdown'
 import {collectBackgroundShells,computeTurnStats,formatTurnStats,groupConversationRecords,isTurnCompleted,mergeContinuationTurns,parseLiveStatusText,summarizeWorkProcess,type BackgroundShellItem,type TurnBlock} from '../utils/conversationWork'
@@ -25,8 +24,8 @@ import {remoteFileError} from '../utils/implicitPath'
 import Icon from './WorkbenchIcon'
 import {ClaudeMark} from './FileTypeIcon'
 import ClaudeOrbitSpinner from './ClaudeOrbitSpinner'
-import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,normalizeLiveFocusPhrase,reconcileTerminalPreview,splitLiveAssistantParts,type TerminalPreview} from '../utils/terminalPreview'
-import type {TerminalRuntimeState} from '../utils/sessionFooter'
+import {displayTerminalPreview,filterDuplicateLiveAssistantParts,type TerminalPreview} from '../utils/terminalPreview'
+import {backgroundWorkLabel,type TerminalRuntimeState} from '../utils/sessionFooter'
 import type {NotchSessionStatus,NotchWorkPhase} from '../../shared/notchStatus'
 import './ConversationPane.css'
 
@@ -679,44 +678,14 @@ function SessionRecoveryCard({pane,terminal}:{pane:PaneInfo;terminal:()=>void}){
 }
 
 export default function ConversationPane({pane,terminal,visible,syncActive,heading,inspector,onHistoryEvents,outbox,livePreview,terminalRuntime,hasDockedPrompt=false,terminalBusy=false,approvalTool,hasQuestionPrompt=false,questionTitle}:{outbox?:ConversationOutbox;onHistoryEvents?:(update:ConversationHistoryUpdate)=>void;heading:string;inspector:HTMLDivElement|null;visible:boolean;syncActive?:boolean;pane:PaneInfo;terminal:()=>void;livePreview?:TerminalPreview;terminalRuntime?:TerminalRuntimeState;hasDockedPrompt?:boolean;terminalBusy?:boolean;approvalTool?:string;hasQuestionPrompt?:boolean;questionTitle?:string}){
-  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh,applyPeekPage}=useConversation(pane,visible,Boolean((syncActive??visible)||terminalRuntime?.backgroundAgentCount||terminalRuntime?.screenBusy),onHistoryEvents)
+  const {timeline,status,activity,olderError,loadingOlder,earlier,directory,setDirectory,connected,source,refresh,applyPeekPage}=useConversation(pane,visible,Boolean((syncActive??visible)||terminalRuntime?.backgroundRunning||terminalRuntime?.screenBusy),onHistoryEvents)
   const {records,epoch,liveCount,before}=timeline
   const official=useRef<{epoch?:number;round?:symbol;last?:Event;after?:Event}>({})
   const round=livePreview?.round
   const prior=official.current
   const after=prior.epoch===epoch?(prior.round===round?prior.after:prior.last):undefined
   useLayoutEffect(()=>{official.current={epoch,round,after,last:records.at(-1)}},[epoch,round,after,records])
-  const liveParts=useMemo(()=>livePreview?reconcileTerminalPreview(livePreview,records,after):undefined,[livePreview,records,after])
-  // 仅当终端因窗口 resize 产生真正空帧（livePreview.parts 为空且活跃）时保留上一帧过渡，
-  // 若是被 reconcileTerminalPreview 消费归零则绝不复活，且每次返回前再次对当前 records 去重。
-  const heldLive=useRef<{epoch?:number;round?:symbol;parts:NonNullable<typeof liveParts>}>({parts:[]})
-  const effectiveLiveParts=useMemo(()=>{
-    if(liveParts===undefined)return undefined
-    if(liveParts.length>0)return liveParts
-    if(
-      livePreview?.active &&
-      livePreview.parts.length===0 &&
-      heldLive.current.epoch===epoch &&
-      heldLive.current.round===round &&
-      heldLive.current.parts.length>0
-    ){
-      return reconcileTerminalPreview({...livePreview,parts:heldLive.current.parts},records,after)
-    }
-    return liveParts
-  },[liveParts,livePreview,records,after,epoch,round])
-  useLayoutEffect(()=>{
-    if(liveParts===undefined||!livePreview?.active){
-      heldLive.current={epoch,round:undefined,parts:[]}
-      return
-    }
-    if(liveParts.length>0){
-      heldLive.current={epoch,round,parts:liveParts}
-      return
-    }
-    if(livePreview.parts.length>0||heldLive.current.epoch!==epoch||heldLive.current.round!==round){
-      heldLive.current={epoch,round,parts:[]}
-    }
-  },[liveParts,livePreview?.active,livePreview?.parts.length,epoch,round])
+  const effectiveLiveParts=useMemo(()=>livePreview?displayTerminalPreview(livePreview,records,after):undefined,[livePreview,records,after])
   const pendingItems=useSyncExternalStore(outbox?.subscribe??noOutboxSubscription,outbox?.get??noOutbox)?.items
   const head=pendingItems?.find(item=>item.cursor)??pendingItems?.[0]
   const pending=pendingConversationMessage(head,timeline,source.session)
@@ -725,8 +694,9 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     [pendingItems,timeline,source.session],
   )
   const terminalPromptBubble=useMemo(
-    ()=>connected?terminalOptimisticPrompt(livePreview,records,after,optimisticMessages,Boolean(activity||terminalBusy)):undefined,
-    [connected,livePreview,records,after,optimisticMessages,activity,terminalBusy],
+    ()=>connected?terminalOptimisticPrompt(livePreview,records,after,
+      [...optimisticMessages,...(pendingItems?.filter(item=>item.state==='uncertain')??[])],Boolean(activity||terminalBusy)):undefined,
+    [connected,livePreview,records,after,optimisticMessages,pendingItems,activity,terminalBusy],
   )
   const optimisticKey=optimisticMessages.map(m=>`${m.id}:${m.state}`).join('|')+(terminalPromptBubble?'|tp:'+terminalPromptBubble.slice(0,40):'')
   const hasEarlier=typeof before==='number'&&before>0
@@ -739,30 +709,17 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const hasNewPendingUser=optimisticMessages.length>0||Boolean(terminalPromptBubble)
   const lastDisplayTurn=displayTurns.at(-1)
   const showLive=connected&&visible&&activity?.kind!=='approval'&&effectiveLiveParts!==undefined
-  const liveAssistantParts=useMemo(
+  const liveProseParts=useMemo(
     ()=>showLive?filterDuplicateLiveAssistantParts(effectiveLiveParts,hasNewPendingUser?undefined:lastDisplayTurn?.turn):[],
     [showLive,effectiveLiveParts,hasNewPendingUser,lastDisplayTurn],
   )
-  const {prose:liveProseParts,focus:previewFocusPhrase}=useMemo(
-    ()=>splitLiveAssistantParts(liveAssistantParts),
-    [liveAssistantParts],
-  )
-  const turnFocusPhrase=useMemo(()=>{
-    if(!connected||hasNewPendingUser||!lastDisplayTurn||lastDisplayTurn.ended)return undefined
-    for(let i=lastDisplayTurn.turn.length-1;i>=0;i--){
-      const ev=lastDisplayTurn.turn[i]
-      if(ev.kind==='assistant'&&ev.thinkingSummary&&isTransientFocusPhrase(ev.text))return normalizeLiveFocusPhrase(ev.text)
-      if(ev.kind==='assistant'&&!ev.thinkingSummary&&ev.text.trim())break
-    }
-    return undefined
-  },[connected,hasNewPendingUser,lastDisplayTurn])
-  const rawLiveFocus=previewFocusPhrase||turnFocusPhrase
-  const liveThinking=showLive&&livePreview?.thinking&&(livePreview.active||liveProseParts.length>0||!!rawLiveFocus)?livePreview.thinking:undefined
+  const liveThinking=showLive&&livePreview?.active?livePreview.thinking:undefined
+  const progressSummary=showLive&&livePreview?.active?livePreview.summary:undefined
   const liveStatus=showLive?livePreview?.status:undefined
   const parsedLiveStatus=useMemo(()=>parseLiveStatusText(liveStatus),[liveStatus])
-  const liveBody=showLive&&(liveProseParts.length>0||!!liveThinking)
+  const liveBody=showLive&&liveProseParts.length>0
   const liveBusyFallback=showLive&&!!livePreview?.active&&!liveStatus&&!activity
-  const hasLivePreviewWork=showLive&&(liveBody||!!rawLiveFocus||!!liveStatus||!!livePreview?.active)
+  const hasLivePreviewWork=showLive&&(liveBody||!!progressSummary||!!liveStatus||!!livePreview?.active)
   const backgroundShells=useMemo(()=>collectBackgroundShells(records),[records])
   const activeBackgroundShells=useMemo(()=>backgroundShells.filter(s=>s.phase==='running'),[backgroundShells])
   const turnToolRefsByEvent=useMemo(()=>{
@@ -1185,6 +1142,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const effectiveActiveBackgroundShells=terminalSettledIdle?[]:activeBackgroundShells
   const activeBackgroundShellCount=terminalSettledIdle?0:Math.max(effectiveActiveBackgroundShells.length, terminalRuntime?.backgroundShellCount??0)
   const effectiveActiveSubagentCount=terminalSettledIdle?0:activeSubagentCount
+  const backgroundLabel=connected?backgroundWorkLabel(effectiveActiveSubagentCount,activeBackgroundShellCount,terminalRuntime):undefined
   const backgroundShellLabel=effectiveActiveBackgroundShells[0]?.label || (terminalSettledIdle?undefined:terminalRuntime?.backgroundShellLabel)
   const prevTerminalBusyRef=useRef(false)
   useEffect(()=>{
@@ -1198,43 +1156,6 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     }
   },[terminalAuthoritativeBusy,terminalAuthoritativeIdle,pane.id])
   const hasLiveActivity=terminalAuthoritativeBusy||(connected&&activeSubagentInfo.confirmed>0)||(!terminalSettledIdle&&(hasLivePreviewWork||!!activity||effectiveActiveSubagentCount>0||activeBackgroundShellCount>0||(connected&&terminalBusy)))
-  // Antigravity 风格原位聚焦状态：在单行胶囊内平滑更新短语，并在终端重绘间隙短暂保活，彻底消除上下跳动。
-  const [stickyLiveFocus,setStickyLiveFocus]=useState<string|undefined>(undefined)
-  const focusClearTimerRef=useRef<ReturnType<typeof setTimeout>>()
-  const prevLiveProseCountRef=useRef(0)
-  const prevFocusEpochRef=useRef(epoch)
-  useEffect(()=>{
-    const clearTimer=()=>{
-      if(focusClearTimerRef.current){clearTimeout(focusClearTimerRef.current);focusClearTimerRef.current=undefined}
-    }
-    const epochChanged=epoch!==prevFocusEpochRef.current
-    prevFocusEpochRef.current=epoch
-    const proseIncreased=!epochChanged&&liveProseParts.length>prevLiveProseCountRef.current
-    prevLiveProseCountRef.current=liveProseParts.length
-    if(epochChanged||!connected||terminalSettledIdle||!hasLiveActivity||hasNewPendingUser){
-      clearTimer()
-      setStickyLiveFocus(rawLiveFocus&&connected&&!terminalSettledIdle&&hasLiveActivity&&!hasNewPendingUser?rawLiveFocus:undefined)
-      return
-    }
-    if(rawLiveFocus){
-      clearTimer()
-      setStickyLiveFocus(rawLiveFocus)
-      return
-    }
-    if(proseIncreased){
-      clearTimer()
-      setStickyLiveFocus(undefined)
-      return
-    }
-    if(stickyLiveFocus && !focusClearTimerRef.current){
-      focusClearTimerRef.current=setTimeout(()=>{
-        focusClearTimerRef.current=undefined
-        setStickyLiveFocus(undefined)
-      },1400)
-    }
-    return clearTimer
-  },[epoch,connected,terminalSettledIdle,hasLiveActivity,hasNewPendingUser,rawLiveFocus,liveProseParts.length,stickyLiveFocus])
-  const activeLiveFocus=connected&&!terminalSettledIdle&&hasLiveActivity&&!hasNewPendingUser?(rawLiveFocus||stickyLiveFocus):undefined
   // 外部忙碌冲突时的只读旁观模式：持续只读拉取进度，并在对端空闲后自动接管
   const isBusyExternalSpectator=Boolean(
     !connected &&
@@ -1512,7 +1433,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
           name:ev.name||'工具',
           tag:badge.tag,
           color:badge.color,
-          summary:(ev.text||ev.path||ev.name||'执行中').replace(/\s+/g,' ').trim(),
+          summary:(ev.description||ev.text||ev.path||ev.name||'执行中').replace(/\s+/g,' ').trim(),
           ...(detail?{detail}:{}),
           running:!res,
           failed:Boolean(res?.failed),
@@ -1539,9 +1460,11 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     const firstActiveAgent=activeAgents[0]
     const isApproval=activity?.kind==='approval'&&!hasDockedPrompt
     const activeToolName=runningStep?.name || activity?.tool || activeToolFromPreview?.name || (activeSubagentCount>0&&!runningStep?'Agent':activeBackgroundShellCount>0&&!runningStep?'Bash':liveThinking?'thinking':undefined)
-    const cleanStatusLabel=parsedLiveStatus.label || terminalRuntimeStatus.label
+    const cleanStatusLabel=progressSummary || parsedLiveStatus.label || terminalRuntimeStatus.label
     const activeSummary=isApproval
       ?'Claude 正在等待工具授权'
+      :terminalRuntime?.waitingAgentCount
+      ?'正在等待 '+terminalRuntime.waitingAgentCount+' 个后台子智能体完成'
       :runningStep
         ?runningStep.summary
         :cleanStatusLabel
@@ -1554,9 +1477,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
                 ?`${activeSubagentCount>1?`${activeSubagentCount} 个子智能体`:'子智能体'}${firstActiveAgent?.name?` · ${firstActiveAgent.name}`:' 运行中'}`
                 :activeBackgroundShellCount>0
                   ?`${activeBackgroundShellCount>1?`${activeBackgroundShellCount} 个后台终端`:'后台终端'}${backgroundShellLabel?` · ${backgroundShellLabel}`:' 运行中'}`
-                  :terminalRuntime?.backgroundRunning
-                    ?'后台任务 / 子智能体运行中…'
-                    :'Claude 正在思考 / 处理中…'
+                  :backgroundLabel||'Claude 正在思考 / 处理中…'
     const activeKey=`${runningStep?.id||activity?.kind||''}|${activeToolName||''}|${activeSummary}`
     const firstShellStart=effectiveActiveBackgroundShells[0]?.startedAt
     const activeStartedAt=runningStep?.startedAt || (effectiveActiveSubagentCount>0&&!runningStep?activeSubagentInfo.earliest:activeBackgroundShellCount>0&&!runningStep&&firstShellStart?firstShellStart:latestTurnStartTs)
@@ -1577,7 +1498,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       subagentLabel:firstActiveAgent?.name,
       isApproval,
     }
-  },[connected,liveStatus,parsedLiveStatus,terminalRuntimeStatus,terminalRuntime?.backgroundRunning,terminalSettledIdle,terminalAuthoritativeBusy,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,activeBackgroundShells,activeBackgroundShellCount,backgroundShellLabel,terminalBusy,lastDisplayTurn,displayTurns.length,results,effectiveLiveParts,agents,hasDockedPrompt,liveThinking,latestTurnStartTs,hasLiveActivity,optimisticMessages.length,terminalPromptBubble])
+  },[connected,liveStatus,parsedLiveStatus,terminalRuntimeStatus,backgroundLabel,terminalRuntime?.waitingAgentCount,terminalSettledIdle,terminalAuthoritativeBusy,liveBusyFallback,activity,activeSubagentCount,activeSubagentInfo.earliest,activeBackgroundShells,activeBackgroundShellCount,backgroundShellLabel,terminalBusy,lastDisplayTurn,displayTurns.length,results,effectiveLiveParts,agents,hasDockedPrompt,progressSummary,liveThinking,latestTurnStartTs,hasLiveActivity,optimisticMessages.length,terminalPromptBubble])
   const externalSpectatorBusy=Boolean(
     pane.remoteStatus?.phase==='paused' &&
     pane.remoteStatus.blockKind==='unmapped' &&
@@ -1779,7 +1700,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     })
   },[])
   const hasWorkTurns=useMemo(
-    ()=>turns.some(t=>t.some(e=>e.kind==='thinking'||e.kind==='start')),
+    ()=>turns.some(t=>t.some(e=>e.kind==='thinking'||e.kind==='start'||e.kind==='monitor')),
     [turns],
   )
   const showLiveWorkBar=Boolean(liveWorkModel&&!(liveWorkModel.isApproval&&hasDockedPrompt))
@@ -1795,7 +1716,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     activeBackgroundShellCount,
   })
   const lastTurnHandledByBar=showLiveWorkBar&&lastTurnActive&&!hasNewPendingUser
-  const activeTurnHasClaudeHeader=lastTurnActive&&!hasNewPendingUser&&displayTurns[lastTurnIdx].turn.some(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start')
+  const activeTurnHasClaudeHeader=lastTurnActive&&!hasNewPendingUser&&displayTurns[lastTurnIdx].turn.some(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start'||e.kind==='monitor')
   // 子会话切换、未读状态和预览操作无需重新构建主会话历史。
   const renderedTurns=useMemo(()=>displayTurns.map((item,index)=>{
     const {turn,head:prompt,ended,endTime,endDurationMs,finalPhaseStartId}=item
@@ -1834,7 +1755,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   }
   const filesVisible=projectFilesVisible||!!preview
   const hasAgents=agents.size>0
-  const hasAgentRail=hasAgents||hasEarlier
+  const hasAgentRail=hasAgents||hasEarlier||!!backgroundLabel
   const useAgentDrawer=narrow
   const railVisible=hasAgentRail&&!filesVisible&&drawer
   const drawerVisible=useAgentDrawer&&railVisible
@@ -1847,15 +1768,17 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     select(key);if(narrow)setDrawer(false)
   },[narrow])
   const rail=hasAgentRail&&<ConversationAgents agents={agents} selected={currentAgent} choose={choose} close={()=>setDrawer(false)}
+    backgroundLabel={backgroundLabel}
     narrow={useAgentDrawer} connected={connected} expanded={agentHistoryExpanded} setExpanded={setAgentHistoryExpanded}
     earlier={hasEarlier?()=>void requestEarlier():undefined} loadingEarlier={loadingOlder||searchingEarlier}/>
   return <div className="claude-conversation" ref={reader}><section className="chat-thread" hidden={!!currentAgent}>
     <header className="chat-thread-bar" title="双击跳转到已加载的最早消息（不自动加载更多）" onDoubleClick={e=>{if((e.target as HTMLElement).closest('button'))return;scrollToEarliestLoaded()}}>
       <div className="chat-thread-meta">
         <div className="chat-tag"><i data-online={connected}/><span>{connected?'Claude Code':pane.remoteStatus?.phase==='paused'||pane.remoteStatus?.phase==='waiting'?'Claude Code 离线':pane.remoteStatus?.creating||pane.freshLaunch?'正在新建 Claude Code':'正在连接 Claude Code'}</span></div>
+        {backgroundLabel&&<span className="chat-background" role="status" title={backgroundLabel}>{backgroundLabel}</span>}
       </div>
       <div className="chat-search">
-        {!filesVisible&&hasAgentRail&&<button type="button" className="chat-tool-icon chat-agent-toggle" aria-expanded={railVisible} aria-pressed={railVisible} aria-label={railVisible?'收起子智能体':'查看子智能体'} title={(railVisible?'收起子智能体':'查看子智能体')+(activeSubagentCount>0?`（运行中 ${activeSubagentCount} / 共 ${agents.size}）`:agents.size>0?`（${agents.size}）`:'')} data-active={connected&&activeSubagentCount>0?'true':undefined} onClick={()=>setDrawer(v=>!v)}><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="10" cy="4.2" r="2.1"/><circle cx="3.8" cy="15.5" r="2"/><circle cx="10" cy="15.5" r="2"/><circle cx="16.2" cy="15.5" r="2"/><path d="M10 6.3v7.2"/><path d="M3.8 13.5v-1.3a2.2 2.2 0 0 1 2.2-2.2h8a2.2 2.2 0 0 1 2.2 2.2v1.3"/></svg>{connected&&activeSubagentCount>0&&<i className="chat-agent-dot" aria-hidden="true"/>}</button>}
+        {!filesVisible&&hasAgentRail&&<button type="button" className="chat-tool-icon chat-agent-toggle" aria-expanded={railVisible} aria-pressed={railVisible} aria-label={railVisible?'收起子智能体':'查看子智能体'} title={(railVisible?'收起子智能体':'查看子智能体')+(backgroundLabel?'（'+backgroundLabel+'）':agents.size>0?'（'+agents.size+'）':'')} data-active={backgroundLabel?'true':undefined} onClick={()=>setDrawer(v=>!v)}><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="10" cy="4.2" r="2.1"/><circle cx="3.8" cy="15.5" r="2"/><circle cx="10" cy="15.5" r="2"/><circle cx="16.2" cy="15.5" r="2"/><path d="M10 6.3v7.2"/><path d="M3.8 13.5v-1.3a2.2 2.2 0 0 1 2.2-2.2h8a2.2 2.2 0 0 1 2.2 2.2v1.3"/></svg>{backgroundLabel&&<i className="chat-agent-dot" aria-hidden="true"/>}</button>}
         {hasWorkTurns&&<button type="button" className="chat-tool-icon" aria-pressed={allWorkExpanded} aria-label={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} title={allWorkExpanded?'收起全部工作细节':'展开全部工作细节'} onClick={toggleAllWorkDetails}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{allWorkExpanded?<><path d="m6 8 4-3.5L14 8"/><path d="m6 15.5 4-3.5 4 3.5"/></>:<><path d="m6 7 4 3.5L14 7"/><path d="m6 13.5 4 3.5 4-3.5"/></>}</svg></button>}
         <button type="button" className="chat-tool-icon" disabled={!connected} aria-label="刷新会话记录" title="刷新会话记录" onClick={()=>{if(pane.ptyId!=null)void window.ttmux?.remote?.detachPeers?.(pane.ptyId);refresh()}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.2"/><path d="M16.5 3.8v3.6h-3.6"/></svg></button>
         <button type="button" className="chat-tool-icon" aria-pressed={searchOpen} aria-label="查找会话内容" title="查找会话内容" onClick={()=>{setSearchOpen(!searchOpen);changeQuery('')}}><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.5 12.5 4.2 4.2"/></svg></button>
@@ -1881,29 +1804,24 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
     {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
-    {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!activeLiveFocus&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
+    {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
     {optimisticMessages.map(item=><section className="chat-turn" key={'opt-'+item.id}>
       <article className="chat-message user" data-pending-message={item.id}>{linkedText(item.text)}</article>
       {item.state==='offline-waiting'&&<div className="chat-pending-meta" role="status">正在后台连接并自动发送…</div>}
-      {item.state==='uncertain'&&<div className="chat-pending-meta" role="status">送达待确认</div>}
     </section>)}
     {terminalPromptBubble&&<section className="chat-turn" key="terminal-optimistic-prompt">
       <article className="chat-message user" data-terminal-optimistic="true">{linkedText(terminalPromptBubble)}</article>
     </section>}
     {liveBody&&<section className="chat-turn chat-live-preview" data-continuation={activeTurnHasClaudeHeader?'true':undefined} aria-label="Claude 实时正文">
       {!activeTurnHasClaudeHeader&&<div className="chat-author"><ClaudeMark/>Claude</div>}
-      {liveThinking&&<ConversationThinking text={liveThinking} streaming/>}
       {liveProseParts.map((part,i)=>{
         const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)
-        return <article key={i} className="chat-message assistant chat-md" data-preview-kind="assistant">
-          <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+i} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
+        return <article key={livePreview?.stream?.id??i} className="chat-message assistant chat-md" data-preview-kind="assistant">
+          <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+(livePreview?.stream?.id??i)} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
         </article>
       })}
     </section>}
-    {activeLiveFocus&&<div className="chat-live-focus-bar" role="status" aria-live="polite" title={activeLiveFocus}>
-      <span className="chat-live-focus-text">{activeLiveFocus}</span>
-    </div>}
     {showLiveWorkBar&&liveWorkModel&&<LiveWorkBar
       steps={liveWorkModel.steps}
       activeAgents={liveWorkModel.activeAgents}

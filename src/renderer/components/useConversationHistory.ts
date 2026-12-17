@@ -6,6 +6,7 @@ import {pollConversation,type ConversationActivity,type ConversationBinding} fro
 interface Scope {id:number;refresh:()=>void;loading:boolean}
 
 interface StoredTimeline {
+  monitorEvents?: boolean
   key: string
   identity: string
   offset: number
@@ -75,6 +76,12 @@ function compactRecordForStorage(ev: ConversationEvent): ConversationEvent {
   return ev
 }
 
+// 旧缓存没有保存通知来源。只让受影响的会话回读原始记录，避免按文本猜测用户身份。
+export function needsMonitorRefresh(cache: Pick<StoredTimeline, 'monitorEvents' | 'records'>): boolean {
+  return !cache.monitorEvents && cache.records.some(e =>
+    e.kind === 'user' && !e.history && e.text.trimStart().startsWith('<task-notification>') && e.text.includes('<event>'))
+}
+
 function readCachedTimelineSync(key: string, nextEpoch: number): ConversationTimeline | undefined {
   const mem = memoryCache.get(key)
   if (mem && mem.records.length > 0 && mem.identity) {
@@ -88,6 +95,7 @@ function readCachedTimelineSync(key: string, nextEpoch: number): ConversationTim
     if (!raw) return undefined
     const parsed = JSON.parse(raw) as StoredTimeline
     if (!parsed || !parsed.identity || !Array.isArray(parsed.records) || !parsed.records.length) return undefined
+    if (needsMonitorRefresh(parsed)) return undefined
     const restored: ConversationTimeline = {
       identity: parsed.identity,
       offset: typeof parsed.offset === 'number' ? parsed.offset : 0,
@@ -114,7 +122,7 @@ async function readCachedTimelineAsync(key: string, nextEpoch: number): Promise<
       const req = tx.objectStore(IDB_STORE).get(key)
       req.onsuccess = () => {
         const parsed = req.result as StoredTimeline | undefined
-        if (!parsed || !parsed.identity || !Array.isArray(parsed.records) || !parsed.records.length) {
+        if (!parsed || !parsed.identity || !Array.isArray(parsed.records) || !parsed.records.length || needsMonitorRefresh(parsed)) {
           resolve(undefined)
           return
         }
@@ -138,7 +146,7 @@ async function readCachedTimelineAsync(key: string, nextEpoch: number): Promise<
   })
 }
 
-async function writeCachedTimelineIdb(payload: StoredTimeline): Promise<void> {
+async function writeCachedTimelineIdb(payload: StoredTimeline, large: boolean): Promise<void> {
   const db = await openCacheDb()
   if (!db) return
   await new Promise<void>((resolve) => {
@@ -157,7 +165,19 @@ async function writeCachedTimelineIdb(payload: StoredTimeline): Promise<void> {
           }
         }
       }
-      tx.oncomplete = () => resolve()
+      tx.oncomplete = () => {
+        // 大会话的终态已写入 IndexedDB，避免下次启动优先命中旧的运行快照。
+        if (large) {
+          try {
+            const slot = cacheSlotKey(payload.key)
+            const raw = localStorage.getItem(slot)
+            const old: StoredTimeline | null = raw && JSON.parse(raw)
+            if (old?.key === payload.key && old.savedAt < payload.savedAt &&
+                collectKnownAgentHints(old.records).some(h => h.active && !h.shell)) localStorage.removeItem(slot)
+          } catch { /* best-effort cache */ }
+        }
+        resolve()
+      }
       tx.onerror = () => resolve()
     } catch {
       resolve()
@@ -176,6 +196,7 @@ function writeCachedTimeline(key: string, timeline: ConversationTimeline): void 
   }
   const compactRecords = timeline.records.map(compactRecordForStorage)
   const payload: StoredTimeline = {
+    monitorEvents: true,
     key,
     identity: timeline.identity,
     offset: timeline.offset,
@@ -191,7 +212,7 @@ function writeCachedTimeline(key: string, timeline: ConversationTimeline): void 
     return
   }
   if (serialized.length <= MAX_IDB_CHARS) {
-    void writeCachedTimelineIdb(payload)
+    void writeCachedTimelineIdb(payload, serialized.length > MAX_STORED_CHARS)
   }
   if (typeof localStorage === 'undefined' || serialized.length > MAX_STORED_CHARS) return
   try {

@@ -1,6 +1,7 @@
 ﻿import React, {useCallback, useEffect, useLayoutEffect, useRef, useState} from 'react'
 import type {BrowserRequest, BrowserTarget} from './BrowserActions'
 import Icon from './WorkbenchIcon'
+import {isClaudeSignIn} from '../../shared/claudeAuth'
 
 type HtmlTarget = Extract<BrowserTarget, {kind:'html'}>
 interface BrowserTab {
@@ -176,6 +177,11 @@ export default function BrowserPane({url:initialUrl,requests,onConsumed}:Props){
       : text.includes('.') && !/\s/.test(text) ? webUrl(`https://${text}`)
       : `https://www.bing.com/search?q=${encodeURIComponent(text)}`)
     if(!url){address.current?.setCustomValidity('请输入 HTTP(S) 网页地址；本地 HTML 请从文件面板打开。');address.current?.reportValidity();return}
+    if(isClaudeSignIn(new URL(url))){
+      setInputUrl(active.url)
+      void window.ttmux.url.openExternal(url)
+      return
+    }
     if(active.src===url){try{void guests.get(active.id)?.loadURL(url).catch(()=>{})}catch{}}
     update(active.id,{src:url,url,error:undefined});setInputUrl(url)
   }

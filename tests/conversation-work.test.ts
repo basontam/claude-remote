@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { ConversationEvent as Event } from '../src/shared/conversation'
 import ConversationTurn from '../src/renderer/components/ConversationTurn'
+import { needsMonitorRefresh } from '../src/renderer/components/useConversationHistory'
 import { deliveryMessage } from '../src/renderer/components/fileReference'
 import {
   blocksContainEvent,
@@ -173,6 +174,43 @@ describe('ConversationTurn 折叠渲染行为', () => {
     openTerminal: vi.fn(),
     nodes: new Map<string, HTMLElement>(),
   }
+
+  it('只重读可能把监控回调当成用户的旧缓存', () => {
+    const raw = ev('m', 'user', {text:'<task-notification><event>进度</event></task-notification>'})
+    expect(needsMonitorRefresh({records:[raw]})).toBe(true)
+    expect(needsMonitorRefresh({records:[raw],monitorEvents:true})).toBe(false)
+    expect(needsMonitorRefresh({records:[{...raw,history:'user_message'}]})).toBe(false)
+    expect(needsMonitorRefresh({records:[ev('a','assistant',{text:raw.text})]})).toBe(false)
+  })
+
+  it('监控回调留在同一轮执行过程中，搜索可展开，晚到回调不隐藏最终答复', () => {
+    const user = ev('u', 'user', {text:'开始检查'})
+    const monitor = ev('m', 'monitor', {description:'检查进度', text:'核对完成\n差异 0'})
+    const reply = ev('a', 'assistant', {text:'最终答复'})
+    const late = {...monitor, id:'late', text:'文件写入完成'}
+    const grouped = groupConversationRecords([user, monitor, reply, ev('e','end'), late])
+    expect(grouped.turns).toEqual([[user, monitor, reply, late]])
+    const render = (extra:Partial<React.ComponentProps<typeof ConversationTurn>>) =>
+      renderToStaticMarkup(createElement(ConversationTurn, {
+        ...baseProps, turn:grouped.turns[0], completed:true, autoCollapse:true, ...extra,
+      }))
+    const closed = render({})
+    expect(closed).toContain('data-open="false"')
+    expect(closed).toContain('最终答复')
+    expect(closed).not.toContain('核对完成')
+    expect(closed).not.toContain('文件写入完成')
+    expect(closed.match(/chat-message user/g)).toHaveLength(1)
+    const open = render({activeMatch:'late'})
+    expect(open).toContain('检查进度')
+    expect(open).toContain('核对完成\n差异 0')
+    expect(open).toContain('文件写入完成')
+    expect(open).toContain('最终答复')
+    for (const liveHandledByBar of [true,false]) {
+      const live = render({turn:[user,monitor],completed:false,liveHandledByBar})
+      expect(live).toContain('data-open="false"')
+      expect(live).not.toContain('核对完成')
+    }
+  })
 
   it('已完成轮次默认折叠过程细节并保留最终结论', () => {
     const html = renderToStaticMarkup(createElement(ConversationTurn, {

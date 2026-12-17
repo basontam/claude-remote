@@ -1,8 +1,9 @@
-import type { ConversationEvent } from '../shared/conversation'
+import { agentNoticeKey, type ConversationEvent } from '../shared/conversation'
 
 export interface AgentHistory {
   agents: Map<string, string>
   agentStartedAt?: Map<string, number>
+  noticeOwners?: Map<string, string>
   pendingAgentNotices: Map<string, ConversationEvent>
   pendingAgentUpdates: Map<string, ConversationEvent>
   agentStops: Set<string>
@@ -65,26 +66,26 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
     if (agent?.childId && agent.record !== 'notice' && agents.get(agent.key) === '') agents.set(agent.key, agent.childId)
   }
 
-  const byChild = new Map<string, string | null>()
-  if (deferred.length || pendingAgentNotices.size || events.some(e => e.agent?.record === 'notice' || e.stoppedAgentTask)) {
-    for (const [key, child] of agents) {
-      if (child) byChild.set(child, byChild.has(child) ? null : key)
-    }
-  }
+  const owners = state.noticeOwners ??= new Map<string, string>()
   function resolveNotice(event: ConversationEvent) {
     const agent = event.agent!
-    const linked = agent.taskId ? byChild.get(agent.taskId) : undefined
-    // 工具 ID 优先。缺失或是继续该子会话的其他工具时，要求子任务在当前父会话中有唯一归属。
-    const key = agents.has(agent.key) ? (!linked || linked === agent.key ? agent.key : undefined) : linked
-    // 续跑会复用 childId。旧通知可能先于新的 spawn 到达，不能结束后一次运行。
-    if (key && Date.parse(event.time) < (startedAt.get(key) ?? -Infinity)) return undefined
-    return key ? { ...event, agent: { ...agent, key } } : undefined
+    // 同一通知从队列进入主记录时可能已经开始下一次续跑，沿用首次归属。
+    const key = owners.get(event.id) ?? agentNoticeKey(event, agents, startedAt)
+    if (!key) return
+    owners.set(event.id, key)
+    return { ...event, agent: { ...agent, key } }
   }
 
   const output: ConversationEvent[] = []
   function appendNotice(event: ConversationEvent) {
+    const previous = pendingAgentNotices.get(event.id)
+    if (previous && previous.agent?.key === event.agent?.key && previous.time < event.time) event = previous
     const linked = resolveNotice(event)
-    if (linked) { output.push(linked); return }
+    if (linked) {
+      pendingAgentNotices.delete(event.id)
+      output.push(linked)
+      return
+    }
     const { key, taskId, phase, activity } = event.agent!
     // 后台 Bash shell 的 <task-notification> 不属于 Agent spawn，不得被吞进 pendingAgentNotices，
     // 须转为独立 shell-notice 透传到渲染层，避免已结束的后台终端在会话模式永久卡在运行态。
@@ -109,10 +110,8 @@ export function linkAgentPage(state: AgentHistory, events: ConversationEvent[]):
       return
     }
     if ((taskId || key) && !agents.has(key)) {
-      // 前翻晚到的旧通知不能替掉已读到的同状态新通知。
-      const slot = JSON.stringify([key, taskId, phase])
-      const previous = pendingAgentNotices.get(slot)
-      if (!previous || event.time >= previous.time) pendingAgentNotices.set(slot, event)
+      // 多次续跑可能都没有工具 ID，分别保留每条通知的首次时间。
+      pendingAgentNotices.set(event.id, event)
       if (pendingAgentNotices.size > 256) pendingAgentNotices.delete(pendingAgentNotices.keys().next().value!)
     }
   }

@@ -22,7 +22,7 @@ import {
 import {copiedRemoteReference} from './fileReference'
 import {windowsClipboardPath} from '../utils/windowsClipboardPath'
 import {steerSequenceForHint,type LocalTerminalInput,type ScreenMode,type TerminalRuntimeState} from '../utils/sessionFooter'
-import type {ConversationOutbox} from './ConversationOutbox'
+import {terminalDraftOwner,type ConversationOutbox} from './ConversationOutbox'
 
 export type TerminalPaste={source:'clipboard';nativeKey?:boolean}|{source:'files';paths:string[]}|{source:'reference';host:string;path:string}|{source:'text';text:string}
 interface Props {outbox:ConversationOutbox;inputRef:React.RefObject<HTMLTextAreaElement>; raw?:boolean; pasteHandler:React.MutableRefObject<((item:TerminalPaste)=>void)|null>;pasteTerminal:(text:string)=>void;readLocalInput?:()=>LocalTerminalInput|undefined;readTerminalLines?:()=>string[];onExtendedKeys?:(enabled:boolean)=>void;onControlBusy?:(busy:boolean)=>void;terminalPrompt?:TerminalPromptView;terminalRuntime?:TerminalRuntimeState;approvals?:RemoteApprovalItem[];onRespondApproval?:(requestId:string,action:ApprovalAction,reason?:string)=>Promise<string|undefined>;pty:number|null; connected:boolean; remote?:RemoteBinding; status?:RemoteStatus; visible:boolean; openTerminal:()=>void; paneId:number; send:(s:string)=>void; screenMode?:ScreenMode}
@@ -246,9 +246,12 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   useEffect(()=>{
     setSlowHead(undefined)
     if(!head||!['waiting','received','awaiting'].includes(head.state))return
-    const timer=setTimeout(()=>setSlowHead(head.id),head.state==='awaiting'?15000:6500)
+    const timer=setTimeout(()=>{
+      if(head.state==='awaiting')outbox.unconfirmed(head.id)
+      else setSlowHead(head.id)
+    },head.state==='awaiting'?15000:6500)
     return ()=>clearTimeout(timer)
-  },[head?.id,head?.state])
+  },[outbox,head?.id,head?.state])
   useEffect(()=>{
     if(connected){
       if(target?.identity)outbox.reconcileReconnect(target.identity)
@@ -706,6 +709,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     control.pending || control.hasPendingIntents || !!control.menu || control.phase==='menu' ||
     ((popup==='model'||popup==='effort') && /^\/(?:model|effort)(?:\s|$)/.test(rawDraftText))
   const terminalDraft=managed && connected && control.localInput?.draftText && !suppressTransientControlDraft ? control.localInput : undefined
+  const draftOwner=terminalDraftOwner(outgoing.items,target?.identity,terminalDraft?.draftText)
   const hasComposerContent=Boolean(draft.trim()||attachments.length||selectedSkills.length)
   const ghostSuggestion=managed && connected && !raw && !hasComposerContent &&
     control.localInput?.suggestionText && !['approval','menu'].includes(control.phase)
@@ -726,7 +730,6 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
   const visibleOutboxItems=outgoing.items.filter(item=>{
     if(item.state==='waiting' && item.queued)return true
     if(item.state==='offline-waiting' || item.state==='editing' || item.state==='refused' || item.state==='uncertain')return true
-    if(item===head && item.state==='awaiting' && slowHead===item.id)return true
     return false
   })
   return <div ref={wrap} className="compose-wrap" hidden={raw} data-status-anchor={visible&&!raw} data-session={remote?.claudeSessionId} data-pty={pty}>
@@ -793,7 +796,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
         }}>{exitsSession(pendingGuard.command)?'确认退出远端会话':'确认发送并去终端'}</button></span>
       </div>
     </div>}
-    {!raw && terminalDraft?.draftText && <div className="terminal-draft-banner" role="status">
+    {!raw && !draftOwner && terminalDraft?.draftText && <div className="terminal-draft-banner" role="status">
       <span className="terminal-draft-preview" title={terminalDraft.draftText}>
         终端已有草稿：{terminalDraft.draftText.replace(/\s+/g,' ').slice(0,64)}{terminalDraft.draftText.length>64?'…':''}
       </span>
@@ -806,7 +809,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
     {managed&&(visibleOutboxItems.length>0||outgoing.receipt)&&<section className="composer-outbox" data-docked={!hasDockedPrompt&&visibleOutboxItems.length>0?'true':undefined} data-receipt-only={visibleOutboxItems.length===0?'true':undefined} aria-label="待发消息队列">
       {visibleOutboxItems.map(item=>{
         const showStatus=item.state!=='waiting'&&item.state!=='editing'
-        const statusText={waiting:'排队中','offline-waiting':'待重连',editing:'',writing:'发送中',awaiting:'待确认','native-queued':'远端排队',received:'已收到',refused:'未发送',uncertain:'待核对'}[item.state]
+        const statusText={waiting:'排队中','offline-waiting':'待重连',editing:'',writing:'发送中',awaiting:'待确认','native-queued':'远端排队',received:'已收到',refused:'未发送',uncertain:item===draftOwner?'仍在终端输入框':'待核对'}[item.state]
         const canSendNow=item.state==='waiting'&&!!target&&item.identity===target.identity&&!item.forceToken&&!forceBlocked&&!control.shared&&!busy
         return <div className="outbox-row" key={item.id} data-state={item.state}>
           <span className="outbox-grip" aria-hidden="true">
@@ -862,7 +865,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>
               </button>
             </>}
-            {(item.state==='uncertain'||item===head&&item.state==='awaiting'&&slowHead===item.id)&&<>
+            {item.state==='uncertain'&&<>
               <button type="button" className="outbox-text-btn" onClick={openTerminal}>去终端</button>
               <button type="button" className="outbox-icon-btn danger" aria-label="已核对移出队列" title="已核对，移出队列" onClick={()=>outbox.remove(item.id)}>
                 <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3.8 5.5h12.4"/><path d="M7.8 5.5V4a1 1 0 0 1 1-1h2.4a1 1 0 0 1 1 1v1.5"/><path d="M5.4 5.5l.8 10a1.5 1.5 0 0 0 1.5 1.4h4.6a1.5 1.5 0 0 0 1.5-1.4l.8-10"/><path d="M10 8.8v4.8"/></svg>

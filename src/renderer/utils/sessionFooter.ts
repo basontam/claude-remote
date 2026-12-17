@@ -227,6 +227,17 @@ function promptFrameReader(term: Pick<Terminal,'buffer'|'rows'|'cols'>) {
   return {row,match}
 }
 
+// CLI 等待子智能体时这一行可能没有省略号，粘贴后也可能不再显示 Esc 提示。
+function waitingAgentsAbove(row:(y:number)=>string,top:number){
+  for(let i=top-1;i>=Math.max(0,top-3);i--){
+    const line=row(i).trim()
+    if(!line)continue
+    const match=/^[✻✽✢✶✳∗·∴*]\s+Waiting for ([1-9]\d*) background agents? to finish(?:…|\.\.\.)?$/i.exec(line)
+    return match?Number(match[1]):0
+  }
+  return 0
+}
+
 // tmux 重画时，外层终端光标可能停在状态栏最右列。只采纳同屏输入框下的原生状态栏。
 export function sessionFooter(term:Pick<Terminal,'buffer'|'rows'|'cols'>):SessionFooter|undefined {
   const buf=term.buffer.active
@@ -283,7 +294,7 @@ export function sessionFooter(term:Pick<Terminal,'buffer'|'rows'|'cols'>):Sessio
   }
   if(approval)result.phase='approval'
   else if(menu)result.phase='menu'
-  else if(interrupt)result.phase='busy'
+  else if(interrupt||waitingAgentsAbove(row,y-1))result.phase='busy'
   else if(dimSuggestion && (shortcuts || seenModes.size===1 || statusRows===1))result.phase='idle'
   if(seenModes.size===1)result.mode=seenModes.values().next().value
   if(statusRows>1){delete result.model;delete result.percent}
@@ -520,7 +531,7 @@ export function readTerminalInputState(term: Pick<Terminal, 'buffer' | 'rows' | 
   let phase: LocalTerminalInput['phase']
   if (approval) phase = 'approval'
   else if (menu) phase = 'menu'
-  else if (interrupt || sendNowHint) phase = 'busy'
+  else if (interrupt || sendNowHint || waitingAgentsAbove(row,top)) phase = 'busy'
   else if (emptyPrompt && ((!dimSuggestion && !namedTop) || hasFooterEvidence)) phase = 'idle'
   else if (namedTop && emptyPrompt && !hasFooterEvidence) phase = 'unknown'
   else phase = 'draft'
@@ -584,16 +595,26 @@ export interface TerminalRuntimeState {
   screenBusy: boolean
   backgroundRunning: boolean
   backgroundAgentCount?: number
+  backgroundTaskCount?: number
+  waitingAgentCount?: number
   backgroundShellCount?: number
   backgroundShellLabel?: string
   backgroundOverlay?: BackgroundTaskOverlay
   statusText?: string
 }
 
+export function backgroundWorkLabel(agents:number,shells:number,runtime?:TerminalRuntimeState){
+  const parts=[]
+  if(agents>0)parts.push(`${agents} 个子智能体`)
+  if(shells>0)parts.push(`${shells} 个后台终端`)
+  if(parts.length)return parts.join('、')+'运行中'
+  if(runtime?.backgroundRunning)return runtime.backgroundTaskCount?`${runtime.backgroundTaskCount} 个后台任务运行中`:'后台任务运行中'
+}
+
 const bgOverlayHintPattern = /(?:←\s*to go back|x\s+to\s+(?:stop|kill)|enter\/space\s+to\s+close|↑\/↓\s*to\s+select.*(?:x\s+to\s+(?:stop|kill)|enter\s+to\s+view))/i
 const bgShellRunningPattern = /\b(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s+(?:still\s+)?running\b|\b(\d+)\s+background\s+(?:shells?|commands?)\b|(?:^|[·,]\s*|\s{2,})(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s*(?:·|,)?\s*↓\s*to\s+(?:view|manage)\b/i
 const footerBgShellPattern = /(?:^|[·,]\s*|\s{2,})(\d+)\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)(?:\s+(?:still\s+)?running)?(?=\s*(?:$|·|,|↓|\(|to\s+(?:view|manage)))/i
-const footerBgTaskPattern = /(?:^|[·,]\s*|\s{2,})\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?|agents?|tasks?|commands?)(?=\s*(?:$|·|,|↓|\(|to\s+(?:view|manage)))|\b↓\s*to\s+(?:view|manage)\b/i
+const manageTasksHint = /↓\s*to\s+(?:view|manage)\b/i
 
 function parseBackgroundTaskOverlay(lines: string[]): BackgroundTaskOverlay | undefined {
   const nonEmpty = lines.map(l => l.trim()).filter(Boolean)
@@ -642,7 +663,8 @@ function extractBackgroundShellCount(text: string, inFooter = false): number {
 const runtimeSpinnerPattern = /^[✻✽✢✶✳∗·∴]\s+\S.*(?:…|\.\.\.)(?:\s|$)/u
 const runtimeSpinnerDetailPattern = /^\s+⎿\s+\S/u
 const runtimeStickyNoticePattern = /^\s*(?:[✘✗✖⚠]\s*(?:auto-update\b|update\b|failed\b|error\b)|new task\?\s*\/clear\b|\d+%\s+until\s+auto-compact\b|.*until\s+auto-compact\b|context\s+(?:left|low)\b|auto-compact(?:ing)?\b|compacting\s+conversation\b|auto-updat(?:e|ing)\b|update (?:available|installed)\b|press (?:ctrl-c|esc) again\b|\d+\s+(?:local\s+)?agents?\b|\d+\s+(?:(?:background|local)\s+)?(?:tasks?|agents?|shells?|bashes?|commands?)(?:\s+(?:still\s+)?running)?\b|running\s+\d+\s+(?:local\s+)?(?:agents?|shells?)\b|.*↓\s*to\s+(?:view|manage)\b)/iu
-const runtimeBgPattern = /\besc to cancel\b[^·]*\brunning\b|\b\d+\s+(?:local\s+)?agents?\b|\b\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?)\s+(?:still\s+)?running\b|\b\d+\s+background\s+(?:tasks?|agents?|shells?|commands?)\b|\brunning\s+\d+\s+(?:local\s+)?(?:agents?|shells?)\b|\bwaiting\s+for\s+\d+\s+background\b|(?:^|[·,]\s*|\s{2,})\d+\s+(?:(?:background|local)\s+)?(?:shells?|bashes?|agents?|tasks?)\s*(?:·|,)?\s*↓\s*to\s+(?:view|manage)\b/i
+const runtimeCounts = /(?:^|[·,(]\s*|\s{2,})(?:running\s+|waiting for\s+)?([1-9]\d{0,3})\s+(?:(?:local|background)\s+)?((?:sub)?agents?|tasks?|shells?|bash(?:es)?|commands?)(?:\s+(?:still\s+)?running)?(?=\s*(?:$|[·,↓()]|to (?:view|manage|finish)\b))/gi
+const runtimeDone = /^\s*[✻✽✢✶✳∗·∴*]\s+.*(?:·\s*done\s+\d|·\s*\d+ .+ still running\b)/iu
 
 /**
  * 终端实时权威状态采样器：
@@ -678,13 +700,21 @@ export function readTerminalRuntimeState(
 
   let backgroundRunning = false
   let backgroundAgentCount = inp.backgroundOverlay?.kind==='agent' && inp.backgroundOverlay.running ? 1 : 0
-  const observeAgents=(text:string)=>{
-    const match=/(?:^|[·,(]\s*|\s{2,})(?:running\s+|waiting for\s+)?(\d{1,4})\s+(?:(?:local|background)\s+)?(?:sub)?agents?(?:\s+(?:still\s+)?running)?(?=\s*(?:$|[·,↓()]|to (?:view|manage)\b))/i.exec(text.trim())
-    if(match)backgroundAgentCount=Math.max(backgroundAgentCount,Number(match[1]))
-  }
+  let backgroundTaskCount = 0
   let backgroundShellCount = 0
   let backgroundShellLabel: string | undefined
   let statusText: string | undefined
+  // 子智能体启动的命令可能只在子会话落盘。终端读数仅作用于当前画面，不补造历史任务。
+  const observeBackground=(text:string)=>{
+    for(const [,n,kind] of text.trim().matchAll(runtimeCounts)){
+      if(/agent/i.test(kind))backgroundAgentCount=Math.max(backgroundAgentCount,Number(n))
+      else if(/task/i.test(kind))backgroundTaskCount=Math.max(backgroundTaskCount,Number(n))
+      else backgroundShellCount=Math.max(backgroundShellCount,Number(n))
+    }
+    const running=/\besc to cancel\s*·?\s*([1-9]\d*)\s+running\b/i.exec(text)
+    if(running)backgroundTaskCount=Math.max(backgroundTaskCount,Number(running[1]))
+    if(/\b(?:stop background (?:agents?|tasks?)|background (?:agents?|tasks?) running)\b/i.test(text))backgroundRunning=true
+  }
 
   if (inp.backgroundOverlay) {
     if (inp.backgroundOverlay.running) backgroundRunning = true
@@ -705,18 +735,28 @@ export function readTerminalRuntimeState(
   }
 
   if (bottom >= 0) {
+    const footerRows:string[]=[]
     for (let i = bottom + 1; i < Math.min(term.rows, bottom + 12); i++) {
       const text = row(i)
       if (/^\[ttmux-/.test(text.trim())) break
-      observeAgents(text)
-      if (runtimeBgPattern.test(text) || footerBgTaskPattern.test(text)) {
-        backgroundRunning = true
-      }
+      footerRows.push(text)
+      observeBackground(text)
       const shells = extractBackgroundShellCount(text, true)
       if (shells > 0) {
         backgroundRunning = true
         backgroundShellCount = Math.max(backgroundShellCount, shells)
       }
+    }
+    const controls=footerRows.join(' ')
+    if(footerRows.length>1)observeBackground(controls)
+    if(manageTasksHint.test(controls)&&!/\b0 (?:local |background )?(?:agents?|tasks?|shells?)\b/i.test(controls))backgroundRunning=true
+  } else if (!inp.backgroundOverlay) {
+    // Ink 重画可能暂时缺少输入框。只接受紧贴底部的原生计数和管理快捷键。
+    for(let i=term.rows-1;i>=Math.max(0,term.rows-6);i--){
+      const text=row(i).trim()
+      if(!text||/^\[ttmux-/.test(text))continue
+      if(manageTasksHint.test(text)&&(/^\d+\s+/.test(text)||footerMode.test(text)))observeBackground(text)
+      break
     }
   }
 
@@ -729,10 +769,12 @@ export function readTerminalRuntimeState(
       const text = row(idx)
       if (!text.trim()) { idx--; continue }
       checked++
-      if(runtimeStickyNoticePattern.test(text)||runtimeSpinnerPattern.test(text)){
-        observeAgents(text)
-        if(runtimeBgPattern.test(text))backgroundRunning=true
+      if(/^\s*[○◔◐◕●◈◇]\s*(?:low|medium|high|xhigh|max) · \/effort\b/i.test(text)){idx--;continue}
+      if(runtimeDone.test(text)){
+        observeBackground(text)
+        break
       }
+      if(runtimeStickyNoticePattern.test(text)||runtimeSpinnerPattern.test(text))observeBackground(text)
       const shells = extractBackgroundShellCount(text)
       if (shells > 0) {
         backgroundRunning = true
@@ -758,7 +800,9 @@ export function readTerminalRuntimeState(
     }
   }
 
-  if(backgroundAgentCount>0)backgroundRunning=true
+  const waitingAgentCount = inp.phase==='busy' ? waitingAgentsAbove(row,top) : 0
+  if(waitingAgentCount)backgroundAgentCount=Math.max(backgroundAgentCount,waitingAgentCount)
+  if(backgroundAgentCount>0||backgroundTaskCount>0||backgroundShellCount>0)backgroundRunning=true
   const approval = f?.phase === 'approval' || inp.phase === 'approval'
   const screenBusy = !approval && Boolean(
     statusText ||
@@ -781,6 +825,8 @@ export function readTerminalRuntimeState(
     screenBusy,
     backgroundRunning,
     ...(backgroundAgentCount > 0 ? { backgroundAgentCount } : {}),
+    ...(backgroundTaskCount > 0 ? { backgroundTaskCount } : {}),
+    ...(waitingAgentCount ? { waitingAgentCount } : {}),
     ...(backgroundShellCount > 0 ? { backgroundShellCount } : {}),
     ...(backgroundShellLabel ? { backgroundShellLabel } : {}),
     ...(inp.backgroundOverlay ? { backgroundOverlay: inp.backgroundOverlay } : {}),

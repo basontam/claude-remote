@@ -80,6 +80,14 @@ it('同一连接的独占能力回执只领取一次，单条正文只进入标�
   expect(fixture.exec).toHaveBeenCalledTimes(count)
   expect(reason).toHaveBeenLastCalledWith('消息超过立即送出的传输上限，请使用普通排队。')
 
+  for(const [stage,expected] of [['echo','echo'],['含有正文的远端错误','transport']]){
+    fixture.exec.mockImplementationOnce(()=>response({view,exclusive:true}))
+    await read({},target,{op:'read'})
+    fixture.exec.mockImplementationOnce(()=>response({submission:'uncertain',stage}))
+    await expect(submitNativeSendNow(client,target,text,reason)).resolves.toBe('uncertain')
+    expect(reason).toHaveBeenLastCalledWith(expect.any(String),expected)
+  }
+
   fixture.exec.mockImplementationOnce(()=>response({view,exclusive:true}))
   await read({},target,{op:'read'})
   fixture.exec.mockImplementationOnce(()=>response(null,true))

@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
-import {filterDuplicateLiveAssistantParts,isTransientFocusPhrase,readTerminalPreviewScreen,reconcileTerminalPreview,splitLiveAssistantParts,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
+import {displayTerminalPreview,filterDuplicateLiveAssistantParts,readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
 import type {ConversationEvent} from '../src/shared/conversation'
 
 const esc='\x1b['
@@ -22,6 +22,99 @@ function fixture(){
 }
 
 describe('终端对话预览',()=>{
+  it('备用屏空行后的孤立续行不拼进新回复，中文在右边界自然折行时完整保留',async()=>{
+    const {term,draw}=fixture()
+    try{
+      term.resize(120,18)
+      await draw(esc+'?1049h'+content(['● 历史']))
+      const prefix='核对一下两边的口径：'
+      const stale=esc+'120C体抬高了一截。  Confirming caliber of both figures'
+      const frame=(...rows:string[])=>content(['● 历史','❯ 核对','● '+prefix,...rows,status('Working…')])
+      await draw(frame())
+      const p=await draw(frame('','')+row(4,stale))
+      const buf=term.buffer.active
+      expect(buf.getLine(4)?.isWrapped).toBe(true)
+      expect(buf.getLine(3)?.translateToString(true).trim()).toBe('')
+      expect(p?.parts).toEqual([{kind:'assistant',text:prefix}])
+      expect(p?.stream).toBeUndefined()
+      const long='核对'.repeat(35)+'保留末尾。'
+      const real=await draw(frame('','')+row(3,'● '+long))
+      expect(real?.parts).toEqual([{kind:'assistant',text:long}])
+    }finally{term.dispose()}
+  })
+
+  it('会话框提交后保留消息来源及完整多行内容，不另建终端首行气泡',async()=>{
+    for(const header of ['公司反馈：','[Pasted text #1 +2 lines]']){
+      const {term,draw,tracker}=fixture()
+      try{
+        await draw(content(['● 历史']))
+        const text='公司反馈：\n第二行'
+        const armed=tracker.arm(false,text,true)
+        const p=await draw(content(['● 历史','❯ '+header,'  第二行',status('Working…')]))
+        expect(p?.round).toBe(armed.round)
+        expect(p?.prompt).toBe(text)
+        expect(p?.fromComposer).toBe(true)
+        const next=await draw(content(['● 历史','❯ '+header,'  第二行','❯ next',status('Working…')]))
+        expect(next?.fromComposer).toBe(false)
+        expect(next?.prompt).toBe('next')
+      }finally{term.dispose()}
+    }
+  })
+
+  it('正文之前已有命令时，圆点重绘仍保留流式正文，下一命令不能继承正文',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      const frame=(line:string)=>draw(content(['● 历史','❯ test','● Bash(test)',line,status('Working…')]))
+      await frame('● 正在')
+      const p=await frame('● 正在反馈')
+      expect(p?.stream?.text).toBe('正在反馈')
+      expect((await frame(esc+'2m●'+esc+'0m 正在反馈'))?.stream).toBe(p?.stream)
+      expect((await frame('● Read(file)'))?.stream).toBeUndefined()
+    }finally{term.dispose()}
+  })
+
+  it('前台 Bash 说明在圆点变色、详情重绘、结果返回和重锚后都不进入正文',async()=>{
+    const {term,draw}=fixture()
+    const description='Decompose monthly unit totals'
+    const user=event('u','user','核算')
+    const start={...event('b','start','printf 42','Bash'),tool:'t',description}
+    const result={...event('r','result','42'),tool:'t'}
+    try{
+      await draw(content(['● Previous']))
+      for(const style of ['',esc+'2m',esc+'38;5;209m','']){
+        const preview=await draw(content(['● Previous','❯ 核算',style+'●'+esc+'0m '+description,
+          '● 正在核对。',status('Composing… (thinking with high effort)')],'esc to interrupt'))
+        expect(preview?.active).toBe(true)
+        for(const records of [[user,start],[user,start,result]]){
+          for(const after of [undefined,start]){
+            expect(reconcileTerminalPreview(preview!,records,after)).toEqual([{kind:'assistant',text:'正在核对。'}])
+          }
+        }
+      }
+      const next=await draw(content(['● Previous','❯ 核算','❯ 翻译','● '+description,status('Working…')],'esc to interrupt'))
+      expect(reconcileTerminalPreview(next!,[user,start,result],result)).toEqual([{kind:'assistant',text:description}])
+      expect(reconcileTerminalPreview(next!,[user,start,result,event('n','user','翻译')])).toEqual([{kind:'assistant',text:description}])
+    }finally{term.dispose()}
+  })
+
+  it('记录到达前，已带详情或计时的工具在重绘时不会变回正文',async()=>{
+    for(const detail of [true,false]){
+      const {term,draw}=fixture()
+      try{
+        await draw(content(['● Previous']))
+        const label='● Decompose monthly unit totals'
+        const frame=(rows:string[])=>content(['● Previous','❯ test',...rows,status('Working…')],'esc to interrupt')
+        const first=await draw(frame(detail?[label,'  ⎿  Running…']:[label+' · 1s']))
+        expect(first?.parts[0].kind).toBe('tool')
+        const redraw=await draw(frame([label]))
+        expect(redraw?.parts[0].kind).toBe('tool')
+        const next=await draw(frame(['❯ next',label]))
+        expect(next?.parts[0].kind).toBe('assistant')
+      }finally{term.dispose()}
+    }
+  })
+
   it('同一句英文进度在标记变色、变暗和重绘时保持，原生隐藏及新轮次不沿用',async()=>{
     const {term,draw}=fixture()
     try{
@@ -29,7 +122,8 @@ describe('终端对话预览',()=>{
       const phrase='Checking existing tests'
       for(const style of ['',esc+'2m',esc+'38;5;209m','']){
         const preview=await draw(content(['● Previous','❯ test',style+'●'+esc+'0m '+phrase+' · summary',status('Working…')],'esc to interrupt'))
-        expect(preview?.parts).toEqual([{kind:'assistant',text:phrase}])
+        expect(preview?.summary).toBe(phrase)
+        expect(preview?.parts).toEqual([])
       }
       const hidden=await draw(content(['● Previous','❯ test',esc+'8m● '+phrase+esc+'0m',status('Working…')],'esc to interrupt'))
       expect(hidden?.parts).toEqual([])
@@ -298,9 +392,8 @@ describe('终端对话预览',()=>{
         '● 浅色改版效果符合预期，接下来跑回归。   · summary',
         status('Working… (6s…)'),
       ],'esc to interrupt'))
-      expect(summaryPreview?.parts).toEqual([
-        {kind:'assistant',text:'浅色改版效果符合预期，接下来跑回归。'},
-      ])
+      expect(summaryPreview?.summary).toBe('浅色改版效果符合预期，接下来跑回归。')
+      expect(summaryPreview?.parts).toEqual([])
       expect(reconcileTerminalPreview(summaryPreview!,[
         u1,
         {...event('s1','assistant','浅色改版效果符合预期，接下来跑回归。'),thinkingSummary:true},
@@ -308,41 +401,42 @@ describe('终端对话预览',()=>{
     }finally{term.dispose()}
   })
 
-  it('识别瞬时英文进度短语并收敛到单行原位聚焦胶囊，不误伤正式中英文回复',()=>{
-    expect(isTransientFocusPhrase('Locating MR path and imports')).toBe(true)
-    expect(isTransientFocusPhrase('Inspecting macOS fullscreen glass bridge, CSS, and git history')).toBe(true)
-    expect(isTransientFocusPhrase('Reading src/main/index.ts and macos/Glass.swift...')).toBe(true)
-    expect(isTransientFocusPhrase('Checking existing tests…')).toBe(true)
+  it('记录晚到时，静态标题、摘要和短句不会凭颜色或语言进入正文',async()=>{
+    for(const label of ['Inspecting route imports','Decompose monthly unit totals','校验任务','短回复。','Review files · summary']){
+      const {term,draw}=fixture()
+      try{
+        await draw(content(['● 历史']))
+        const u=event('u','user','开始')
+        for(const style of ['',esc+'2m',esc+'38;5;209m','']){
+          const p=await draw(content(['● 历史','❯ 开始',style+'●'+esc+'0m '+label,status('Working…')]))
+          for(const records of [[u],[u,{...event('a','agent'),agent:{key:'1',name:label,phase:'running' as const}}],
+            [u,{...event('b','start','echo 1','Bash'),description:label}],[u,event('x','assistant',label)]]){
+            expect(displayTerminalPreview(p!,records)).toEqual([])
+          }
+        }
+      }finally{term.dispose()}
+    }
+  })
 
-    expect(isTransientFocusPhrase('Everything looks good')).toBe(false)
-    expect(isTransientFocusPhrase('Testing is complete.')).toBe(false)
-    expect(isTransientFocusPhrase('Regression passes. Merging into main.')).toBe(false)
-    expect(isTransientFocusPhrase('浅色改版效果符合预期，接下来跑回归。')).toBe(false)
-    expect(isTransientFocusPhrase('Locating MR path\nChecking next line')).toBe(false)
-    expect(isTransientFocusPhrase('Debugging')).toBe(false)
-
-    const split=splitLiveAssistantParts([
-      {kind:'assistant',text:'我先定位一下相关实现。'},
-      {kind:'assistant',text:'Locating MR path and imports'},
-      {kind:'assistant',text:'Inspecting route imports and exports'},
-    ])
-    expect(split).toEqual({
-      prose:[{kind:'assistant',text:'我先定位一下相关实现。'}],
-      focus:'Inspecting route imports and exports',
-    })
-
-    // 带实时计时后缀的任务行归入聚焦短语并剥离跳动计时，避免每秒重绘引发窗口抖动
-    expect(isTransientFocusPhrase('Inventory shared temp directory · 14s')).toBe(true)
-    expect(isTransientFocusPhrase('Run full regression · 1m 23s · ↓ 14.2k tokens')).toBe(true)
-    expect(isTransientFocusPhrase('Explore repo · 5 tool uses · 1.4k tokens · 23s')).toBe(true)
-    expect(isTransientFocusPhrase('本轮说明 · 3.6k tokens')).toBe(false)
-    expect(isTransientFocusPhrase('结论已确认 · 请查看文档')).toBe(false)
-    expect(splitLiveAssistantParts([
-      {kind:'assistant',text:'Inventory shared temp directory · 14s'},
-    ])).toEqual({
-      prose:[],
-      focus:'Inventory shared temp directory',
-    })
+  it('连续追加才实时显示，空帧、变色与截短不撤销，正式记录接管后不复活',async()=>{
+    const {term,draw}=fixture()
+    try{
+      await draw(content(['● 历史']))
+      const frame=(...lines:string[])=>draw(content(['● 历史','❯ test',...lines,status('Working…')]))
+      const u=event('u','user','test')
+      const start=await frame('● Checking')
+      expect(displayTerminalPreview(start!,[u])).toEqual([])
+      const grown=await frame('● Checking the figures.')
+      const answer='Checking the figures.'
+      const official=event('a','assistant',answer)
+      for(const p of [grown,await frame(),await frame(esc+'2m●'+esc+'0m '+answer),await frame('● Checking'),await frame('● '+answer)]){
+        expect(p?.stream?.id).toBe(grown?.stream?.id)
+        expect(displayTerminalPreview(p!,[u])).toEqual([{kind:'assistant',text:answer}])
+        expect(displayTerminalPreview(p!,[u,official])).toEqual([])
+      }
+      const newTurn=await frame('❯ next','● Checking the figures. Again')
+      expect(newTurn?.stream).toBeUndefined()
+    }finally{term.dispose()}
   })
 
   it('带实时计时后缀的终端任务行（如 · 14s）在中性色与呼吸帧均归为 tool，绝不漏入正文流引发闪跳',async()=>{

@@ -124,7 +124,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       :undefined
   ,[ready,managed,pane.ptyId,pane.remote?.claudeSessionId,pane.remoteStatus?.clientToken,pane.remoteStatus?.identity])
   const {approvals,respond:respondApproval}=useRemoteApprovals(approvalTarget,visible&&conversation,approvalActivity)
-  const previewInput=useRef<(text?:string)=>void>()
+  const previewInput=useRef<(text?:string,fromComposer?:boolean)=>void>()
   const previewBind=useRef<()=>void>()
   const [cursorBlink, setCursorBlink] = useState(true)
   const composerInput = useRef<HTMLTextAreaElement>(null)
@@ -162,7 +162,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
     let writing:number|undefined
     return outbox.subscribe(()=>{
       const {writer,items}=outbox.get()
-      if(writer!==undefined&&writer!==writing)previewInput.current?.(items.find(item=>item.id===writer)?.text)
+      if(writer!==undefined&&writer!==writing)previewInput.current?.(items.find(item=>item.id===writer)?.text,true)
       writing=writer
     })
   },[connection,outbox,previewTracker])
@@ -389,7 +389,9 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
           prev.phase===next.phase &&
           prev.screenBusy===next.screenBusy &&
           prev.backgroundRunning===next.backgroundRunning &&
+          prev.backgroundTaskCount===next.backgroundTaskCount &&
           prev.backgroundAgentCount===next.backgroundAgentCount &&
+          prev.waitingAgentCount===next.waitingAgentCount &&
           prev.backgroundShellCount===next.backgroundShellCount &&
           prev.backgroundShellLabel===next.backgroundShellLabel &&
           prev.backgroundOverlay?.kind===next.backgroundOverlay?.kind &&
@@ -478,7 +480,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         if(!value)return previous?.tracker===tracker?undefined:previous
         const old=previous?.tracker===tracker?previous.value:undefined
         if(old?.round===value.round&&old.active===value.active&&old.prompt===value.prompt&&old.status===value.status&&
-          old.thinking===value.thinking&&JSON.stringify(old.parts)===JSON.stringify(value.parts))return previous
+          old.thinking===value.thinking&&old.summary===value.summary&&old.stream===value.stream&&JSON.stringify(old.parts)===JSON.stringify(value.parts))return previous
         return {tracker,value}
       })
     }
@@ -507,9 +509,9 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
       if(connection&&connection===liveOutputToken&&restored)
         publishPreview(tracker,tracker.seed(readTerminalPreviewScreen(term)))
     }
-    previewInput.current=text=>{
+    previewInput.current=(text,fromComposer)=>{
       const {connection,tracker}=previewSource.current
-      if(connection)publishPreview(tracker,tracker.arm(false,text))
+      if(connection)publishPreview(tracker,tracker.arm(false,text,fromComposer))
     }
     const previewHook=window.ttmux.claude.onUpdate(states=>{
       const {connection,tracker}=previewSource.current,current=activePane.current

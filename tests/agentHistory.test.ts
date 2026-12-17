@@ -11,6 +11,29 @@ const notice = (taskId: string, phase: AgentPhase, key = '') =>
   row(taskId + ':' + phase, { agent: { key, taskId, record: 'notice', phase } })
 
 describe('父会话子任务状态关联', () => {
+  const timestamp = (minute: number) => new Date(Date.UTC(2026, 11, 14, 0, minute)).toISOString()
+  const resume = (key: string, minute: number) => row(key + ':agent', { time: timestamp(minute),
+    agent: { key, childId: 'same', record: 'spawn', phase: 'running' } })
+  const finished = (minute: number, key = '') => ({ ...notice('same', 'completed', key), id: 'done-' + minute, time: timestamp(minute) })
+
+  it('按时间分别归属先到的多条完成通知，保留最新一次未结束的后台运行', () => {
+    const capture = state()
+    expect(linkAgentPage(capture, [finished(8), finished(2), finished(5, 'foreign')])).toEqual([])
+    expect(linkAgentPage(capture, [resume('live', 10)])).toHaveLength(1)
+    const page = linkAgentPage(capture, [resume('a', 1), resume('b', 4), resume('c', 7)])
+    expect(page.filter(e => e.agent?.record === 'notice').map(e => e.agent?.key)).toEqual(['c', 'a', 'b'])
+    expect(linkAgentPage(capture, [{ ...finished(8), time: timestamp(11) }])[0].agent?.key).toBe('c')
+    expect(linkAgentPage(capture, [finished(12, 'a')])[0].agent?.key).toBe('a')
+    expect(linkAgentPage(capture, [finished(13, 'other')])[0].agent?.key).toBe('live')
+  })
+
+  it('相同启动时间、缺时间、早于运行或子任务冲突时不猜测归属', () => {
+    const capture = state()
+    linkAgentPage(capture, [resume('a', 4), resume('b', 4), spawn('c'), launch('c', 'different')])
+    expect(linkAgentPage(capture, [finished(5), finished(6, 'c'), finished(2), notice('same', 'failed')])).toEqual([])
+    expect(linkAgentPage(capture, [finished(7, 'b')])[0].agent?.key).toBe('b')
+  })
+
   it('使用同一父会话的子 ID 解析缺工具 ID 或来自续跑工具的结果', () => {
     const capture = state()
     linkAgentPage(capture, [spawn('first'), launch('first', 'child1'), spawn('second'), launch('second', 'child2')])

@@ -1,7 +1,8 @@
 // URL 检测器 — 从终端输出中识别 localhost/OAuth URL
 // 主进程通过 IPC 接收，决定是否自动打开浏览器
 
-import { ipcMain, BrowserWindow, shell } from 'electron'
+import { ipcMain, shell } from 'electron'
+import { isClaudeSignIn } from '../shared/claudeAuth'
 
 // 匹配多种常见 URL 模式
 const URL_PATTERNS = [
@@ -48,6 +49,11 @@ export function setupUrlDetectorIPC() {
     }
 
     const detected: DetectedUrl[] = []
+    // 同一段输出的 context 也可能带有登录 URL。
+    for(const url of urls){
+      const parsed=URL.parse(url)
+      if(parsed&&isClaudeSignIn(parsed))return []
+    }
     const now = Date.now()
 
     for (const url of urls) {

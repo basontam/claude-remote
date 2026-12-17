@@ -94,6 +94,21 @@ async function run() {
   check(mounts===1,'card mounted '+mounts+' times'); observer.disconnect(); expectKeys([])
   native(); await until(()=>!card(),'returned to native input'); await pause(160)
   check(sizes.length===baseline,'prompt opening/closing resized PTY '+JSON.stringify(sizes)); console.log(`PASS 3 redraws: 1 card mount, same input, draft and focus, zero writes and zero resizes (${initial.join('x')})`)
+  const border='─'.repeat(initial[0]-1)
+  const background=(hint:string)=>paint(['✻ Crunched for 1m 27s · done 10:36 PM · '+hint,border,'❯ ',border,'  ⏵⏵ bypass permissions on\x1b[3;3H'])
+  background('2 local agents still running')
+  await until(()=>query('.chat-background')?.innerText.includes('2 个子智能体运行中')&&query('.chat-live-work-bar'),'agent status without parent log')
+  await click(query('.chat-agent-toggle')!)
+  await until(()=>query('.agent-background')?.innerText.includes('2 个子智能体运行中'),'agent panel missing terminal count')
+  background('1 task still running')
+  await until(()=>query('.agent-background')?.innerText.includes('1 个后台任务运行中'),'nested task missing')
+  background('2 tasks still running')
+  await until(()=>query('.chat-background')?.innerText.includes('2 个后台任务运行中'),'changed task count missing')
+  await click(query('.chat-agent-toggle')!)
+  native()
+  await until(()=>!query('.chat-background')&&!query('.chat-live-work-bar')&&!query('.chat-agent-dot'),'finished task still shown')
+  expectKeys([])
+  console.log('PASS terminal-only background work: header, live bar and agent panel update then clear without writes')
   const pane=query('#pane')!; pane.style.height='70%'; await until(()=>sizes.at(-1)![1]<initial[1],'pane height resized rows'); const smaller=sizes.at(-1)!.slice()
   paint(frame()); await confirmed(); await click(query('.terminal-prompt-link')!); await until(()=>query('[data-native-cli=true]'),'raw mode'); await pause(120)
   pane.style.height='90%'; await until(()=>sizes.at(-1)![1]>smaller[1],'raw height resized rows'); await click(query<HTMLButtonElement>('.chat-mode button')!); await confirmed(); console.log('PASS pane and raw terminal still resize')
@@ -106,6 +121,28 @@ async function run() {
   setText(input()!,draft); await pause(35); key(input()!,'Enter'); key(input()!,'Enter'); await until(()=>!card(),'custom text submitted after echo'); expectKeys(['\x1b[B','\x1b[B',draft,'\r']); console.log('PASS custom answer echoed then submitted exactly once')
   paint(frame()); await confirmed(); let page=0; reactToKey=data=>{check(data==='\x1b[C','unexpected navigation');paint(frame(++page))}
   await click(document.querySelectorAll<HTMLButtonElement>('.terminal-prompt-tab')[3]); await confirmed(3); expectKeys(['\x1b[C','\x1b[C','\x1b[C']); console.log('PASS distant tab traversed with real intermediate screens')
+  for (const actions of [
+    ['❯ 1. Submit answers', '  2. Cancel', 'Enter to select · Tab/Arrow keys to navigate · Esc to cancel'],
+    ['❯ Submit answers', 'Enter to confirm · Esc to cancel'],
+    ['Enter to submit · Esc to cancel'],
+  ]) {
+    paint(frame(3)); await confirmed(3)
+    reactToKey=data=>{
+      check(data==='\r','unexpected last question key')
+      paint(['← ✔ Format  ✔ Style  ✔ Content  ✔ Length  \x1b[7m✔ Submit\x1b[27m →',
+        'Review your answers', '  • Length → First choice', '', ...actions])
+    }
+    await click(buttons()[0])
+    const submit=await until(()=>{
+      const b=query<HTMLButtonElement>('.terminal-prompt-footer-actions .primary')
+      return b && !b.disabled && b.textContent==='提交答案' && b
+    },'missing review submit')
+    check(card()?.innerText.includes('Length → First choice'),'missing answer summary')
+    expectKeys(['\r'])
+    reactToKey=data=>{check(data==='\r','unexpected submit key');native()}
+    await click(submit); await until(()=>!card(),'review did not close'); expectKeys(['\r'])
+  }
+  console.log('PASS last answer → review → one explicit Enter for numbered, single-action and hint-only review pages')
   reactToKey=()=>{}; paint(frame()); await confirmed()
   for(const disconnect of [false,true]) {
     paint(frame()); await confirmed(); await pause(180); const old=token

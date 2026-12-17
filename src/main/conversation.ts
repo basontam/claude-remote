@@ -21,9 +21,13 @@ function sanitizeKnownAgents(input: unknown): KnownAgentHint[] {
     seen.add(key)
     const rawChild = (item as KnownAgentHint).childId
     const childId = typeof rawChild === 'string' && VALID_AGENT_ID.test(rawChild) ? rawChild : undefined
+    const startedAt = (item as KnownAgentHint).startedAt
+    const noticeId = (item as KnownAgentHint).noticeId
     const active = (item as KnownAgentHint).active === true
     const shell = (item as KnownAgentHint).shell === true
-    out.push({ key, ...(childId ? { childId } : {}), ...(active ? { active: true } : {}), ...(shell ? { shell: true } : {}) })
+    out.push({ key, ...(childId ? { childId } : {}), ...(Number.isSafeInteger(startedAt) ? { startedAt } : {}),
+      ...(typeof noticeId === 'string' && /^agent-notice:[0-9a-f]{64}$/.test(noticeId) ? { noticeId } : {}),
+      ...(active ? { active: true } : {}), ...(shell ? { shell: true } : {}) })
     if (out.length >= 64) break
   }
   return out
@@ -192,6 +196,14 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
           }
           if(!state.agents.has(known.key))state.agents.set(known.key,known.childId??'')
           else if(known.childId&&state.agents.get(known.key)==='')state.agents.set(known.key,known.childId)
+          if(known.startedAt!==undefined){
+            const starts=state.agentStartedAt??=new Map<string,number>()
+            if(!starts.has(known.key))starts.set(known.key,known.startedAt)
+          }
+          if(known.noticeId){
+            const owners=state.noticeOwners??=new Map<string,string>()
+            if(!owners.has(known.noticeId))owners.set(known.noticeId,known.key)
+          }
           if(known.active&&!state.agentPhases.has(known.key))state.agentPhases.set(known.key,{phase:'running'})
         }
       }

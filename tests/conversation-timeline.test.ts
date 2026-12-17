@@ -177,6 +177,21 @@ it('异步乐观消息列表包含等待/离线/投递中条目，正式消息�
   expect(optimisticConversationMessages(items,arrived,'sid').map(i=>i.id)).toEqual([2])
 })
 
+it('多行消息短首行、粘贴占位符与会话框回显均不另建气泡',()=>{
+  const first='公司反馈：'
+  const text=first+'\n第二行内容'
+  const u={...event('u','user'),text}
+  const preview={prompt:first,active:true}
+  const prev=event('prev','end')
+  expect(terminalOptimisticPrompt(preview,[prev,u],prev,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt(preview,[prev,u],u,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt(preview,[u],undefined,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt(preview,[],undefined,[{id:1,text,identity:'p',state:'awaiting',after:1,queued:false}])).toBeUndefined()
+  expect(terminalOptimisticPrompt({...preview,fromComposer:true},[],undefined,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt({...preview,prompt:'[Pasted text #1 +12 lines]'},[],undefined,[])).toBeUndefined()
+  expect(terminalOptimisticPrompt(preview,[u,prev],prev,[])).toBe(first)
+})
+
 it('终端直输乐观用户气泡优先显示在 Claude 动作之前，落盘或重复短消息可精准去重',()=>{
   const prevUser={...event('u1','user'),text:'继续'}
   const prevEnd={...event('e1','end'),history:'end_turn' as const}

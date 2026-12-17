@@ -1,4 +1,4 @@
-import type {ConversationHistoryUpdate} from '../../shared/conversation'
+import type {ConversationEvent,ConversationHistoryUpdate} from '../../shared/conversation'
 
 export interface OutgoingMessage {
   id:number
@@ -17,6 +17,34 @@ export interface OutgoingMessage {
   digest?:string
   commandId?:string
   deliveryId?:string
+}
+
+// 只用于合并展示。CLI 自动折行增加的换行不属于原文，绝不据此确认送达或清空输入。
+export function terminalDraftOwner(items:readonly OutgoingMessage[],identity:string|undefined,draft?:string){
+  if(!identity||!draft)return
+  const rows=draft.split('\n')
+  return items.find(item=>{
+    if(item.identity!==identity||!['writing','awaiting','uncertain'].includes(item.state))return false
+    const text=item.text.replace(/\r\n?/g,'\n')
+    let offset=0
+    for(const [i,row] of rows.entries()){
+      // 终端在空格处软折行时，上一行的行尾分隔符可能已被裁掉。
+      if(i>0 && row && !row.startsWith(' ') && text[offset]===' ' && text.startsWith(row,offset+1))offset++
+      if(!text.startsWith(row,offset)||(!row&&text[offset]!=='\n'))return false
+      offset+=row.length
+      if(text[offset]==='\n')offset++
+    }
+    return offset===text.length
+  })
+}
+
+// 展示层与发件箱使用同一回执规则。只有正式记录能确认送达，不凭终端片段或前缀猜测。
+export function matchesReceipt(item:OutgoingMessage,user:ConversationEvent){
+  const command=user.nativeQueue
+  if(item.commandId&&command?.commandId&&item.commandId!==command.commandId)return false
+  if(item.deliveryId&&command?.deliveryId&&item.deliveryId!==command.deliveryId)return false
+  if(user.historyDigest!==undefined)return user.historyDigest===item.digest
+  return (user.historyText??user.text).replace(/\r\n?/g,'\n')===item.text.replace(/\r\n?/g,'\n')
 }
 
 // 串行写同一个终端。远端排队、实际收到用户消息、完成回合分别由不同回执确认。
@@ -150,7 +178,7 @@ export class ConversationOutbox {
   threshold(item:OutgoingMessage){return Math.max(this.lastWrite,item.queued||item.forceToken?item.after:0)}
   async prepareLongMessage(id:number,text:string){
     if(text.length<=64000)return true
-    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text.replace(/\r\n?/g,'\n')))
     if(!this.snapshot.items.some(item=>item.id===id&&item.state==='writing'))return false
     this.change(id,{digest:Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('')})
     return true
@@ -205,13 +233,10 @@ export class ConversationOutbox {
       const native=event.type==='native-queued'
       const key=JSON.stringify([update.identity,event.type,user.id])
       if(this.accepted.has(key))continue
-      const text=(user.historyText??user.text).replace(/\r\n?/g,'\n')
       const command=user.nativeQueue
       const candidates=items.filter(item=>item.cursor && item.identity===identity&&item.cursor.identity===update.identity&&
         offset>=item.cursor.offset && (item.state==='writing'||item.state==='awaiting'||item.state==='uncertain'||!native&&item.state==='native-queued') &&
-        !(item.commandId&&command?.commandId&&item.commandId!==command.commandId) &&
-        !(item.deliveryId&&command?.deliveryId&&item.deliveryId!==command.deliveryId) &&
-        (user.historyDigest?user.historyDigest===item.digest:item.text===text))
+        matchesReceipt(item,user))
       const found=candidates.find(item=>item.commandId&&item.commandId===command?.commandId||
         item.deliveryId&&item.deliveryId===command?.deliveryId)??candidates[0]
       if(!found)continue
