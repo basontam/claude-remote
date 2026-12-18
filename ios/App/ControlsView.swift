@@ -30,7 +30,6 @@ private struct ChoiceMenu {
 
 struct ControlsView: View {
     @ObservedObject var chat: ChatState
-    var resumeField: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var menu: ChoiceMenu?
     @State private var highRisk = false
@@ -48,7 +47,7 @@ struct ControlsView: View {
         return nil
     }
     private var canChange: Bool { statusReason == nil && !busy }
-    private var openField: String? { chat.snapshot.view.openMenuField }
+    private var openField: String? { chat.snapshot.settingMenu }
     private var idle: Bool { chat.snapshot.view.phase == "idle" }
     private var phaseHint: String? {
         if statusReason != nil || idle || menu != nil { return nil }
@@ -108,7 +107,7 @@ struct ControlsView: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) {
                 Button("完成") { if let menu, canChange { finish(menu, nil, closing: true) } else { dismiss() } }.disabled(busy)
             } }
-            .onAppear { if let field = resumeField { open(field,adoptOnly:true) } }
+            .onAppear { if let field = openField { open(field,adoptOnly:true) } }
             .interactiveDismissDisabled(menu != nil || busy)
             .alert("允许 Claude 完全访问？", isPresented: $highRisk) {
                 Button("启用完全访问", role: .destructive) { setMode("bypassPermissions") }

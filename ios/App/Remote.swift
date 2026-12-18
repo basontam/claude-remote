@@ -82,6 +82,14 @@ struct Snapshot: Equatable {
     var promptLines: [String] = []
     var promptStyledLines: [String] = []
     var peerRevision: String?
+    var settingMenu: String? {
+        guard approvals.isEmpty, (view.pendingApprovalCount ?? 0) == 0, view.phase == "menu",
+              let field = view.openMenuField, ["model","effort"].contains(field) else { return nil }
+        return field
+    }
+    var showsPrompt: Bool {
+        approvals.isEmpty && settingMenu == nil && (!promptLines.isEmpty || unparsedPrompt)
+    }
     var unparsedPrompt: Bool {
         approvals.isEmpty && (view.openMenuField ?? "").isEmpty && ["menu","approval"].contains(view.phase ?? "")
     }

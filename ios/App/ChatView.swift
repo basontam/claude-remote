@@ -640,7 +640,6 @@ struct ChatView: View {
     @State private var photosOpen = false
     @State private var photos: [PhotosPickerItem] = []
     @StateObject private var transfer = AttachmentTransfer()
-    @State private var resumeField: String?
     @Binding private var settings: Bool
     @Binding private var attachmentAction: String?
     @State private var stop = false
@@ -696,11 +695,7 @@ struct ChatView: View {
                             }.buttonStyle(.bordered).disabled(chat.working || !(chat.snapshot.exclusive || chat.snapshot.view.canControl == true))
                         }.padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                     }
-                    if let field = chat.snapshot.view.openMenuField, ["model","effort"].contains(field),
-                       chat.snapshot.exclusive || chat.snapshot.view.canControl == true {
-                        Button(field == "effort" ? "继续选择推理强度" : "继续选择模型") { resumeField = field; settings = true }
-                    }
-                    if (!chat.snapshot.promptLines.isEmpty || chat.snapshot.unparsedPrompt) && chat.snapshot.approvals.isEmpty {
+                    if chat.snapshot.showsPrompt {
                         PromptView(chat: chat)
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -753,7 +748,7 @@ struct ChatView: View {
             let target = normalized.flatMap { $0 as? [String:Any] }.flatMap { try? JSONDecoder().decode(FileReference.self, from: Remote.json($0)) } ?? ref
             MessageFileView(ref: target, remote: chat.remote, root: root)
         }
-        .sheet(isPresented:$settings,onDismiss:{ resumeField = nil }) { ControlsView(chat:chat,resumeField:resumeField) }
+        .sheet(isPresented:$settings) { ControlsView(chat:chat) }
         .fileImporter(isPresented:$importing, allowedContentTypes:[.item], allowsMultipleSelection:true) { reply in
             guard case .success(let urls) = reply else { return }
             chat.act { _ in try await transfer.upload(urls,chat:chat) }

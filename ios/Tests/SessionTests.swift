@@ -13,6 +13,25 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(Remote.quote("a'b"), "'a'\\''b'")
     }
 
+    func testSessionMenusStayOutOfChatWithoutHidingQuestions() {
+        var state = Snapshot()
+        state.view.phase = "menu"
+        state.promptLines = ["1. Option"]
+        for field in ["model", "effort"] {
+            state.view.openMenuField = field
+            XCTAssertEqual(state.settingMenu, field)
+            XCTAssertFalse(state.showsPrompt)
+        }
+        state.view.phase = "approval"
+        XCTAssertNil(state.settingMenu)
+        XCTAssertTrue(state.showsPrompt)
+        state.view.phase = "menu"
+        state.view.openMenuField = nil
+        XCTAssertTrue(state.showsPrompt)
+        state.promptLines = []
+        XCTAssertTrue(state.showsPrompt)
+    }
+
     func testBusyAndSharedPromptGuards() {
         var state = Snapshot()
         state.view.phase = "idle"; state.view.nativeInput = "idle"

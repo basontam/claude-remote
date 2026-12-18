@@ -1933,6 +1933,38 @@ class Batch2And3RemoteTest(unittest.TestCase):
 
 
 class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
+    def test_lowercase_native_menu_key_hints(self):
+        footer = "s to use this session only · enter to save · esc to cancel"
+        model = ["─────", "Select model", "",
+                 "❯ 1.  Default (recommended) ✔  Opus 5.5 · For complex work and everyday tasks",
+                 "  2.  Opus 5.5                 For complex work and everyday tasks",
+                 "  3.  Fable 5.2                For your toughest challenges",
+                 "  4.  Sonnet 5.5               Most efficient for simpler tasks",
+                 "  5.  Haiku 5.5                Fastest for quick answers",
+                 "  ▸   More models", "● High effort ←/→ to adjust",
+                 "↑/↓ to navigate · " + footer]
+        self.assertEqual(controls.analyze_screen(model, 0, 0)["phase"], "menu")
+        window = controls.menu_window(model, "model")
+        self.assertIsNotNone(window)
+        self.assertEqual(window["commitKey"], "s")
+        self.assertEqual(window["checked"], 0)
+        self.assertEqual(window["collapsedMoreNav"], 5)
+        ctrl = self._make_ctrl(op="read")
+        ctrl.screen = Mock(return_value=(model, controls.analyze_screen(model, 0, 0)))
+        self.assertEqual(ctrl.run()["view"]["openMenuField"], "model")
+        expanded = [*model[:3], model[3].replace("❯", " "), *model[4:8], "❯ ▸ More models", "enter to expand · esc to cancel"]
+        self.assertEqual(controls.menu_window(expanded, "model")["footerKind"], "expand")
+        self.assertIsNone(controls.menu_window(model[:-1] + [expanded[-1]], "model"))
+        self.assertIsNone(controls.menu_window(model[:-1] + ["enter to save · esc to cancel"], "model"))
+        effort = ["─────", "Effort", "         ▲", "    low  high      tab to toggle"]
+        for lines, key in [([footer], "s"), (["←/→ to adjust · s to use this session only · enter to save · esc", "to cancel"], "s"),
+                           (["enter to use this session only · esc to cancel"], "Enter")]:
+            menu = controls.menu_window(effort + lines, "effort")
+            self.assertIsNotNone(menu)
+            self.assertEqual(menu["commitKey"], key)
+            self.assertEqual(menu["checked"], 1)
+        self.assertIsNone(controls.menu_window(effort + [footer.replace("s to", "S to")], "effort"))
+
     scope = "b" * 64
 
     def setUp(self):
