@@ -190,7 +190,23 @@ const {Remote}=await load('entry/src/main/ets/services/Remote.ets',[{name:'ssh-t
   `}))
 }}])
 const connection=Object.create(Remote.prototype)
-Object.assign(connection,{owner:'mobile',token:'session',sid:'selected',identity:'current-pane',session:'tmux'})
+{
+  const client=Object.create(Remote.prototype)
+  const confirmation={model:'Sonnet',generation:'1',at:20,effort:'high',effortAt:20000}
+  Object.assign(client,{token:'A',settings:new Map()})
+  client.rpc=async(op,fields)=>{
+    if(op==='select')return {ok:true,data:{receipt:'Sonnet',snapshot:{confirmation,view:{generation:'1',model:'Sonnet',effort:'high'}}}}
+    assert.equal(fields.confirmation,client.token==='A'?confirmation:undefined)
+    return {ok:true,data:{view:{generation:'2',model:'Sonnet'}}}
+  }
+  await client.control('select',{field:'model'})
+  client.token='B'
+  await client.control('read')
+  client.token='A'
+  await client.control('read')
+  assert.equal(client.settings.size,0)
+}
+Object.assign(connection,{settings:new Map(),owner:'mobile',token:'session',sid:'selected',identity:'current-pane',session:'tmux'})
 const writes=[]
 globalThis.mobileInput=(op,args)=>writes.push([op,...args])
 let pending=true
@@ -639,10 +655,11 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
   const actions=indexEts.slice(indexEts.indexOf('  private openSetting('),indexEts.indexOf('  private async syncSavedMetadataFromCatalog('))
   const built=await build({stdin:{contents:'class Picker {'+actions+'}',loader:'ts'},write:false,target:'es2021'})
   const Picker=runInNewContext(built.outputFiles[0].text+';Picker',{...picker})
-  const calls=[]
+  const calls=[], cache=new Map()
   const page=Object.assign(new Picker(),{
+    storage:key=>'host-'+key,
     selected:'session',ready:true,screen:idle,exclusive:true,panel:'tools',
-    core:{token:'one',boundTo:s=>s==='session',async control(op,args){
+    core:{token:'one',get:k=>cache.get(k),async save(k,v){cache.set(k,v)},boundTo:s=>s==='session',async control(op,args){
       calls.push({op,...args})
       if (op==='open') return {menu:{choices:['low','high'],checked:0,revision:'rev'}}
       return {receipt:args.expectedLabel}
@@ -666,6 +683,11 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
   assert.deepEqual(calls.map(c=>c.op),['open','cancel'])
   assert.equal(calls[1].revision,'rev')
   page.openSetting('effort')
+  assert.equal(page.choiceData.menu.revision,undefined)
+  assert.equal(page.choiceData.menu.choices[1],'high')
+  page.closePanel()
+  assert.equal(calls.length,2)
+  page.openSetting('effort')
   await page.pending
   await page.menuAction(1)
   assert.equal(calls.at(-1).expectedLabel,'high')
@@ -683,6 +705,7 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
   assert.equal(calls.at(-1).op,'open')
   assert.equal(page.panel,'')
   page.screen=idle
+  cache.clear()
   const control=page.core.control
   page.core.control=async()=>{throw Error('菜单加载失败')}
   page.openSetting('effort')
@@ -698,6 +721,32 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
   await page.pending
   assert.equal(calls.at(-1).op,'cancel')
   assert.equal(page.panel,'')
+  const scope='a'.repeat(64)
+  page.screen={...idle,catalogScope:scope,model:'Opus'}
+  const options=picker.saveOptions({menu:{choices:['low','high'],revision:'old'},scope},page.screen)
+  cache.set(page.optionsKey('effort'),options)
+  assert.equal(picker.readOptions(options,'effort',{...page.screen,model:'Sonnet'}).menu,undefined)
+  assert.equal(picker.readOptions(options,'effort',{...page.screen,catalogScope:'new'}).menu,undefined)
+  assert.equal(picker.readOptions('{','effort',page.screen).menu,undefined)
+  assert.equal(picker.readOptions(options,'effort',effort).menu,undefined)
+  page.core.control=async(op,args)=>{calls.push({op,...args});return {receipt:args.label}}
+  const count=calls.length
+  page.openSetting('effort')
+  assert.equal(calls.length,count)
+  const applying=page.menuAction(1)
+  assert.equal(page.panel,'')
+  await applying
+  assert.equal(calls.length,count+1)
+  assert.equal(calls.at(-1).op,'select')
+  assert.equal(calls.at(-1).revision,undefined)
+  assert.equal(calls.at(-1).label,'high')
+  assert.equal(calls.at(-1).model,'Opus')
+  page.openSetting('effort')
+  page.core.control=async(op,args)=>{calls.push({op,...args});return {menu:{choices:['low','max'],revision:'updated'}}}
+  await page.menuAction(1)
+  assert.equal(calls.at(-1).op,'cancel')
+  assert.equal(calls.at(-1).revision,'updated')
+  assert.ok(page.issue.includes('更新'))
   assert.ok(indexEts.includes('this.questionCard(this.question)') && !indexEts.includes('继续选择模型'))
   console.log('PASS session picker, remote menu adoption, cancel, apply, high-risk confirmation and changed session')
 }

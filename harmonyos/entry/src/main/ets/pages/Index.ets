@@ -15,7 +15,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { validateMessage, normalizeSteerText, validateSteerText, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent, SteerResult } from '../services/Remote';
-import { settingTitle, settingLabel, settingMenu, settingHint, modeChoices } from '../services/SessionPicker';
+import { settingTitle, settingLabel, settingMenu, settingHint, modeChoices, readOptions, saveOptions } from '../services/SessionPicker';
 import { ProcessInstance } from '../desktop/sessionProtocol';
 import { LocalStore, LocalDbStats } from '../services/LocalStore';
 import { appLog, LogEntry } from '../services/AppLog';
@@ -1230,6 +1230,7 @@ struct Index {
   @State choiceData: ControlData = {};
   @State risk: boolean = false;
   private pickerToken: string = '';
+  @State private applyingSetting: string = '';
   @State exclusive: boolean = false;
   @State conflict?: SessionConflict = undefined;
   @State confirmConflictAction: boolean = false;
@@ -2980,12 +2981,21 @@ struct Index {
     this.risk = false;
     this.field = field;
     this.pickerToken = this.core.token;
-    this.choiceData = {};
+    this.choiceData = field === 'mode' ? {} : readOptions(this.core.get(this.optionsKey(field)),field,this.screen);
     this.switchPanel('choices');
-    if (field !== 'mode') void this.run(() => this.options(field));
+    if (field !== 'mode' && !this.choiceData.menu) void this.run(() => this.options(field));
+  }
+  private optionsKey(field: string): string {
+    const model = field === 'effort' ? this.screen.model || this.selected : '';
+    return this.storage('options-v1-' + field + '-' + model);
+  }
+  private rememberOptions(field: string, data: ControlData): void {
+    this.core.save(this.optionsKey(field),saveOptions(data,this.screen)).catch(() => {
+      appLog.warn('Control','无法保存会话选项');
+    });
   }
   private pickerConnected(): boolean {
-    if (this.panel !== 'choices') return false;
+    if (this.panel !== 'choices' && !this.applyingSetting) return false;
     if (this.core.boundTo(this.selected) && this.pickerToken === this.core.token) return true;
     this.dismiss();
     this.issue = '会话连接已变化，请重新选择。';
@@ -2998,6 +3008,7 @@ struct Index {
       if (!this.pickerConnected()) return;
       if (!data.menu?.revision || !data.menu.choices.length) throw Error('未取得有效选项，请重试。');
       this.choiceData = data;
+      this.rememberOptions(field,data);
     } catch (e) {
       if (!this.pickerConnected()) return;
       await this.refresh();
@@ -3007,8 +3018,48 @@ struct Index {
   }
   private async menuAction(i: number): Promise<void> {
     if (!this.pickerConnected()) return;
-    const data = this.choiceData; const menu = data.menu;
-    if (!menu?.revision) throw Error('远端选项已过期');
+    const data = this.choiceData;
+    const offered = data.menu;
+    if (!offered || (i >= 0 && !offered.choices[i])) throw Error('远端选项已过期');
+    if (!offered.revision && i < 0) { this.dismiss(); return; }
+    this.applyingSetting = i < 0 ? '正在关闭远端菜单…' : '正在切换至 ' + settingLabel(this.field,offered.choices[i]) + '…';
+    this.dismiss();
+    try {
+      const result = await this.submitOption(data,i);
+      if (!this.pickerConnected()) return;
+      if (i >= 0 && (!result.receipt || (this.field === 'effort' && result.receipt !== offered.choices[i]))) {
+        throw Error('切换回执不匹配');
+      }
+      await this.refresh(result.snapshot);
+    } catch (e) {
+      if (!this.pickerConnected()) return;
+      if (!offered.revision) this.rememberOptions(this.field,{});
+      await this.refresh();
+      this.issue = (e as Error).message || '选项操作未确认，请重新打开核对。';
+    } finally {
+      this.applyingSetting = '';
+    }
+  }
+  private async submitOption(data: ControlData, i: number): Promise<ControlData> {
+    const menu = data.menu;
+    if (!menu) throw Error('远端选项已过期');
+    if (!menu.revision) {
+      if (data.scope && this.screen.catalogScope === data.scope) {
+        const request: Record<string,Object> = { 'field':this.field, 'scope':data.scope, 'choices':menu.choices,
+          'label':menu.choices[i], 'includeSnapshot':true };
+        if (this.field === 'effort' && data.model) request['model'] = data.model;
+        if (menu.modelTypes) request['modelTypes'] = menu.modelTypes;
+        return this.core.control('select',request);
+      }
+      const fresh = await this.core.control('open',{'field':this.field});
+      if (!this.pickerConnected() || !fresh.menu?.revision) throw Error('未取得有效选项');
+      if (fresh.menu.choices[i] !== menu.choices[i] || fresh.menu.modelTypes?.[i] !== menu.modelTypes?.[i] ||
+          (this.field === 'effort' && fresh.model && data.model && fresh.model !== data.model)) {
+        await this.submitOption(fresh,-1);
+        throw Error('远端选项已更新，请重新选择');
+      }
+      return this.submitOption(fresh,i);
+    }
     const args: Record<string,Object> = {'field':this.field,'revision':menu.revision};
     if (i >= 0) {
       args['index'] = i; args['expectedLabel'] = menu.choices[i]; args['totalChoices'] = menu.choices.length;
@@ -3020,34 +3071,24 @@ struct Index {
     if (i >= 0 && this.field === 'model' && menu.modelTypes && typeof menu.checked === 'number' && menu.modelTypes[menu.checked]) {
       args['checkedModelType'] = menu.modelTypes[menu.checked];
     }
-    let snapshot: ControlData | undefined = undefined;
-    try {
-      args['includeSnapshot'] = i >= 0;
-      const result = await this.core.control(i >= 0 ? 'apply' : 'cancel',args);
-      if (!this.pickerConnected()) return;
-      if (i >= 0 && this.field === 'effort' && result.receipt !== menu.choices[i]) throw Error('推理强度回执不匹配');
-      snapshot = result.snapshot;
-    } catch (e) {
-      if (!this.pickerConnected()) return;
-      this.dismiss();
-      await this.refresh();
-      if (this.screen.openMenuField) this.issue = '远端选项已变化，点「＋」重新选择。';
-      else this.issue = '选项操作未确认。' + (this.ready && this.screen.phase === 'idle' ? '请重新打开选项核对。' : (e as Error).message);
-      return;
-    }
-    this.dismiss(); await this.refresh(snapshot);
+    args['includeSnapshot'] = i >= 0;
+    return this.core.control(i >= 0 ? 'apply' : 'cancel',args);
   }
   private async setMode(mode: string): Promise<void> {
     if (!this.pickerConnected()) return;
     if (mode === 'bypassPermissions' && !this.risk) { this.risk = true; return; }
     const confirmed = this.risk && mode === 'bypassPermissions';
     this.risk = false;
-    const result = await this.core.control('set-mode', {
-      'targetMode':mode, 'expectedMode':this.screen.mode || '', 'confirmedHighRisk':confirmed, 'includeSnapshot':true
-    });
-    if (!this.pickerConnected()) return;
+    this.applyingSetting = '正在切换至 ' + settingLabel('mode',mode) + '…';
     this.dismiss();
-    await this.refresh(result.snapshot);
+    try {
+      const result = await this.core.control('set-mode', {
+        'targetMode':mode, 'expectedMode':this.screen.mode || '', 'confirmedHighRisk':confirmed, 'includeSnapshot':true
+      });
+      if (this.pickerConnected()) await this.refresh(result.snapshot);
+    } finally {
+      this.applyingSetting = '';
+    }
   }
   private parentPanel(): string {
     if (this.panel === 'logs' || this.panel === 'claudeWorkspace') return this.workspaceBindReturn === 'tools' && this.panel === 'claudeWorkspace' ? 'tools' : 'settings';
@@ -3058,7 +3099,7 @@ struct Index {
   private closePanel(): void {
     if (this.panel === 'choices') {
       if (this.busy) return;
-      if (this.field === 'mode' || !this.choiceData.menu) {
+      if (this.field === 'mode' || !this.choiceData.menu?.revision) {
         this.risk = false; this.dismiss();
       } else {
         this.run(() => this.menuAction(-1));
@@ -4187,6 +4228,7 @@ struct Index {
   }
   private bottomStatusText(): string {
     if (this.issue) return this.issue;
+    if (this.applyingSetting) return this.applyingSetting;
     if (!this.live && !this.connecting && this.host.name) return '未连接';
     return '';
   }
@@ -5888,6 +5930,11 @@ struct Index {
           }.width('100%')
         }.width('100%').scrollBar(BarState.Auto)
           .constraintSize({maxHeight:Math.max(110,Math.min(420,this.effHeightVp()*0.6))})
+        if (this.field !== 'mode' && !this.choiceData.menu?.revision) {
+          Button('刷新选项').id('refreshOptions').width('100%').height(42).backgroundColor(Color.Transparent)
+            .fontColor(ACCENT_BRAND).enabled(!this.busy)
+            .onClick(() => { this.choiceData = {}; this.run(() => this.options(this.field)); })
+        }
       }
     }.id('sessionSettingSheet').width('100%').padding({left:16,right:16,top:8,bottom:18})
   }

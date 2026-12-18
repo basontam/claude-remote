@@ -1,4 +1,4 @@
-import type { Screen } from './Remote';
+import type { Screen, Menu, ControlData } from './Remote';
 
 export function settingTitle(field: string): string {
   return field === 'model' ? '选择模型' : field === 'effort' ? '思考强度' : '权限模式';
@@ -38,4 +38,38 @@ export function modeChoices(view: Screen): string[] {
   const known = view.availableModes;
   if (known && known.length) return known;
   return [view.mode === 'manual' ? 'manual' : 'default','acceptEdits','plan','auto','bypassPermissions'];
+}
+
+// 只保存展示信息，不复用终端光标、导航序号或旧菜单的 revision。
+interface SavedOptions {
+  at: number;
+  scope: string;
+  model: string;
+  choices: string[];
+  modelTypes?: string[];
+}
+
+export function saveOptions(data: ControlData, view: Screen): string {
+  const menu = data.menu;
+  if (!menu?.choices.length) return '';
+  const saved: SavedOptions = { at:Date.now(), scope:data.scope || view.catalogScope || '',
+    model:data.model || view.model || '', choices:menu.choices, modelTypes:menu.modelTypes };
+  return JSON.stringify(saved);
+}
+
+export function readOptions(raw: string, field: string, view: Screen): ControlData {
+  if (!raw || view.phase !== 'idle' || view.openMenuField) return {};
+  try {
+    const saved = JSON.parse(raw) as SavedOptions;
+    const age = Date.now() - saved.at;
+    if (!Number.isFinite(age) || age < 0 || age >= 30*86400000 ||
+        (view.catalogScope && saved.scope && saved.scope !== view.catalogScope) ||
+        (field === 'effort' && saved.model !== (view.model || '')) ||
+        !Array.isArray(saved.choices) || !saved.choices.length || saved.choices.length > 24 ||
+        !saved.choices.every((s:string) => typeof s === 'string' && !!s && s.length <= 80)) return {};
+    const current = field === 'model' ? view.model : view.effort;
+    const checked = current ? saved.choices.indexOf(current) : -1;
+    const menu: Menu = { choices:saved.choices, modelTypes:saved.modelTypes, checked:checked };
+    return { menu:menu, model:saved.model, scope:saved.scope };
+  } catch { return {}; }
 }

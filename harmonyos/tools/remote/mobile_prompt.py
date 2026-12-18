@@ -5,9 +5,16 @@ class MobileControl(Control):
             raise NativeOnly('选项菜单已经关闭')
         return super().open_menu(field, version, before_lines)
 
-    def build_read_payload(self, lines, view, sample, hook, read_started):
-        data = super().build_read_payload(lines, view, sample, hook, read_started)
+    def attach_snapshot(self, reply, lines, view, focused_effort=None):
+        if self.req.get('field') == 'effort' and reply.get('receipt') in EFFORTS:
+            view = dict(view, effort=reply['receipt'])
+        return super().attach_snapshot(reply, lines, view, focused_effort)
+
+    def build_read_payload(self, lines, view, sample, hook, read_started, focused_effort=None):
+        data = super().build_read_payload(lines, view, sample, hook, read_started, focused_effort)
         state = data['view']
+        if state.get('model') and state.get('generation'):
+            self.merge_effort(data, sample, read_started)
         if self.clients > 1 and self.peers_quiet:
             peers = sorted((peer['pid'], peer['activity']) for peer in self.peers)
             data['peerRevision'] = hashlib.sha256(json.dumps(peers).encode()).hexdigest()
@@ -28,5 +35,29 @@ class MobileControl(Control):
                 # 保留与 lines 对齐的尾部 ANSI 样式行，供 parseTabBar 精准识别高亮激活页签。
                 data['promptStyledLines'] = styled[:len(lines)][-100:]
         return data
+
+    def merge_effort(self, data, sample, now):
+        # Mobile reads run in separate processes. Only reuse proof for this generation and model.
+        state = data['view']
+        model = model_name(state['model'])
+        previous = self.confirmation()
+        same = previous and model_name(previous['model']) == model
+        since = state['modelSince']
+        level, at = state.get('effort'), state.get('effortSampledAt', 0)
+        if (same and previous.get('effort') in EFFORTS
+                and since <= previous.get('effortAt', 0) <= now * 1000 and previous['effortAt'] > at):
+            level, at = previous['effort'], previous['effortAt']
+        ts = sample_time(sample, self.req['sid'])
+        if (sample.get('sid') == self.req['sid'] and sample.get('effort') in EFFORTS
+                and isinstance(sample.get('model'), str) and model_name(sample['model']) == model
+                and type(ts) in (int, float) and since <= ts * 1000 <= now * 1000 and ts * 1000 > at):
+            level, at = sample['effort'], ts * 1000
+        if level in EFFORTS:
+            state.update(effort=level, effortSampledAt=at)
+        if same or (self.req.get('field') == 'effort' and self.req['op'] in ('select', 'apply') and level):
+            proof = dict(model=state['model'], generation=state['generation'], at=since / 1000)
+            if level in EFFORTS:
+                proof.update(effort=level, effortAt=at)
+            data['confirmation'] = proof
 
 Control = MobileControl

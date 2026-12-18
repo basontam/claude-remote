@@ -71,9 +71,10 @@ interface Limits { five_hour?: Meter; seven_day?: Meter }
 export interface LifecycleQuota { sampled_ts?: number; matched?: boolean; source?: string; limits?: Limits }
 interface Usage { sid?: string; sample_ts?: number; ctx?: Meter; limits?: Limits }
 interface Hook { kind?: string }
-export interface Screen { canCycle?: boolean; availableModes?: string[]; openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; sendNowHint?: string; queuedOnScreen?: boolean; extendedKeys?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string; backgroundShellCount?: number }
+export interface Screen { catalogScope?: string; canCycle?: boolean; availableModes?: string[]; openMenuField?: string; canControl?: boolean; attachedClients?: number; peerIdleSeconds?: number; nativeInput?: string; generation?: string; sendNow?: boolean; sendNowHint?: string; queuedOnScreen?: boolean; extendedKeys?: boolean; phase?: string; mode?: string; model?: string; effort?: string; pendingApprovalCount?: number; backgroundTasks?: string; backgroundShellCount?: number }
 export interface SteerResult { status: string; reason?: string }
-export interface ControlData { peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; promptStyledLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
+interface SettingProof { generation:string; model:string; at:number; effort?:string; effortAt?:number }
+export interface ControlData { confirmation?:SettingProof; peerRevision?:string; draftMatches?:boolean; snapshot?: ControlData; reason?: string; id?: string; submission?: string; promptLines?: string[]; promptStyledLines?: string[]; confirmed?: boolean; session?: string; identity?: string; view?: Screen; exclusive?: boolean; approvals?: Approval[]; sample?: Usage; lifecycleQuota?: LifecycleQuota; quotaStartedAt?: number; hook?: Hook; menu?: Menu; scope?: string; model?: string; priorReceipt?: string; navIndices?: number[]; totalNav?: number; receipt?: string }
 export interface Menu { checked?: number; choices: string[]; revision?: string; checkedModelType?: string; scope?: string; model?: string; modelTypes?: string[] }
 interface Envelope { ok: boolean; data: ControlData }
 export interface Page { before?:number; more?:boolean; reset: boolean; identity: string; offset: number; events: Message[] }
@@ -204,6 +205,7 @@ export class Remote {
   private verifiedProtocolOwner:string='';
   private launchCapCheckedOwner:string='';
   private supportsLaunch:boolean=false;
+  private settings:Map<string,SettingProof>=new Map();
   private extendedKeysCheckedToken:string='';
   private extendedKeysEnabled:boolean=false;
   private priorTokensBySid:Map<string,string[]>=new Map();
@@ -364,6 +366,8 @@ export class Remote {
   }
   forgetAttached(sid: string): void {
     if (!sid) return;
+    const token = this.attachedMap().get(sid)?.token;
+    if (token) this.settings.delete(token);
     this.attachedMap().delete(sid);
     if (this.sid === sid) {
       this.sid = '';
@@ -377,6 +381,7 @@ export class Remote {
     const map = this.attachedMap();
     const slot = map.get(sid);
     const tok = slot?.token || (this.sid === sid ? this.token : '');
+    this.settings.delete(tok);
     map.delete(sid);
     if (this.sid === sid) this.resetSession();
     if (this.owner && tok) {
@@ -399,6 +404,7 @@ export class Remote {
         if (slot.token === deadTok) matchedSid = id;
       });
       if (matchedSid) {
+        this.settings.delete(deadTok);
         map.delete(matchedSid);
         if (this.sid === matchedSid && this.token === deadTok) {
           this.sid = ''; this.token = ''; this.identity = ''; this.session = '';
@@ -423,6 +429,7 @@ export class Remote {
   async detach():Promise<void> {
     const tok = this.token;
     const curSid = this.sid;
+    this.settings.delete(tok);
     if (curSid) this.attachedMap().delete(curSid);
     this.resetSession();
     if (this.owner && tok) {
@@ -574,6 +581,8 @@ export class Remote {
       this.extendedKeysEnabled = false;
       fields['enableExtendedKeys'] = true;
     }
+    const previous = this.settings.get(token);
+    if (previous && ['read','open','select','apply','set-mode'].includes(op)) fields['confirmation'] = previous;
     const reply = await this.rpc(op,fields);
     if (!reply.ok || reply.data.reason) {
       if (this.token===token && reply.data.reason==='原终端连接已更换') await this.detach();
@@ -583,6 +592,12 @@ export class Remote {
       this.extendedKeysEnabled = true;
     } else if (reply.data.view && this.extendedKeysEnabled && this.token === token) {
       reply.data.view.extendedKeys = true;
+    }
+    const state = reply.data.snapshot || reply.data;
+    if (token && this.token === token && this.settings.get(token) === previous) {
+      const confirmed = state.confirmation || reply.data.confirmation;
+      if (confirmed) this.settings.set(token,confirmed);
+      else if (state.view?.generation && (state.view.model || state.view.generation !== previous?.generation)) this.settings.delete(token);
     }
     applyHook(reply.data);
     if (reply.data.snapshot) applyHook(reply.data.snapshot);
