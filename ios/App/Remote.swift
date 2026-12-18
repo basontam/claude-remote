@@ -55,7 +55,7 @@ struct Page {
 }
 
 struct Screen: Decodable, Equatable {
-    var phase, nativeInput, generation, openMenuField, mode, model, effort, backgroundTasks: String?
+    var phase, nativeInput, generation, openMenuField, catalogScope, mode, model, effort, backgroundTasks: String?
     var pendingApprovalCount, attachedClients: Int?
     var canControl, canCycle, sendNow, queuedOnScreen, extendedKeys: Bool?
     var sendNowHint: String?
@@ -247,7 +247,7 @@ final class Remote: Hashable, ObservableObject {
     }
 
     @MainActor private func forget(_ token: String, peer: Bool = false) {
-        checkedKeys.remove(token); extendedKeys.remove(token)
+        checkedKeys.remove(token); extendedKeys.remove(token); settings.removeValue(forKey:token)
         guard let sid = bindings.first(where:{ $0.value.token == token })?.key else { return }
         bindings.removeValue(forKey:sid)
         if peer { takenOver.insert(sid) }
@@ -285,6 +285,7 @@ final class Remote: Hashable, ObservableObject {
         opening.removeValue(forKey:key)?.task.cancel()
         takenOver.remove(key)
         guard let proof = bindings.removeValue(forKey:key) else { return nil }
+        settings.removeValue(forKey:proof.token)
         return Task { await detach(proof) }
     }
 
@@ -292,7 +293,7 @@ final class Remote: Hashable, ObservableObject {
         invalidated = true
         for pending in opening.values { pending.task.cancel() }
         opening.removeAll()
-        checkedKeys.removeAll(); extendedKeys.removeAll()
+        checkedKeys.removeAll(); extendedKeys.removeAll(); settings.removeAll()
         bindings.removeAll()
         takenOver.removeAll()
     }
@@ -377,6 +378,9 @@ final class Remote: Hashable, ObservableObject {
     func control(_ op: String, _ sid: String, _ proof: BindingProof, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
         if !["snapshot","status","lifecycle-quota"].contains(op) { AppLog.shared.write("INFO","Control",op) }
         var req = fields
+        if ["read","open","select","apply","set-mode"].contains(op) {
+            req["confirmation"] = await settings[proof.token]
+        }
         req.merge(["op": op, "sid": sid, "runtime": "managed", "config": Self.config,
                    "token": proof.token, "identity": proof.identity, "session": proof.session]) { _, new in new }
         req["priorTokens"] = (UserDefaults.standard.stringArray(forKey: tokenKey(sid)) ?? []).filter { $0 != proof.token }
@@ -414,20 +418,41 @@ final class Remote: Hashable, ObservableObject {
         let raw = try await exec("python3 -I -B -c "+Self.quote(script),Self.resource("controls")+"\n")
         return try await usage(["lifecycleQuota":Self.dict(raw)],sid:"")
     }
+    @MainActor private var settings: [String:[String:Any]] = [:]
     @MainActor private var checkedKeys: Set<String> = []
     @MainActor private var extendedKeys: Set<String> = []
     @MainActor func snapshot(_ sid: String, _ proof: BindingProof) async throws -> Snapshot {
         let requestKeys = checkedKeys.insert(proof.token).inserted
-        let data = try await control("read", sid, proof, requestKeys ? ["enableExtendedKeys":true] : [:])
+        let previous = settings[proof.token] as NSDictionary?
+        var data = try await control("read", sid, proof, requestKeys ? ["enableExtendedKeys":true] : [:])
+        // 设置面板可以与轮询同时使用，不能让切换前发出的读取覆盖已确认的新型号。
+        if previous != (settings[proof.token] as NSDictionary?), bindings[sid.lowercased()]?.token == proof.token {
+            data = try await control("read",sid,proof)
+        }
+        return try await decodeSnapshot(data,sid,proof)
+    }
+    @MainActor func afterSetting(_ result: [String:Any], _ sid: String, _ proof: BindingProof) async throws -> Snapshot {
+        guard let data = result["snapshot"] as? [String:Any], data["view"] is [String:Any] else {
+            if let confirmed = result["confirmation"] as? [String:Any], bindings[sid.lowercased()]?.token == proof.token {
+                settings[proof.token] = confirmed
+            }
+            return try await snapshot(sid,proof)
+        }
+        return try await decodeSnapshot(data,sid,proof)
+    }
+    @MainActor private func decodeSnapshot(_ data: [String:Any], _ sid: String, _ proof: BindingProof) async throws -> Snapshot {
         var snap = try usage(data,sid:sid)
         snap.view = try JSONDecoder().decode(Screen.self, from: Self.json(data["view"] as? [String: Any] ?? [:]))
         if bindings[sid.lowercased()]?.token == proof.token {
+            if let generation = snap.view.generation, snap.view.model != nil || settings[proof.token]?["generation"] as? String != generation {
+                settings[proof.token] = data["confirmation"] as? [String:Any]
+            }
             if snap.view.extendedKeys == true { extendedKeys.insert(proof.token) }
             if extendedKeys.contains(proof.token) { snap.view.extendedKeys = true }
         }
         if let kind = (data["hook"] as? [String: Any])?["kind"] as? String {
             if kind == "approval" { snap.view.phase = "approval" }
-            else if ["prompt","pre_tool","post_tool"].contains(kind), !(snap.view.phase == "idle" && snap.view.nativeInput == "idle") { snap.view.phase = "busy" }
+            else if ["prompt","pre_tool","post_tool"].contains(kind), snap.view.phase != "menu", !(snap.view.phase == "idle" && snap.view.nativeInput == "idle") { snap.view.phase = "busy" }
         }
         snap.exclusive = data["exclusive"] as? Bool == true
         snap.peerRevision = data["peerRevision"] as? String

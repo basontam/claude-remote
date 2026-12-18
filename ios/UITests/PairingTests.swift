@@ -207,6 +207,10 @@ extension PairingTests {
         app.buttons["high"].tap()
         expectation(for:NSPredicate(format:"value == %@", "high"),evaluatedWith:effort)
         waitForExpectations(timeout:10)
+        effort.tap()
+        XCTAssertTrue(app.buttons["刷新选项"].waitForExistence(timeout:3))
+        app.buttons["取消选择"].tap()
+        XCTAssertTrue(effort.waitForExistence(timeout:3))
         app.buttons["完成"].tap()
         let input = app.textViews.firstMatch
         let message = "iOS UI message"
@@ -277,11 +281,17 @@ extension PairingTests {
         app.buttons["Opus"].tap()
         expectation(for:NSPredicate(format:"value == %@", "Opus"),evaluatedWith:model)
         waitForExpectations(timeout:10)
+        XCTAssertEqual(app.buttons["control-effort"].value as? String,"max")
+        model.tap()
+        XCTAssertTrue(app.buttons["刷新选项"].waitForExistence(timeout:3))
+        app.buttons["取消选择"].tap()
+        XCTAssertTrue(model.waitForExistence(timeout:3))
         app.buttons["计划"].tap()
         app.buttons["完成"].tap()
         app.buttons["Claude，会话设置"].tap()
         XCTAssertTrue(model.waitForExistence(timeout:8))
         XCTAssertEqual(model.value as? String,"Opus")
+        XCTAssertEqual(app.buttons["control-effort"].value as? String,"max")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS %@ AND label CONTAINS %@", "计划","已选择")).firstMatch.exists)
         app.buttons["完成"].tap()
     }

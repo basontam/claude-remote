@@ -1,18 +1,43 @@
 import SwiftUI
 
+struct SavedChoices: Codable {
+    let date: Date
+    let scope, model: String?
+    let choices: [String]
+    let types: [String?]
+    func usable(_ field: String, _ view: Screen) -> Bool {
+        let age = -date.timeIntervalSinceNow
+        guard age >= 0, age < 30*86400, view.phase == "idle", (view.openMenuField ?? "").isEmpty,
+              !choices.isEmpty, choices.count <= 24, types.isEmpty || types.count == choices.count,
+              scope == nil || view.catalogScope == nil || scope == view.catalogScope else { return false }
+        return field != "effort" || view.model == model
+    }
+}
+
 private struct ChoiceMenu {
+    let saved: SavedChoices
+    let cached: Bool
+    let token: String
     let field: String
     let revision: String
     let choices: [String]
-    let types: [String]
+    let types: [String?]
     let nav: [Int]
     let total: Int?
     let prior: String?
-    init(_ raw: [String: Any], field: String) throws {
+    init(_ local: SavedChoices, field: String, token: String) {
+        self.field = field; self.token = token; saved = local; cached = true
+        choices = local.choices; types = local.types
+        revision = ""; nav = []; total = nil; prior = nil
+    }
+    init(_ raw: [String: Any], field: String, view: Screen, token: String) throws {
         guard let menu = raw["menu"] as? [String: Any], let revision = menu["revision"] as? String, !revision.isEmpty,
               let choices = menu["choices"] as? [String], !choices.isEmpty else { throw RemoteError("远端选项目录无效") }
         self.field = field; self.revision = revision; self.choices = choices
-        types = menu["modelTypes"] as? [String] ?? []
+        types = (menu["modelTypes"] as? [Any] ?? []).map { $0 as? String }
+        cached = false; self.token = token
+        saved = SavedChoices(date:Date(),scope:raw["scope"] as? String ?? view.catalogScope,
+                             model:raw["model"] as? String ?? view.model,choices:choices,types:types)
         nav = raw["navIndices"] as? [Int] ?? []; total = raw["totalNav"] as? Int; prior = raw["priorReceipt"] as? String
     }
     func arguments(_ index: Int?) -> [String: Any] {
@@ -34,6 +59,7 @@ struct ControlsView: View {
     @State private var menu: ChoiceMenu?
     @State private var highRisk = false
     @State private var busy = false
+    @State private var pendingChoice: String?
     @State private var issue = ""
     @EnvironmentObject private var connection: SSHConnection
     private var statusReason: String? {
@@ -65,7 +91,7 @@ struct ControlsView: View {
         NavigationStack {
             Form {
                 if let hint = statusReason ?? phaseHint { Text(hint).foregroundStyle(.secondary) }
-                if busy { ProgressView("正在读取远端回执…") }
+                if busy { ProgressView(pendingChoice.map { "正在切换至 \($0)…" } ?? "正在读取远端选项…") }
                 if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
                 if let menu {
                     Section(menu.field == "model" ? "选择模型" : "选择推理强度") {
@@ -73,6 +99,9 @@ struct ControlsView: View {
                             Button(menu.choices[i]) { finish(menu, i) }
                         }
                     }.disabled(!canChange)
+                    if menu.cached {
+                        Button("刷新选项") { open(menu.field,adoptOnly:false,refresh:true) }.disabled(!canChange || !idle)
+                    }
                     Button("取消选择") { finish(menu, nil) }.disabled(!canChange)
                 } else {
                     Section {
@@ -115,37 +144,98 @@ struct ControlsView: View {
             } message: { Text("此会话中的工具操作可以跳过权限询问。") }
         }
     }
-    private func open(_ field: String, adoptOnly: Bool) {
+    private func key(_ field: String) -> String {
+        let model = field == "effort" ? (chat.snapshot.view.model ?? chat.row.id) : ""
+        return "session-options-v1.\(chat.remote.hostID).\(field).\(model)"
+    }
+    private func open(_ field: String, adoptOnly: Bool, refresh: Bool = false) {
+        guard canChange, let token = chat.proof?.token else { return }
+        let cacheKey = key(field)
+        if !adoptOnly, !refresh, let bytes = UserDefaults.standard.data(forKey:cacheKey),
+           let local = try? JSONDecoder().decode(SavedChoices.self,from:bytes), local.usable(field,chat.snapshot.view) {
+            issue = ""
+            menu = ChoiceMenu(local,field:field,token:token)
+            return
+        }
         action { proof in
             let data = try await chat.remote.control("open",chat.row.id,proof,["field":field,"adoptOnly":adoptOnly])
-            menu = try ChoiceMenu(data,field:field)
+            guard chat.proof?.token == token else { throw RemoteError("会话连接已变化") }
+            let live = try ChoiceMenu(data,field:field,view:chat.snapshot.view,token:token)
+            menu = live
+            if let bytes = try? JSONEncoder().encode(live.saved) { UserDefaults.standard.set(bytes,forKey:cacheKey) }
         }
     }
-    private func action(_ operation: @escaping @MainActor (BindingProof) async throws -> Void) {
+    private func action(choice: String? = nil, _ operation: @escaping @MainActor (BindingProof) async throws -> Void) {
         guard canChange, let proof = chat.proof else { return }
-        busy = true; issue = ""
+        busy = true; issue = ""; pendingChoice = choice
         Task {
-            defer { busy = false }
+            defer { busy = false; pendingChoice = nil }
             do { try await operation(proof) } catch {
                 let reason = error.localizedDescription
-                if let state = try? await chat.remote.snapshot(chat.row.id,proof) { chat.snapshot = state }
+                if let state = try? await chat.remote.snapshot(chat.row.id,proof), chat.proof?.token == proof.token { chat.snapshot = state }
                 issue = chat.snapshot.view.openMenuField?.isEmpty == false ? reason + "。可重新打开远端选项继续选择。" : reason
             }
         }
     }
     private func finish(_ current: ChoiceMenu, _ index: Int?, closing: Bool = false) {
-        action { proof in
-            defer { menu = nil }
-            let result = try await chat.remote.control(index == nil ? "cancel" : "apply", chat.row.id, proof, current.arguments(index))
-            if current.field == "effort", let index, result["receipt"] as? String != current.choices[index] { throw RemoteError("推理强度回执已变化，请重新核对") }
-            chat.snapshot = try await chat.remote.snapshot(chat.row.id,proof)
+        if current.cached && index == nil {
+            menu = nil
+            if closing { dismiss() }
+            return
+        }
+        guard chat.proof?.token == current.token else { menu = nil; issue = "会话连接已变化，请重新选择。"; return }
+        let cacheKey = key(current.field)
+        guard canChange else { return }
+        menu = nil
+        action(choice:index.map { current.choices[$0] }) { proof in
+            let result: [String:Any]
+            do {
+                result = try await submit(current,index,proof)
+                if let index {
+                    guard let receipt = result["receipt"] as? String, !receipt.isEmpty,
+                          current.field != "effort" || receipt == current.choices[index] else {
+                        throw RemoteError("远端回执已变化，请重新核对")
+                    }
+                }
+            } catch {
+                UserDefaults.standard.removeObject(forKey:cacheKey)
+                throw error
+            }
+            let next = try await chat.remote.afterSetting(result,chat.row.id,proof)
+            guard chat.proof?.token == proof.token else { return }
+            chat.snapshot = next
             if closing { dismiss() }
         }
     }
+    private func submit(_ current: ChoiceMenu, _ index: Int?, _ proof: BindingProof) async throws -> [String:Any] {
+        let remote = chat.remote, sid = chat.row.id
+        guard current.cached, let index else {
+            return try await remote.control(index == nil ? "cancel" : "apply",sid,proof,current.arguments(index))
+        }
+        let view = chat.snapshot.view, field = current.field
+        guard current.saved.usable(field,view) else { throw RemoteError("会话状态已变化，请重新选择") }
+        if let scope = current.saved.scope, !scope.isEmpty, scope == view.catalogScope {
+            var args: [String:Any] = ["field":field,"label":current.choices[index],"scope":scope,"choices":current.choices,"includeSnapshot":true]
+            if field == "effort" { args["model"] = current.saved.model }
+            if !current.types.isEmpty { args["modelTypes"] = current.types }
+            return try await remote.control("select",sid,proof,args)
+        }
+        let data = try await remote.control("open",sid,proof,["field":field])
+        let live = try ChoiceMenu(data,field:field,view:view,token:proof.token)
+        guard chat.proof?.token == proof.token else { throw RemoteError("会话连接已变化") }
+        guard live.choices == current.choices, live.types == current.types,
+              field != "effort" || live.saved.model == current.saved.model else {
+            _ = try await remote.control("cancel",sid,proof,live.arguments(nil))
+            throw RemoteError("远端选项已更新，请重新选择")
+        }
+        return try await remote.control("apply",sid,proof,live.arguments(index))
+    }
     private func setMode(_ mode: String) {
-        action { proof in
-            _ = try await chat.remote.control("set-mode", chat.row.id, proof, ["targetMode":mode, "expectedMode":chat.snapshot.view.mode ?? "", "confirmedHighRisk":mode == "bypassPermissions"])
-            chat.snapshot = try await chat.remote.snapshot(chat.row.id,proof)
+        action(choice:modes[mode] ?? mode) { proof in
+            let result = try await chat.remote.control("set-mode", chat.row.id, proof, ["targetMode":mode, "expectedMode":chat.snapshot.view.mode ?? "", "confirmedHighRisk":mode == "bypassPermissions", "includeSnapshot":true])
+            let next = try await chat.remote.afterSetting(result,chat.row.id,proof)
+            guard chat.proof?.token == proof.token else { return }
+            chat.snapshot = next
         }
     }
 }

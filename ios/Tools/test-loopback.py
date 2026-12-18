@@ -269,6 +269,13 @@ async def main(device):
                 phase = "menu" if state.get("rawPrompt") or state["question"] or state["menu"] else "busy" if req["sid"] == scrolling_sid or state.get("steerFixture") or state["receipt"] and not state["answered"] else "idle"
                 response = {"ok":True, "data":{"exclusive":True, "promptLines":["Fixture control prompt"] if state.get("rawPrompt") else question_lines(state) if state["question"] else [],
                     "view":{"phase":phase,"nativeInput":phase,"generation":"g1","model":state["model"],"mode":state["mode"],"canCycle":phase == "idle","queuedOnScreen":state.get("queued",False),"sendNowHint":"alt+enter","effort":state["effort"],"openMenuField":state["menu"]}}}
+                if state.get("setting"):
+                    # The post-switch footer omits effort. Only this binding's confirmation survives.
+                    view = response["data"]["view"]
+                    view.pop("effort",None)
+                    if req.get("confirmation") == state["setting"]:
+                        view["effort"] = state["setting"]["effort"]
+                        response["data"]["confirmation"] = state["setting"]
             elif req["op"] == "interrupt":
                 open_question(state)
                 response = {"ok":True, "data":{}}
@@ -279,8 +286,11 @@ async def main(device):
                 state["menu"] = "model"
                 response = {"ok":True,"data":{"menu":{"revision":"models","choices":["Sonnet","Opus"]}}}
             elif req["op"] == "apply" and req.get("field") == "model" and req.get("revision") == "models" and req.get("expectedLabel") == "Opus" and req.get("index") == 1:
-                state.update(model="Opus",menu="")
-                response = {"ok":True,"data":{"receipt":"Opus"}}
+                setting = {"model":"Opus","generation":"g1","at":100,"effort":"max","effortAt":100000}
+                state.update(model="Opus",menu="",setting=setting)
+                response = {"ok":True,"data":{"receipt":"Opus","model":"Opus","snapshot":{
+                    "exclusive":True,"confirmation":setting,"view":{"phase":"idle","nativeInput":"idle",
+                    "generation":"g1","model":"Opus","mode":state["mode"],"canCycle":True,"effort":"max"}}}}
             elif req["op"] == "open" and req["field"] == "effort":
                 state["menu"] = "effort"
                 response = {"ok":True,"data":{"menu":{"revision":"menu1","choices":["medium","high"]},"priorReceipt":"medium"}}

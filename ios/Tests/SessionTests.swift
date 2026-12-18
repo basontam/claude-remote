@@ -13,6 +13,24 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(Remote.quote("a'b"), "'a'\\''b'")
     }
 
+    func testLocalChoiceLifetimeAndIsolation() throws {
+        var view = Screen()
+        view.phase = "idle"; view.model = "Opus"; view.catalogScope = "scope"
+        let entry = SavedChoices(date:Date(),scope:"scope",model:"Opus",choices:["low","high"],types:[])
+        let decoded = try JSONDecoder().decode(SavedChoices.self,from:JSONEncoder().encode(entry))
+        XCTAssertTrue(decoded.usable("effort",view))
+        view.model = "Sonnet"
+        XCTAssertFalse(decoded.usable("effort",view))
+        XCTAssertTrue(decoded.usable("model",view))
+        view.catalogScope = "different"
+        XCTAssertFalse(decoded.usable("model",view))
+        view.catalogScope = "scope"; view.phase = "menu"; view.openMenuField = "model"
+        XCTAssertFalse(decoded.usable("model",view))
+        view.phase = "idle"; view.openMenuField = nil
+        let expired = SavedChoices(date:Date(timeIntervalSinceNow:-31*86400),scope:nil,model:nil,choices:["Opus"],types:[nil])
+        XCTAssertFalse(expired.usable("model",view))
+    }
+
     func testSessionMenusStayOutOfChatWithoutHidingQuestions() {
         var state = Snapshot()
         state.view.phase = "menu"

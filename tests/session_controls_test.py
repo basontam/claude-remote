@@ -1948,6 +1948,9 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
         self.assertIsNotNone(window)
         self.assertEqual(window["commitKey"], "s")
         self.assertEqual(window["checked"], 0)
+        self.assertEqual(controls.menu_data(model, "model")["focusedEffort"], "high")
+        self.assertNotIn("focusedEffort", controls.menu_data(model[:-2] + [model[-1]], "model"))
+        self.assertNotIn("focusedEffort", controls.menu_data(model[:-1] + ["◈ Max effort ←/→ to adjust", model[-1]], "model"))
         self.assertEqual(window["collapsedMoreNav"], 5)
         ctrl = self._make_ctrl(op="read")
         ctrl.screen = Mock(return_value=(model, controls.analyze_screen(model, 0, 0)))
@@ -2007,6 +2010,7 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
             rows.append(f"  ↓ {more_below} more below")
         elif style == "ellipsis" and more_below > 0:
             rows.append(f"   … +{more_below} models")
+        rows.append("● High effort ←/→ to adjust" if cursor == 3 else "○ Low effort ←/→ to adjust")
         rows.append("  Enter to confirm · " + controls.MENU_END)
         return rows
 
@@ -2018,6 +2022,41 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
         ctrl.started = 1
         ctrl.session_name = "test"
         return ctrl
+
+    def test_mobile_inline_effort_survives_empty_reads_but_not_model_or_process_changes(self):
+        adapter = Path(__file__).resolve().parents[1] / "harmonyos/tools/remote/mobile_prompt.py"
+        namespace = vars(controls).copy()
+        exec(compile(adapter.read_text(), str(adapter), "exec"), namespace)
+        mobile = namespace["MobileControl"]
+        ctrl = self._make_ctrl(op="select", field="model", includeSnapshot=True)
+        ctrl.__class__ = mobile
+        ctrl.req["confirmation"] = {"model": "Sonnet 5.5", "at": 20, "generation": ctrl.generation}
+        ctrl.context = Mock(return_value=("2.1.332", {"model": "claude-sonnet-5-5"}, None))
+        result = ctrl.attach_snapshot({"receipt": "Sonnet 5.5"}, [], {"phase": "idle"}, "high")
+        self.assertEqual(result["snapshot"]["view"]["effort"], "high")
+        proof = result["snapshot"]["confirmation"]
+        ctrl.req = dict(op="read", sid="test", confirmation=proof)
+
+        def read(**sample):
+            return ctrl.build_read_payload([], {"phase":"idle"}, sample, {}, 30)
+
+        self.assertEqual(read()["view"]["effort"], "high")
+        for sid, model, ts in [("other", "Sonnet 5.5", 25), ("test", "Opus", 25),
+                               ("test", "Sonnet 5.5", 19), ("test", "Sonnet 5.5", 31)]:
+            self.assertEqual(read(sid=sid, model=model, sample_ts=ts, effort="low")["view"]["effort"], "high")
+        newer = read(sid="test", model="Sonnet 5.5", sample_ts=25, effort="low")
+        self.assertEqual(newer["view"]["effort"], "low")
+        ctrl.req["confirmation"] = newer["confirmation"]
+        self.assertEqual(read()["view"]["effort"], "low")
+        ctrl.req.update(op="apply", field="effort", includeSnapshot=True)
+        explicit = ctrl.attach_snapshot({"receipt":"max"}, [], {"phase":"idle"})
+        self.assertEqual(explicit["snapshot"]["view"]["effort"], "max")
+        ctrl.req = dict(op="read", sid="test", confirmation=proof)
+        ctrl.generation = "7:456"
+        self.assertNotIn("effort", read()["view"])
+        ctrl.generation = proof["generation"]
+        ctrl.context.return_value = ("2.1.332", {"model": "Opus"}, None)
+        self.assertNotIn("effort", read()["view"])
 
     def test_paginated_model_open_apply_and_select_across_all_overflow_styles(self):
         all_labels = [item[0] for item in self._model_items()]
@@ -2096,13 +2135,16 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
                 state["notice"] = ""
                 ctrl_sel = self._make_ctrl(
                     op="select", field="model", scope=self.scope,
-                    choices=all_labels, modelTypes=all_types, label="Sonnet 5.5",
+                    choices=all_labels, modelTypes=all_types, label="Sonnet 5.5", includeSnapshot=True,
                 )
                 ctrl_sel.keys = Mock(side_effect=send_keys)
                 ctrl_sel.screen = Mock(side_effect=read_screen)
                 selected = ctrl_sel.run()
                 self.assertEqual(selected["model"], "Sonnet 5.5")
                 self.assertIn("Sonnet 5.5", selected["receipt"])
+                snap = selected["snapshot"]["view"]
+                self.assertEqual(snap["effort"], "high")
+                self.assertGreaterEqual(snap["effortSampledAt"], snap["modelSince"])
 
     def test_effort_opening_tolerates_post_enter_redraw_and_dim_suggestion_receipt(self):
         upper = "─" * 105 + " test ─"
