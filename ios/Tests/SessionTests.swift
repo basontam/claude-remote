@@ -17,22 +17,35 @@ final class SessionTests: XCTestCase {
         var view = Screen()
         view.phase = "idle"; view.generation = "g"; view.model = "claude-sonnet-5-5"
         let local = ChoiceMenu.preview("model",view:view,token:"a")
-        let opus = try XCTUnwrap(local.choices.firstIndex(of:"Opus"))
-        func live(_ labels:[String]) throws -> ChoiceMenu {
-            try ChoiceMenu(["menu":["revision":"r","checked":0,"choices":labels,
-                                    "modelTypes":["Sonnet 5.5",NSNull(),"Opus 5.5"]]],
+        let opus = try XCTUnwrap(local.choices.firstIndex(of:"Opus 5.5"))
+        let older = try XCTUnwrap(local.choices.firstIndex(of:"Opus 4.8"))
+        XCTAssertFalse(local.choices.contains("Opus"))
+        func live(_ labels:[String], _ types:[String?]) throws -> ChoiceMenu {
+            try ChoiceMenu(["menu":["revision":"r","checked":0,"choices":labels,"modelTypes":types]],
                            field:"model",view:view,token:"a")
         }
-        let actual = try live(["Sonnet 5.5","Custom","Opus 5.5"])
+        let actual = try live(["Sonnet 5.5","Default (recommended)","Opus 5.5"],["Sonnet 5.5","Opus 5.5","Opus 5.5"])
         XCTAssertEqual(local.resolve(opus,in:actual),2)
-        XCTAssertNil(local.resolve(opus,in:try live(["Sonnet 5.5","Opus 5.4","Opus 5.5"])))
-        XCTAssertNil(local.resolve(opus,in:try live(["Sonnet 5.5","Custom","Opus Team"])))
+        XCTAssertEqual(actual.title(at:1),"Default (recommended) · Opus 5.5")
+        XCTAssertEqual(actual.title(at:2),"Opus 5.5")
+        let aliases = try live(["Opus 4.8","Opus"],[nil,"Opus 5.5"])
+        XCTAssertEqual(aliases.title(at:1),"Opus 5.5")
+        XCTAssertEqual(ChoiceMenu(aliases.saved,field:"model",token:"a").title(at:1),"Opus 5.5")
+        XCTAssertEqual(local.resolve(opus,in:aliases),1)
+        XCTAssertEqual(local.resolve(older,in:aliases),0)
+        XCTAssertEqual(aliases.arguments(1)["expectedLabel"] as? String,"Opus")
+        XCTAssertNil(local.resolve(opus,in:try live(["Opus 5.4","Opus"],[nil,nil])))
+        XCTAssertNil(local.resolve(opus,in:try live(["Opus 5.5"],["Opus 5.4"])))
+        XCTAssertNil(local.resolve(opus,in:try live(["Opus 5.5","Opus 5.5"],[])))
+        XCTAssertNil(local.resolve(opus,in:try live(["Opus Team"],["Opus 5.5"])))
         XCTAssertTrue(actual.isCurrent(0,in:view))
         XCTAssertFalse(actual.isCurrent(2,in:view))
         var after = view
         after.model = "claude-opus-5-5"
         XCTAssertTrue(actual.confirmedChange(2,from:view,to:after))
-        XCTAssertTrue(ChoiceMenu(actual.saved,field:"model",token:"a").isCurrent(2,in:after))
+        // The cached default also maps to Opus, so only the live checkmark can distinguish them.
+        XCTAssertFalse(ChoiceMenu(actual.saved,field:"model",token:"a").isCurrent(2,in:after))
+        XCTAssertTrue(ChoiceMenu(aliases.saved,field:"model",token:"a").isCurrent(1,in:after))
         XCTAssertFalse(actual.confirmedChange(2,from:view,to:view))
         after.generation = "other"
         XCTAssertFalse(actual.confirmedChange(2,from:view,to:after))

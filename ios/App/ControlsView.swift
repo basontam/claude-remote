@@ -33,7 +33,10 @@ struct ChoiceMenu {
     let prior: String?
     static func preview(_ field: String, view: Screen, token: String) -> ChoiceMenu {
         // Cold start has no verified catalog. Resolve a suggestion against live labels only on submit.
-        let choices = field == "effort" ? ["low","medium","high","xhigh","max"] : ["Default","Opus","Sonnet","Haiku","Fable"]
+        let choices = field == "effort" ? ["low","medium","high","xhigh","max"] : [
+            "Default","Opus 5.5","Fable 5.2","Sonnet 5.5","Haiku 5.5","Fable 5.1","Haiku 4.5",
+            "Sonnet 5","Opus 5","Fable 5","Opus 4.8","Opus 4.7","Opus 4.6","Sonnet 4.6"
+        ]
         let saved = SavedChoices(date:Date(),scope:nil,model:view.model,choices:choices,types:[])
         return ChoiceMenu(saved,field:field,token:token,suggested:true)
     }
@@ -59,13 +62,25 @@ struct ChoiceMenu {
               field != "effort" || live.saved.model == saved.model else { return nil }
         guard suggested else { return choices == live.choices && types == live.types ? index : nil }
         let label = choices[index]
-        if let exact = live.choices.firstIndex(of:label) { return exact }
-        guard field == "model" else { return nil }
-        if label == "Default" { return live.choices.firstIndex(of:"Default (recommended)") }
+        guard field == "model" else { return live.choices.firstIndex(of:label) }
+        if label == "Default" {
+            return live.choices.firstIndex(of:label) ?? live.choices.firstIndex(of:"Default (recommended)")
+        }
+        // A default or custom alias can point to the same version as a dedicated model row.
+        let version = normalized(label)
+        let family = String(version.prefix { $0 != " " })
         let matches = live.choices.indices.filter {
-            live.choices[$0].range(of:"^" + label + #" \d+(?:\.\d+){0,2}$"#, options:.regularExpression) != nil
+            let row = normalized(live.choices[$0])
+            return (row == version || row == family) && live.modelName(at:$0) == version
         }
         return matches.count == 1 ? matches[0] : nil
+    }
+    func title(at index: Int) -> String {
+        let label = choices[index]
+        guard field == "model", types.indices.contains(index), let type = types[index],
+              !type.isEmpty, normalized(label) != normalized(type) else { return label }
+        if normalized(type).hasPrefix(normalized(label) + " ") { return type }
+        return "\(label) · \(type)"
     }
     private func normalized(_ value: String) -> String {
         value.lowercased().replacingOccurrences(of:"^claude[ -]",with:"",options:.regularExpression)
@@ -149,7 +164,7 @@ struct ControlsView: View {
                 if let menu {
                     Section(menu.field == "model" ? "选择模型" : "选择推理强度") {
                         ForEach(menu.choices.indices, id: \.self) { i in
-                            Button(menu.choices[i]) { finish(menu, i) }
+                            Button(menu.title(at:i)) { finish(menu, i) }
                         }
                     }.disabled(!canChange)
                     if menu.suggested {
@@ -162,14 +177,15 @@ struct ControlsView: View {
                 } else {
                     Section {
                         ForEach(["model","effort"], id: \.self) { field in
+                            let value = field == "model" ? modelTitle : chat.snapshot.view.effort
                             Button {
                                 open(field,adoptOnly:openField == field)
                             } label: {
-                                LabeledContent(field == "model" ? "模型" : "推理强度", value: (field == "model" ? chat.snapshot.view.model : chat.snapshot.view.effort) ?? "选择")
+                                LabeledContent(field == "model" ? "模型" : "推理强度", value: value ?? "选择")
                             }
                             .disabled(!canChange || (!idle && openField != field))
                             .accessibilityIdentifier("control-" + field)
-                            .accessibilityValue((field == "model" ? chat.snapshot.view.model : chat.snapshot.view.effort) ?? "选择")
+                            .accessibilityValue(value ?? "选择")
                         }
                     }
                     Section("权限模式") {
@@ -204,18 +220,27 @@ struct ControlsView: View {
         let model = field == "effort" ? (chat.snapshot.view.model ?? chat.row.id) : ""
         return "session-options-v1.\(chat.remote.hostID).\(field).\(model)"
     }
+    private func cachedMenu(_ field: String, token: String) -> ChoiceMenu? {
+        guard let bytes = UserDefaults.standard.data(forKey:key(field)),
+              let local = try? JSONDecoder().decode(SavedChoices.self,from:bytes),
+              local.usable(field,chat.snapshot.view) else { return nil }
+        return ChoiceMenu(local,field:field,token:token)
+    }
+    private var modelTitle: String? {
+        let view = chat.snapshot.view
+        guard let model = view.model, !model.contains(where: { $0.isNumber }),
+              let token = chat.proof?.token, let local = cachedMenu("model",token:token),
+              local.saved.scope == view.catalogScope,
+              let index = local.choices.firstIndex(of:model),
+              local.choices.lastIndex(of:model) == index else { return view.model }
+        return local.title(at:index)
+    }
     private func open(_ field: String, adoptOnly: Bool, refresh: Bool = false) {
         guard canChange, let token = chat.proof?.token else { return }
         let cacheKey = key(field)
         if !adoptOnly, !refresh {
             issue = ""
-            let view = chat.snapshot.view
-            if let bytes = UserDefaults.standard.data(forKey:cacheKey),
-               let local = try? JSONDecoder().decode(SavedChoices.self,from:bytes), local.usable(field,view) {
-                menu = ChoiceMenu(local,field:field,token:token)
-            } else {
-                menu = ChoiceMenu.preview(field,view:view,token:token)
-            }
+            menu = cachedMenu(field,token:token) ?? ChoiceMenu.preview(field,view:chat.snapshot.view,token:token)
             return
         }
         action { proof in
@@ -255,7 +280,7 @@ struct ControlsView: View {
         menu = nil
         if current.cached, let index, current.isCurrent(index,in:before) { issue = ""; return }
         var submitted: (ChoiceMenu,Int)?
-        action(choice:index.map { current.choices[$0] }, verified:{ after in
+        action(choice:index.map { current.title(at:$0) }, verified:{ after in
             guard let (actual, target) = submitted else { return false }
             return actual.confirmedChange(target,from:before,to:after)
         }) { proof in
