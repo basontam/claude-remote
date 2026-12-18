@@ -3000,9 +3000,9 @@ struct Index {
       this.choiceData = data;
     } catch (e) {
       if (!this.pickerConnected()) return;
-      this.dismiss();
       await this.refresh();
-      this.issue = settingMenu(this.screen) ? '远端选项仍打开，点「＋」继续选择。' : (e as Error).message;
+      if (!this.pickerConnected()) return;
+      this.issue = settingMenu(this.screen) === field ? '远端选项仍打开，请重试。' : (e as Error).message || '未能读取远端选项。';
     }
   }
   private async menuAction(i: number): Promise<void> {
@@ -5865,6 +5865,9 @@ struct Index {
           .enabled(!this.busy).onClick(() => this.run(() => this.setMode('bypassPermissions')))
         Button('取消').width('100%').height(46).backgroundColor($r('sys.color.comp_background_tertiary'))
           .fontColor($r('sys.color.font_primary')).onClick(() => { this.risk = false; })
+      } else if (this.field !== 'mode' && !this.choiceData.menu && this.issue) {
+        Button('重新读取').id('settingRetry').width('100%').height(46)
+          .enabled(!this.busy).onClick(() => this.openSetting(this.field))
       } else if (this.field !== 'mode' && !this.choiceData.menu) {
         Row({space:10}) {
           LoadingProgress().width(20).height(20)

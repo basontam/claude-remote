@@ -1713,6 +1713,8 @@ def receipt_model(receipt, label, offered):
 
 
 def _match_menu_footer(tail):
+    # 新版 CLI 将键名显示为小写。只统一键名，保留 s 与 S 及会话级提交语义的区别。
+    tail = re.sub(r"\b(enter|esc)(?= to )", lambda m: m[0].capitalize(), tail)
     if tail.endswith(MENU_END):
         return "commit", "s"
     if tail.endswith(MENU_END_SESSION_ONLY):
@@ -1742,7 +1744,7 @@ def menu_body_with_commit(lines):
     footer_lines = 1
     if footer_kind is None and len(lines) >= 2:
         prev = lines[-2].replace("\xa0", " ").strip()
-        if prev and ("·" in prev or prev.startswith(("←/→", "Enter to ", "s to ", "Esc to "))):
+        if prev and ("·" in prev or prev.startswith(("←/→", "Enter to ", "enter to ", "s to ", "Esc to ", "esc to "))):
             joined = re.sub(r"\s+", " ", prev + " " + tail).strip()
             footer_kind, commit_key = _match_menu_footer(joined)
             if footer_kind is not None:
@@ -1904,7 +1906,7 @@ def menu_window(lines, kind):
         pair = next(((row, after) for row, after in zip(body, body[1:]) if "▲" in row), None)
         if not pair or sum(row.count("▲") for row in body) != 1:
             return
-        ticks = re.sub(r"\s+Tab to toggle\s*$", "", pair[1].replace("\xa0", " "))
+        ticks = re.sub(r"\s+[Tt]ab to toggle\s*$", "", pair[1].replace("\xa0", " "))
         positions = list(re.finditer(r"\b(low|medium|high|xhigh|max)\b", ticks))
         choices = [m[0] for m in positions]
         if not choices or ticks.split() != choices or choices != [e for e in EFFORTS if e in choices]:

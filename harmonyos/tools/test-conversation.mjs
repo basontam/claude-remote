@@ -682,6 +682,22 @@ const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'ut
   await page.menuAction(1)
   assert.equal(calls.at(-1).op,'open')
   assert.equal(page.panel,'')
+  page.screen=idle
+  const control=page.core.control
+  page.core.control=async()=>{throw Error('菜单加载失败')}
+  page.openSetting('effort')
+  await page.pending
+  assert.equal(page.panel,'choices')
+  assert.equal(page.issue,'菜单加载失败')
+  page.core.control=control
+  page.openSetting('effort')
+  await page.pending
+  assert.equal(page.issue,'')
+  assert.equal(page.choiceData.menu.revision,'rev')
+  page.closePanel()
+  await page.pending
+  assert.equal(calls.at(-1).op,'cancel')
+  assert.equal(page.panel,'')
   assert.ok(indexEts.includes('this.questionCard(this.question)') && !indexEts.includes('继续选择模型'))
   console.log('PASS session picker, remote menu adoption, cancel, apply, high-risk confirmation and changed session')
 }
