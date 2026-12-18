@@ -4,27 +4,64 @@ export function terminalAgentPhase(phase:AgentPhase){return phase==='completed'|
 export interface KnownAgentHint {
   key:string
   childId?:string
+  startedAt?:number
+  noticeId?:string
   active?:boolean
   shell?:boolean
 }
 
-export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHint[] {
-  const map=new Map<string,{key:string;childId?:string;phase:AgentPhase;phaseTime?:number}>()
-  const byChild=new Map<string,string|null>()
-  for(const event of records){
-    const update=event.agent
-    if(event.kind!=='agent'||!update)continue
-    if(update.key&&update.childId&&update.record!=='notice'){
-      const prev=byChild.get(update.childId)
-      if(prev===undefined)byChild.set(update.childId,update.key)
-      else if(prev!==update.key)byChild.set(update.childId,null)
+// 一次 SendMessage 恢复对应一次运行。完成通知有时带的是另一个工具 ID。
+// 仅在同一 childId 下按时间定位，已结束的运行也要参与划分时间区间。
+export function agentNoticeKey(event:ConversationEvent,children:Map<string,string>,starts:Map<string,number>){
+  const {key,taskId,phase}=event.agent!
+  const at=Date.parse(event.time)
+  if(children.has(key)){
+    const child=children.get(key)
+    if(taskId&&child&&taskId!==child)return
+    return at<(starts.get(key)??-Infinity)?undefined:key
+  }
+  if(!taskId)return
+  const runs:string[]=[]
+  for(const [tool,child] of children){
+    if(child===taskId)runs.push(tool)
+  }
+  if(runs.length===1){
+    const start=starts.get(runs[0])
+    return start===undefined||at>=start?runs[0]:undefined
+  }
+  if(!Number.isFinite(at)||!terminalAgentPhase(phase))return
+  let latest=-Infinity,match:string|undefined
+  for(const tool of runs){
+    const start=starts.get(tool)
+    if(start===undefined)return
+    if(start<=at&&start>=latest){
+      match=start===latest?undefined:tool
+      latest=start
     }
   }
+  return match
+}
+
+export function agentRunIndex(records:ConversationEvent[]){
+  const children=new Map<string,string>(),starts=new Map<string,number>()
+  for(const {kind,agent,time} of records){
+    if(kind!=='agent'||!agent?.key||agent.record==='notice')continue
+    if(!children.get(agent.key))children.set(agent.key,agent.childId||'')
+    if(agent.record==='spawn'||agent.phase==='running'){
+      const stamp=Date.parse(time)
+      if(Number.isFinite(stamp))starts.set(agent.key,Math.min(starts.get(agent.key)??Infinity,stamp))
+    }
+  }
+  return {children,starts}
+}
+
+export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHint[] {
+  const map=new Map<string,{key:string;childId?:string;phase:AgentPhase;phaseTime?:number;noticeId?:string}>()
+  const {children,starts}=agentRunIndex(records)
   for(const event of records){
     const update=event.agent
     if(event.kind!=='agent'||!update)continue
-    const linked=update.taskId?byChild.get(update.taskId):undefined
-    const key=update.key||(update.record==='notice'&&linked?linked:'')
+    const key=update.record==='notice'?agentNoticeKey(event,children,starts):update.key
     if(!key)continue
     let entry=map.get(key)
     if(!entry){
@@ -38,13 +75,16 @@ export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHi
       if(!terminal||(terminalAgentPhase(update.phase)&&(entry.phaseTime==null||(Number.isFinite(stamp)&&stamp>=entry.phaseTime)))){
         entry.phase=update.phase
         entry.phaseTime=Number.isFinite(stamp)?stamp:undefined
+        if(update.record==='notice'&&terminalAgentPhase(update.phase))entry.noticeId=event.id
       }
     }
   }
   const hints:KnownAgentHint[]=[]
   for(const entry of map.values()){
     const active=entry.phase==='running'||entry.phase==='queued'
-    hints.push({key:entry.key,...(entry.childId?{childId:entry.childId}:{}),...(active?{active:true}:{})})
+    const startedAt=starts.get(entry.key)
+    hints.push({key:entry.key,...(entry.childId?{childId:entry.childId}:{}),...(startedAt!==undefined?{startedAt}:{}),
+      ...(entry.noticeId?.startsWith('agent-notice:')?{noticeId:entry.noticeId}:{}),...(active?{active:true}:{})})
   }
   // 同样收集尚未收到完成回执的后台 Bash shell，便于缓存恢复或重连时通过 reconcile 自愈。
   const shellsByTool=new Map<string,{key:string;taskId?:string;running:boolean}>()
@@ -82,13 +122,14 @@ export function collectKnownAgentHints(records:ConversationEvent[]):KnownAgentHi
       hints.push({key:shell.key,...(shell.taskId?{childId:shell.taskId}:{}),active:true,shell:true})
     }
   }
-  return hints
+  // 主进程每次最多接收 64 条，长会话优先补查仍在运行的记录。
+  return hints.length>64?hints.sort((a,b)=>Number(!!b.active)-Number(!!a.active)):hints
 }
 
 export interface ConversationTodo { content:string; status:string }
 
 export interface ConversationEvent {
-  id:string; kind:'user'|'assistant'|'thinking'|'start'|'result'|'notice'|'snapshot'|'end'|'net'|'agent'|'native-queue'|'shell-notice'; time:string; cwd:string; text:string
+  id:string; kind:'user'|'assistant'|'thinking'|'start'|'result'|'notice'|'snapshot'|'end'|'net'|'agent'|'native-queue'|'shell-notice'|'monitor'; time:string; cwd:string; text:string
   redacted?:boolean
   compactSummary?:boolean
   thinkingSummary?:boolean

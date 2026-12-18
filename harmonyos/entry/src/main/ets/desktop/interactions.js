@@ -1,4 +1,4 @@
-import {activeAgentInfo,activeAgentRefs,activeBackgroundShellInfo,isTransientFocusPhrase,normalizeLiveFocusPhrase} from './agentActivity';
+import {activeAgentInfo,activeAgentRefs,activeBackgroundShellInfo} from './agentActivity';
 import {groupConversationRecords,mergeContinuationTurns,partitionTurnBlocks,summarizeWorkProcess} from './conversationWork';
 export {parseTerminalPromptLines,buildPromptKeystrokes} from './terminalPrompt';
 export {activeAgentRefs};
@@ -38,16 +38,6 @@ function parseTs(value) {
   if (!value) return 0;
   const ts = Date.parse(value);
   return Number.isFinite(ts) ? ts : 0;
-}
-
-function normalizeProseText(text) {
-  return String(text || '')
-    .replace(/\s+·\s+summary\s*$/gim, '')
-    .replace(/[`*_~]+/g, '')
-    .replace(/[“”]/g, '"')
-    .replace(/[‘’]/g, "'")
-    .replace(/[\s\u00a0\u200b]+/gu, '')
-    .normalize();
 }
 
 function parseTerminalShellCount(backgroundLabel) {
@@ -95,6 +85,9 @@ function liveWork(events, id, backgroundLabel, results) {
       lastEventId=e.id;
       lastEventName='assistant';
       steps.push({id:e.id, name:'', text:e.text.trim(), command:'', running:false, failed:false, startedAt:ts || turnStart});
+    } else if (e.kind==='monitor') {
+      processBlocks.push({type:'event', event:e});
+      steps.push({id:e.id,name:'后台监控',text:e.text,command:e.description || '后台监控',running:false,startedAt:ts});
     } else if (e.kind==='thinking') {
       processBlocks.push({type:'event', event:e});
       action='正在思考';
@@ -103,7 +96,8 @@ function liveWork(events, id, backgroundLabel, results) {
     } else if (e.kind==='start') {
       processBlocks.push({type:'event', event:e});
       const label=e.name || '工具';
-      action=e.text && e.text!==label ? label+' · '+e.text : label;
+      const summary=e.description || e.text;
+      action=summary && summary!==label ? label+' · '+summary : label;
       lastEventId=e.tool || e.id;
       lastEventName=label;
       if (e.tool) {
@@ -192,7 +186,7 @@ function liveWork(events, id, backgroundLabel, results) {
     activeToolName:activeToolName,
     cmdStartedAt:cmdStartedAt,
     startedAt:turnStart,
-    summaryHeadline:workSummary && workSummary.totalTools > 0 ? workSummary.headline : '',
+    summaryHeadline:workSummary && (workSummary.totalTools > 0 || processBlocks.some(b=>b.event.kind==='monitor')) ? workSummary.headline : '',
     failedCount:workSummary ? workSummary.failedCount : 0,
     liveSteps:recentSteps,
   };
@@ -279,7 +273,12 @@ function computeTurnStats(turnEvents, results, endTime, endDurationMs = 0) {
   return {finishedAt:maxTs, durationMs, totalTokens};
 }
 
-export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false, terminalIdle = false, hasPendingNewTurn = false) {
+// 仅在恢复缓存时定位首屏。后续追加不移动窗口，后台任务仍按完整记录归属。
+export function initialTurnIndex(records) {
+  return Math.max(0, mergeContinuationTurns(groupConversationRecords(records)).length - 6);
+}
+
+export function conversationRows(records, active, autoCollapse, overrides, backgroundLabel = '', terminalBusy = false, terminalIdle = false, hasPendingNewTurn = false, firstTurn = 0) {
   const grouped = groupConversationRecords(records);
   const {results} = grouped;
   const displayTurns = mergeContinuationTurns(grouped);
@@ -317,7 +316,7 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       if(event.text || event.kind==='thinking' || event.kind==='start') {
         if (!inProcess && event.kind==='assistant' && event.text) {
           const prev = rows.length > 0 ? rows[rows.length - 1] : undefined;
-          if (prev && prev.kind === 'assistant' && !prev.inProcess && normalizeProseText(prev.text) === normalizeProseText(event.text)) {
+          if (prev && prev.kind === 'assistant' && !prev.inProcess && prev.thinkingSummary===event.thinkingSummary && prev.text.trim()===event.text.trim()) {
             continue;
           }
         }
@@ -341,13 +340,15 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       }
     }
   }
+  const start = Math.min(firstTurn, Math.max(0, displayTurns.length - 1));
   displayTurns.forEach((dt,turnIndex)=>{
+    if (turnIndex < start) return;
     const turn = dt.turn;
     const id = dt.head.id;
     const isLast = turnIndex === displayTurns.length - 1;
     const hasPendingTool = isLast && !dt.ended && !(terminalIdle && !hasActiveBg) && turn.some(e=>e.kind==='start' && (!e.tool || !results.has(e.tool)));
     // A partial redraw can lose the busy footer. Keep the same focus row until idle or turn end.
-    const hasFocus = isLast && !dt.ended && !terminalIdle && turn.some(e=>e.kind==='assistant' && e.text && isTransientFocusPhrase(e.text));
+    const hasFocus = isLast && !dt.ended && !terminalIdle && turn.some(e=>e.kind==='assistant' && e.text && e.thinkingSummary);
     const turnActive = (active || hasPendingTool || terminalBusy || hasFocus) && isLast && !dt.ended;
     const blocks = commandBlocks(turn);
     if (!blocks.length) return;
@@ -357,22 +358,23 @@ export function conversationRows(records, active, autoCollapse, overrides, backg
       // 瞬态英文 -ing 聚焦短语原位更新到胶囊，工具调用与思考步骤统一收口到底部唯一实时胶囊；
       // 回合完成后自动一并折叠进「工作过程」。
       let emittedLiveProse=false;
-      let lastLiveProseNorm='';
+      let lastLiveProse='';
       let liveFocusPhrase='';
       for (const block of blocks) {
+        if (block.type!=='event' || block.event.kind!=='assistant' || block.event.thinkingSummary) lastLiveProse='';
         if (block.type==='command-divider') {
           append([block]);
         } else if (block.type==='event' && (block.event.kind==='user' || block.event.kind==='notice')) {
           append([block]);
         } else if (block.type==='event' && block.event.kind==='assistant' && block.event.text && block.event.text.trim()) {
-          if (isTransientFocusPhrase(block.event.text)) {
-            const normalizedFocus = normalizeLiveFocusPhrase(block.event.text);
+          if (block.event.thinkingSummary) {
+            const normalizedFocus = block.event.text.replace(/\s+·\s+\d+(?:\.\d+)?s\s*$/i,'').trim();
             if (normalizedFocus) liveFocusPhrase = normalizedFocus;
             continue;
           }
-          const norm = normalizeProseText(block.event.text);
-          if (norm && norm === lastLiveProseNorm) continue;
-          lastLiveProseNorm = norm;
+          const prose = block.event.text.trim();
+          if (prose === lastLiveProse) continue;
+          lastLiveProse = prose;
           rows.push({
             ...block.event,
             liveProse:true,

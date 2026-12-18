@@ -13,6 +13,8 @@ import {preprocessMathMarkdown} from '../utils/mathMarkdown'
 import {CalloutCard,extractCalloutFromBlockquote} from '../utils/markdownCallouts'
 import {splitDisclosureBlocks} from '../utils/markdownDisclosure'
 import {parseDelimitedTable,tryParseStructuredJson} from '../utils/csvRender'
+import {parseBoxDiagram,remarkBoxDiagrams} from '../utils/boxDiagram'
+import BoxDiagram from './BoxDiagram'
 import FileTypeIcon from './FileTypeIcon'
 import {BrowserActions} from './BrowserActions'
 import MermaidBlock from './MermaidBlock'
@@ -185,6 +187,10 @@ function literal(child:React.ReactNode):string{
 
 function renderCodeBlock(code: string, lang: string) {
   const lower = lang.trim().toLowerCase()
+  if (['', 'text', 'txt', 'plain', 'plaintext', 'ascii'].includes(lower)) {
+    const bands = parseBoxDiagram(code)
+    if (bands) return <BoxDiagram bands={bands} source={code} copy={<CopyText value={code} label="复制原文" />} />
+  }
   if (lower === 'mermaid') {
     return <MermaidBlock code={code} />
   }
@@ -249,7 +255,7 @@ function ChatMarkdownInner({value,components}:{value:string;components:Component
           key={`md-${idx}`}
           skipHtml
           urlTransform={urlTransform}
-          remarkPlugins={[gfm, remarkMath]}
+          remarkPlugins={[gfm, remarkMath, remarkBoxDiagrams]}
           rehypePlugins={[[rehypeKatex, { throwOnError: false, strict: 'ignore', trust: false }]]}
           components={components}
         >

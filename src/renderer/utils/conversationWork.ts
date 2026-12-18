@@ -305,6 +305,10 @@ export interface PartitionedTurnBlocks {
   final: TurnBlock[]
 }
 
+export function isMonitorBlock(block: TurnBlock): boolean {
+  return block.type === 'event' && block.event.kind === 'monitor'
+}
+
 function blockHasWork(block: TurnBlock): boolean {
   if (block.type === 'tool-group') return block.items.length > 0
   if (block.type === 'event') return block.event.kind === 'thinking' || block.event.kind === 'start'
@@ -317,6 +321,22 @@ function endsWithFailedTool(block: TurnBlock, results: Map<string, Event>): bool
 }
 
 export function partitionTurnBlocks(
+  blocks: TurnBlock[],
+  results: Map<string, Event>,
+  finalPhaseStartId?: string,
+): PartitionedTurnBlocks {
+  if (!blocks.some(isMonitorBlock)) return partitionReply(blocks, results, finalPhaseStartId)
+  // 回调可以晚于最终答复，不能用其位置决定答复的折叠边界。
+  const reply = partitionReply(blocks.filter(b => !isMonitorBlock(b)), results, finalPhaseStartId)
+  const work = new Set(reply.process)
+  const process = blocks.filter(b => isMonitorBlock(b) || work.has(b))
+  if (reply.collapsible) return { ...reply, process }
+  const start = reply.leading.findIndex(b => b.type !== 'command-divider' && !(b.type === 'event' && b.event.kind === 'user'))
+  const split = start < 0 ? reply.leading.length : start
+  return { collapsible: true, leading: reply.leading.slice(0, split), process, final: reply.leading.slice(split) }
+}
+
+function partitionReply(
   blocks: TurnBlock[],
   results: Map<string, Event>,
   finalPhaseStartId?: string,
@@ -480,6 +500,7 @@ export function summarizeWorkProcess(
 ): WorkProcessSummary {
   let thinkingCount = 0
   let narrationCount = 0
+  let monitorCount = 0
   let reads = 0
   let searches = 0
   let edits = 0
@@ -521,6 +542,7 @@ export function summarizeWorkProcess(
       const ev = block.event
       touchTime(ev.time)
       if (ev.kind === 'thinking') thinkingCount++
+      else if (ev.kind === 'monitor') monitorCount++
       else if (ev.kind === 'start') visitTool(ev)
       else if (ev.kind === 'assistant' && ev.text.trim()) narrationCount++
     }
@@ -534,6 +556,7 @@ export function summarizeWorkProcess(
 
   const parts: string[] = []
   if (thinkingCount > 0) parts.push(`思考 ${thinkingCount} 次`)
+  if (monitorCount > 0) parts.push(`监控 ${monitorCount} 条`)
   const toolParts: string[] = []
   if (reads > 0) toolParts.push(`读取 ${reads}`)
   if (searches > 0) toolParts.push(`搜索 ${searches}`)

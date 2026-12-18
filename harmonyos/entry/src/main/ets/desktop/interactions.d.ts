@@ -72,5 +72,6 @@ export interface QuestionAction { type:string; index?:number; text?:string }
 export interface KeyStep { data:string; delayMs:number }
 export function parseTerminalPromptLines(lines:string[], styledLines?:string[]): Question | undefined;
 export function buildPromptKeystrokes(question:Question,action:QuestionAction): KeyStep[];
-export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean,terminalIdle?:boolean,hasPendingNewTurn?:boolean): Message[];
+export function initialTurnIndex(records:Message[]): number;
+export function conversationRows(records:Message[],active:boolean,autoCollapse:boolean,overrides:Record<string,boolean>,backgroundLabel?:string,terminalBusy?:boolean,terminalIdle?:boolean,hasPendingNewTurn?:boolean,firstTurn?:number): Message[];
 export function activeAgentRefs(records:Message[]): ActiveAgentRef[];

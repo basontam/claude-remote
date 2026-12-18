@@ -185,6 +185,46 @@ describe('终端交互询问解析器 (terminalPrompt)', () => {
     expect(prompt!.options[3].freeText).toBe(true)
   })
 
+  it.each([
+    ['❯ 1. Submit answers', 'Enter to select · Esc to cancel'],
+    ['❯ Submit answers', 'Enter to confirm · Esc to cancel'],
+    ['  1. Submit answers', 'Enter to submit · Esc to cancel'],
+    ['', 'Enter to submit · Esc to cancel'],
+    ['', 'Enter to\nsubmit · Esc to cancel'],
+    ['', 'Press Enter to submit'],
+    ['❯ 1. Submit answers\n  2. Cancel', 'Enter to submit · Esc to cancel'],
+  ])('AskUserQuestion 复核页保留明确的提交操作 %s %s', (actions, hint) => {
+    const prompt = parseTerminalPromptLines([
+      'Review your answers', '  • Format? → PDF', '', ...actions.split('\n'), ...hint.split('\n'),
+    ])
+    expect(prompt?.kind).toBe('question')
+    expect(prompt?.isSubmitTab).toBe(true)
+    expect(prompt?.contextLines).toContain('• Format? → PDF')
+    expect(buildPromptKeystrokes(prompt!, { type: 'submit' }).map(s => s.data)).toEqual(['\r'])
+  })
+
+  it('复核页光标在取消时先导航，只有同一问卷选中提交后才发回车', async () => {
+    const page = (cancel: boolean) => parseTerminalPromptLines([
+      'Review your answers', '  • Format? → PDF', '',
+      cancel ? '  1. Submit answers' : '❯ 1. Submit answers',
+      cancel ? '❯ 2. Cancel' : '  2. Cancel', 'Enter to select · Esc to cancel',
+    ])!
+    const keys: string[] = []
+    await dispatchPromptAction(page(true), { type: 'submit' }, () => true, () => page(!keys.length),
+      async key => { keys.push(key); return true })
+    expect(keys).toEqual(['\x1b[A', '\r'])
+    await expect(dispatchPromptAction(page(true), { type: 'submit' }, () => true, () => page(false),
+      async key => { keys.push(key); return true })).rejects.toThrow('stale prompt')
+    expect(keys).toHaveLength(2)
+  })
+
+  it('非问卷、重绘残帧和没有明确提交动作的页面不能当成提交页', () => {
+    expect(parseTerminalPromptLines(['Normal text', 'Enter to submit · Esc to cancel'])).toBeUndefined()
+    expect(parseTerminalPromptLines(['Review your answers', '❯ 1. Cancel', 'Enter to select · Esc to cancel'])).toBeUndefined()
+    expect(parseTerminalPromptLines(['Review your answers', '❯ 1. [ ] Submit', 'Enter to select · Esc to cancel'])).toBeUndefined()
+    expect(parseTerminalPromptLines(['Review your answers', 'Enter to select · Esc to cancel'])).toBeUndefined()
+  })
+
   it('识别 AskUserQuestion 单选问题、多题进度页签、选项说明和自定义输入', () => {
     const prompt = parseTerminalPromptLines([
       '────────────────────────────────────────────────────────────────',

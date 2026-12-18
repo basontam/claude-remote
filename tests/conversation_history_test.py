@@ -33,6 +33,99 @@ class TranscriptTests(unittest.TestCase):
         row.update(extra)
         return json.dumps(row).encode() + b"\n"
 
+    def test_long_user_line_crossing_first_scan_block_is_not_skipped(self):
+        before = self.line("before")
+        user = self.line("", type="user", message={"content": "x" * 300000})
+        data = before + user + self.line("after")
+        start, count = history.find_turn_start(io.BytesIO(data), len(data), self.sid, 1, len(data), time.monotonic() + 2)
+        self.assertEqual((start, count), (len(before), 1))
+
+    def test_slow_manifest_does_not_block_transcript_or_cross_file_changes(self):
+        from datetime import datetime, timezone
+        from threading import Event
+
+        root = "/opt/claude-code/workspace/test"
+        for changed in (False, True):
+            release, notified = Event(), Event()
+            self.log.write_bytes(self.line("before"))
+            base = history.page(self.req)
+            with self.log.open("ab") as f:
+                f.write(self.line("", type="user", cwd=root, message={"content": "hello"},
+                                  timestamp=datetime.now(timezone.utc).isoformat()))
+            req = dict(self.req, root=root, identity=base["identity"], offset=base["offset"], watch=True, asyncSamples=True)
+
+            class Output(io.StringIO):
+                def flush(self):
+                    if "transcriptChanged" in self.getvalue():
+                        notified.set()
+
+            out = Output()
+
+            def manifest(*_):
+                if not release.wait(3):
+                    raise ValueError("blocked")
+                return dict(directory="test", files={})
+
+            def requests():
+                yield json.dumps(req).encode()
+                first = json.loads(out.getvalue().splitlines()[0])
+                self.assertEqual(first["sampling"], "start")
+                self.assertEqual(first["events"][-1]["text"], "hello")
+                req["offset"] = first["offset"]
+                yield json.dumps(req).encode()
+                self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["sampling"], "waiting")
+                if changed:
+                    with self.log.open("ab") as f:
+                        f.write(self.line("later"))
+                release.set()
+                self.assertTrue(notified.wait(2))
+                yield json.dumps(req).encode()
+
+            with patch.object(history.sys, "stdin") as stdin, \
+                    patch.object(history, "watch_transcript", return_value=None), \
+                    patch.object(history, "project_manifest", side_effect=manifest), patch.object(history.sys, "stdout", out):
+                stdin.buffer = requests()
+                history.serve()
+            last = json.loads(out.getvalue().splitlines()[-1])
+            if changed:
+                self.assertNotIn("sample", last)
+            else:
+                self.assertEqual(last["sample"]["edge"], "start")
+
+    def test_bash_description_is_separate_from_command_and_background_flag(self):
+        for background in (False, True):
+            command = dict(command="printf 42", description="Decompose monthly unit totals")
+            if background:
+                command["run_in_background"] = True
+            row = dict(type="assistant", message=dict(content=[
+                dict(type="tool_use", id="toolu_01", name="Bash", input=command)]))
+            start, = history.events(row, self.sid, 0)
+            self.assertEqual(start["kind"], "start")
+            self.assertEqual(start["text"], "printf 42")
+            self.assertEqual(start.get("description"), command["description"])
+            self.assertEqual(start.get("background", False), background)
+
+    def test_paste_receipt_and_display_share_the_original_multiline_body(self):
+        text = "主题：\n  数据 <b>保留</b>\n结论"
+        wrapped = '\n\n<pasted_content id="81ce">\n' + text + '\n</pasted_content id="81ce">\n'
+        for row in [
+            dict(type="user", message=dict(content=wrapped)),
+            dict(type="queue-operation", operation="enqueue", content=wrapped),
+            dict(type="attachment", attachment=dict(type="queued_command", prompt=wrapped,
+                 commandMode="prompt", humanTurn=True, source_uuid="cmd1")),
+        ]:
+            item, = history.events(row, self.sid, 45)
+            self.assertEqual((item["text"], item["historyText"], item["logOffset"]), (text, text, 45))
+        for raw in [wrapped.replace('/pasted_content id="81ce"', '/pasted_content id="1234"'),
+                    "示例：" + wrapped, wrapped + "其他内容", wrapped.strip()]:
+            item, = history.events(dict(type="user", message=dict(content=raw)), self.sid, 0)
+            self.assertEqual(item["historyText"], raw)
+        answer, = history.events(dict(type="assistant", message=dict(content=wrapped)), self.sid, 0)
+        self.assertEqual(answer["text"], wrapped)
+        long = "一" * 64001
+        item, = history.events(dict(type="user", message=dict(content=wrapped.replace(text, long))), self.sid, 0)
+        self.assertEqual(item["historyDigest"], hashlib.sha256(long.encode()).hexdigest())
+
     def test_agent_dispatch_is_distinct_from_completion(self):
         start = dict(type="assistant", message=dict(content=[dict(type="tool_use", id="toolu_01", name="Agent",
                      input=dict(description="复核报表",prompt="检查工作簿",run_in_background=True))]))
@@ -49,6 +142,26 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(agent(fake)["kind"],"user")
         self.assertNotIn("childId", agent(notice)["agent"])
         self.assertEqual(agent(notice)["id"],agent(dict(type="user",promptSource="system",origin={},message=dict(content=body)))["id"])
+
+    def test_monitor_event_is_work_only_on_consumption(self):
+        body = ('<task-notification>\n<task-id>job42</task-id>\n'
+                '<summary>Monitor event: "构建进度"</summary>\n'
+                '<event>第一行\n第二行 &lt; 3</event>\n</task-notification>')
+        origin = dict(kind="task-notification", producer="monitor")
+        user = dict(type="user", promptSource="system", origin=origin, message=dict(content=body))
+        attachment = dict(type="attachment", attachment=dict(type="queued_command", origin=origin, prompt=body))
+        for operation in ("enqueue", "remove", "dequeue"):
+            self.assertFalse(history.events(dict(type="queue-operation", operation=operation, content=body), self.sid, 1))
+        for row in (user, attachment, dict(user, message=dict(content=[dict(type="text", text=body)]))):
+            item, = history.events(row, self.sid, 2)
+            self.assertEqual((item["kind"], item["description"], item["text"]),
+                             ("monitor", "构建进度", "第一行\n第二行 < 3"))
+            self.assertNotIn("history", item)
+            self.assertNotIn("agent", item)
+            self.assertFalse(history.is_real_human_user_row(row, self.sid))
+        literal, = history.events(dict(type="user", message=dict(content=body)), self.sid, 3)
+        self.assertEqual((literal["kind"], literal["text"]), ("user", body))
+        self.assertEqual(history.events(dict(user, message=dict(content="<task-notification>")), self.sid, 4), [])
 
     def test_agent_notice_with_child_id_and_no_tool_use_id(self):
         for original, expected in (("completed", "completed"), ("failed", "failed"),
@@ -623,6 +736,22 @@ class TranscriptTests(unittest.TestCase):
         healed_notices = {e["agent"]["key"]: e["agent"]["phase"] for e in healed["events"] if e.get("agent", {}).get("record") == "notice"}
         self.assertEqual(healed_notices.get("toolu_agent_a"), "completed")
         self.assertEqual(healed_notices.get("toolu_agent_b"), "completed")
+
+    def test_new_notice_does_not_skip_cached_runs_with_same_child(self):
+        def notice(tool, minute):
+            body = (f"<task-notification><task-id>child</task-id><tool-use-id>{tool}</tool-use-id>"
+                    "<status>completed</status></task-notification>")
+            return self.line("", type="queue-operation", operation="enqueue", content=body,
+                             timestamp=f"2026-01-01T00:{minute:02}:00Z")
+
+        self.log.write_bytes(notice("foreign", 1) + notice("foreign", 3))
+        cached = history.page(self.req)
+        with self.log.open("ab") as stream:
+            stream.write(notice("new", 5))
+        healed = history.page(dict(self.req, identity=cached["identity"], offset=cached["offset"],
+                                   reconcileAgents=[dict(key=k, childId="child") for k in ("old", "new")]))
+        self.assertEqual({e["agent"]["key"]: e["time"] for e in healed["events"]},
+                         {"foreign": "2026-01-01T00:01:00Z", "new": "2026-01-01T00:05:00Z"})
 
     def test_thinking_summary_updates_emit_assistant_and_resumed_agent_emits_spawn(self):
         summary_row = json.loads(self.line(

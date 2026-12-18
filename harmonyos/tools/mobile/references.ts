@@ -74,6 +74,7 @@ export function markdownBlocks(text:string,cwd:string,root:string) {
 }
 
 import { highlightCode } from '../../../src/renderer/utils/codeHighlight'
+import { parseBoxDiagram } from '../../../src/renderer/utils/boxDiagram'
 import { managedSiblingProjectRoot, referencePattern, resolveReference, resolveSiblingReference } from '../../../src/shared/conversation'
 import { implicitValue, isCommandWithArgs } from '../../../src/renderer/utils/implicitPath'
 
@@ -183,7 +184,8 @@ function flattenJsonNodes(rootVal: unknown): JsonNodeItem[] {
 }
 
 function parseMarkdownSlice(text:string,cwd:string,root:string):Block[] {
-  const tree=parser.parse(preprocessMathMarkdown(text))
+  const source=preprocessMathMarkdown(text)
+  const tree=parser.parse(source)
   const definitions=new Map<string,string>()
   function collect(n:any) {
     if(n.type==='definition') definitions.set(n.identifier,n.url)
@@ -297,6 +299,19 @@ function parseMarkdownSlice(text:string,cwd:string,root:string):Block[] {
   const out:Block[]=[]
   function visit(n:any,target:Block[],indent=0,prefix='',quote=false,taskChecked?:boolean) {
     if(n.type==='definition' || n.type==='html') return
+    if (n.type==='code' || (n.type==='paragraph' && n.position)) {
+      const raw = n.type==='code' ? n.value : source.slice(n.position.start.offset,n.position.end.offset)
+      const bands = parseBoxDiagram(raw)
+      if (bands) {
+        for (const band of bands) {
+          const rows = band.kind==='table' ? band.rows : [band.columns.map(col => col.join('\n').trim())]
+          const cells = rows.map(row => row.map(value => [{text:value}]))
+          target.push({kind:'table',language:'',align:tableAlign(Array(rows[0].length).fill(null),cells),
+            depth:0,indent,prefix,quote,runs:[],cells})
+        }
+        return
+      }
+    }
     if(n.type==='footnoteDefinition') {
       const idLabel = '[' + String(n.label || n.identifier || '') + ']'
       const fnBlocks: Block[] = []

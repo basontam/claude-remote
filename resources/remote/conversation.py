@@ -2,6 +2,7 @@
 import difflib
 import base64
 import hashlib
+from html import unescape
 import json
 import os
 import re
@@ -322,9 +323,8 @@ def reconcile_agent_notices(f, scan_start, scan_end, sid, wanted_keys, wanted_ta
                 if phase in TERMINAL_AGENT_PHASES and ((tool and tool in wanted_keys) or (task and task in wanted_tasks)):
                     if not tool and task and task in task_to_key:
                         ag["key"] = task_to_key[task]
-                    prev = found.get(notice["id"])
-                    if not prev or (notice.get("time") or "") >= (prev.get("time") or ""):
-                        found[notice["id"]] = notice
+                    # 队列通知之后可能延迟写入主记录，必须沿用首次通知时间。
+                    found.setdefault(notice["id"], notice)
                 continue
         role = row.get("type")
         msg_obj = row.get("message") if isinstance(row.get("message"), dict) else {}
@@ -390,6 +390,22 @@ def prompt_text(content):
                      and block["text"].strip()) if isinstance(content, list) else ""
 
 
+# CLI 为整段粘贴附加两行空白和成对的临时 ID。只解开完整的用户输入封套，
+# 同一份内容用于展示、发件箱回执和长文本摘要，不改写原始日志。
+_PASTED_PROMPT = re.compile(
+    r'\A\r?\n\r?\n<pasted_content id="([0-9a-fA-F]{4})">\r?\n'
+    r'(.+?)\r?\n</pasted_content id="\1">\r?\n\Z', re.DOTALL)
+
+
+def user_prompt_body(text):
+    if not text.startswith(("\n\n<pasted_content ", "\r\n\r\n<pasted_content ")):
+        return text
+    match = _PASTED_PROMPT.fullmatch(text)
+    if match and '<pasted_content ' not in match[2] and match[2].strip():
+        return match[2]
+    return text
+
+
 def prompt_fields(text, position, kind):
     fields = dict(history=kind, logOffset=position)
     if len(text) > 64000:
@@ -432,6 +448,7 @@ def native_queue_record(row, position):
         return
     if value.get("commandMode") not in (None, "prompt") or not human_prompt(value, text) or not human_prompt(row, text):
         return
+    text = user_prompt_body(text)
     native = dict(operation=operation)
     if command_id:
         native["commandId"] = command_id
@@ -445,12 +462,40 @@ def native_queue_record(row, position):
                 text=bounded(text, 64000), **prompt_fields(text, position, history))
 
 
+def monitor_events(row, position):
+    # 只读已消费的系统通知。enqueue 没有可靠的来源标记，同一事件稍后会作为消息或附件出现。
+    if row.get("type") == "user" and row.get("promptSource") == "system":
+        source = row
+        content = (row.get("message") or {}).get("content")
+    elif row.get("type") == "attachment" and (row.get("attachment") or {}).get("type") == "queued_command":
+        source = row["attachment"]
+        content = source.get("prompt")
+    else:
+        return None
+    origin = source.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "task-notification":
+        return None
+    body = prompt_text(content).strip()
+    event = re.search(r"<event>(.*?)</event>", body, re.S)
+    if not event or not event[1].strip():
+        return []
+    summary = re.search(r"<summary>(.*?)</summary>", body, re.S)
+    title = unescape(summary[1]).strip() if summary else ""
+    title = re.sub(r"^Monitor event:\s*", "", title).strip('"')
+    return [dict(kind="monitor", id=str(row.get("uuid") or position) + ":0",
+                 time=row.get("timestamp") or "", cwd=bounded(row.get("cwd"), 3000),
+                 description=bounded(title, 600), text=bounded(unescape(event[1].strip())))]
+
+
 def events(row, sid, position, config="", backup_cache=None, budget=None, deadline=None, root=None, skip_snapshots=False):
     if row.get("sessionId", sid) != sid or row.get("isSidechain") or row.get("isMeta"):
         return []
     notice = agent_notice(row)
     if notice:
         return [notice]
+    monitor = monitor_events(row, position)
+    if monitor is not None:
+        return monitor
     role = row.get("type")
     if role in ("queue-operation", "attachment"):
         queued = native_queue_record(row, position)
@@ -526,6 +571,11 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
     prompt = role == "user" and human_prompt(row, full_text) and not any(
         row.get(flag) for flag in ("isCompactSummary", "isVisibleInTranscriptOnly", "isSynthetic", "toolUseResult", "sourceToolAssistantUUID")
     ) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
+    if prompt and "<pasted_content " in full_text:
+        blocks = [dict(block, text=user_prompt_body(block["text"]))
+                  if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+                  else block for block in blocks]
+        full_text = prompt_text(blocks)
     result = []
     for index, b in enumerate(blocks):
         if not isinstance(b, dict):
@@ -570,13 +620,13 @@ def events(row, sid, position, config="", backup_cache=None, budget=None, deadli
                 if parsed_todos:
                     todos = parsed_todos
             is_bg_shell = name == "Bash" and inp.get("run_in_background") is True
-            bg_desc = bounded(inp.get("description"), 200) if is_bg_shell else ""
+            shell_description = bounded(inp.get("description"), 200) if name == "Bash" else ""
             result.append(dict(common, kind="start", tool=b.get("id"), name=name, path=path,
                                text=bounded(inp.get("command") or path or inp.get("description") or name),
                                before=bounded(inp.get("old_string")), after=bounded(inp.get("new_string")),
                                **({"todos": todos} if todos else {}),
                                **({"background": True} if is_bg_shell else {}),
-                               **({"description": bg_desc} if bg_desc else {})))
+                               **({"description": shell_description} if shell_description else {})))
         elif role == "user" and kind == "tool_result":
             payload = row.get("toolUseResult")
             meta = payload if isinstance(payload, dict) else {}
@@ -707,14 +757,15 @@ def recent_start(stream, end, sid, turn_limit, window_bytes=128 * 1024):
 
 
 def find_turn_start(stream, end, sid, turn_limit, max_scan_bytes, deadline):
-    """快速按 4MB 块向前回溯，定位第 turn_limit 条真实人类提问的字节起点（跳过工具与大体积噪声行）。"""
+    """从尾部小块开始，逐步扩大到 4MB 向前回溯，定位第 turn_limit 条真实人类提问的字节起点（跳过工具与大体积噪声行）。"""
     pos = end
     turns = 0
     last_turn_pos = None
     scanned = 0
-    chunk_bytes = 4 * 1024 * 1024
+    chunk_bytes = 256 * 1024
     while pos > 0 and scanned < max_scan_bytes and time.monotonic() < deadline:
-        floor = max(0, pos - chunk_bytes)
+        floor = max(0, pos - min(chunk_bytes, max_scan_bytes - scanned))
+        chunk_bytes = min(chunk_bytes * 4, 4 * 1024 * 1024)
         stream.seek(max(0, floor - 1))
         if floor and stream.read(1) != b"\n":
             stream.readline(pos - floor)
@@ -723,6 +774,12 @@ def find_turn_start(stream, end, sid, turn_limit, max_scan_bytes, deadline):
             chunk_start = complete_boundary(stream, pos - 1)
             if chunk_start >= pos:
                 break
+            # 与 read_slice 的单行上限一致。超大行留给它分块跳过并发出提示。
+            if pos - chunk_start > 16 * 1024 * 1024:
+                scanned += pos - chunk_start
+                pos = chunk_start
+                continue
+            stream.seek(chunk_start)
         data = stream.read(pos - chunk_start)
         lines = data.split(b"\n")
         cur = pos
@@ -775,7 +832,7 @@ def slim_history_events(evts):
     return evts
 
 
-def page(req, watch=None):
+def page(req, watch=None, defer_sample=None):
     sid = req["sid"]
     if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", sid):
         raise ValueError("无效会话 ID")
@@ -1000,10 +1057,11 @@ def page(req, watch=None):
                 if c:
                     req_tasks.add(c)
                     child_to_keys.setdefault(c, set()).add(k)
-            done_keys, done_tasks = terminal_resolved_in(output, req_keys, req_tasks)
+            done_keys, _ = terminal_resolved_in(output, req_keys, req_tasks)
             rem_keys, rem_tasks, rem_task_to_key = set(), set(), {}
             for k, c in resolved_pairs:
-                if k in done_keys or (c and c in done_tasks):
+                # 同一个 childId 的新通知不能代替此前多次续跑的完成通知。
+                if k in done_keys:
                     continue
                 rem_keys.add(k)
                 if c:
@@ -1024,7 +1082,7 @@ def page(req, watch=None):
                             seen_ids.add(ev["id"])
                             output.append(ev)
         # 只在看到轮初输入、尚无工具，或看到有基线的结束事件时采样。旧日志不能重建现场。
-        tail = [e for e in output if e["kind"] not in ("snapshot","agent","native-queue","thinking") and e.get("history") != "queued_command"]
+        tail = [e for e in output if e["kind"] not in ("snapshot","agent","native-queue","thinking","monitor") and e.get("history") != "queued_command"]
         if before is not None or reset or not tail or f.tell() != info.st_size or root != os.path.normpath(root) or not root.startswith("/opt/claude-code/workspace/"):
             return page_data
         last = tail[-1]
@@ -1037,11 +1095,27 @@ def page(req, watch=None):
             stamp = datetime.fromisoformat(last["time"].replace("Z", "+00:00"))
             if not stamp.tzinfo or not 0 <= time.time() - stamp.timestamp() < 30:
                 return page_data
-            sample = project_manifest(root, int(stamp.timestamp() * 1_000_000_000))
-            if signature(info) == signature(os.stat(found[0], follow_symlinks=False)):
-                row_id = last["id"].split(":")[0]
-                event = next(e["id"] for e in tail if e["id"].split(":")[0] == row_id) if begin else last["id"]
-                page_data["sample"] = dict(sample, edge="start" if begin else "end", root=root, event=event)
+            row_id = last["id"].split(":")[0]
+            event = next(e["id"] for e in tail if e["id"].split(":")[0] == row_id) if begin else last["id"]
+            edge = "start" if begin else "end"
+            path, boundary = found[0], int(stamp.timestamp() * 1_000_000_000)
+
+            def collect():
+                try:
+                    sample = project_manifest(root, boundary)
+                    if signature(info) == signature(os.stat(path, follow_symlinks=False)):
+                        return dict(sample, edge=edge, root=root, event=event)
+                except (OSError, ValueError, RecursionError):
+                    pass
+                return None
+
+            if defer_sample is not None:
+                defer_sample(collect)
+                page_data["sampling"] = edge
+            else:
+                sample = collect()
+                if sample:
+                    page_data["sample"] = sample
         except (OSError, ValueError, RecursionError):
             pass
         return page_data
@@ -1067,7 +1141,20 @@ def watch_transcript(stream):
 
 
 def serve():
-    """每次读取至多通知一次，客户端仍以自己的游标增量取数。"""
+    """正文先返回。文件核对完成后唤醒同一游标，不能跨日志或项目复用。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+    executor = ThreadPoolExecutor(max_workers=1)
+    output_lock = Lock()
+    pending = None
+
+    def emit(line):
+        with output_lock:
+            print(line, flush=True)
+
+    def changed(_=None):
+        emit('{"transcriptChanged":true}')
+
     for line in sys.stdin.buffer:
         fd = None
 
@@ -1078,17 +1165,42 @@ def serve():
         try:
             try:
                 req = json.loads(line)
-                reply = page(req, arm if req.get("watch") else None)
+                jobs = []
+                scope = (req["sid"], req["config"], req.get("root"))
+                defer = jobs.append if req.get("asyncSamples") and req.get("watch") else None
+                reply = page(req, arm if req.get("watch") else None, defer)
+                if pending is not None:
+                    owner, future = pending
+                    if reply["reset"] or owner != (scope, reply["identity"], req.get("offset")):
+                        future.cancel()
+                        pending = None
+                    elif future.done():
+                        sample = future.result()
+                        if sample:
+                            reply["sample"] = sample
+                        pending = None
+                    elif reply["offset"] == req.get("offset") and not jobs:
+                        reply["sampling"] = "waiting"
+                    else:
+                        future.cancel()
+                        pending = None
+                if jobs:
+                    if pending is not None:
+                        pending[1].cancel()
+                    future = executor.submit(jobs[0])
+                    pending = ((scope, reply["identity"], reply["offset"]), future)
+                    future.add_done_callback(changed)
             except (OSError, ValueError) as exc:
                 reply = {"error": str(exc)}
-            print(json.dumps(reply, ensure_ascii=False), flush=True)
+            emit(json.dumps(reply, ensure_ascii=False, separators=(",", ":")))
             if fd is not None and not reply.get("error") and not reply.get("more"):
                 ready, _, _ = select.select([sys.stdin.buffer, fd], [], [])
                 if fd in ready and sys.stdin.buffer not in ready:
-                    print('{"transcriptChanged":true}', flush=True)
+                    changed()
         finally:
             if fd is not None:
                 os.close(fd)
+    executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

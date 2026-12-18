@@ -408,7 +408,7 @@ export struct ChatMarkdown {
               this.richText(
                 cell,
                 layout.cellSize,
-                index === 0,
+                index === 0 && b.cells.length > 1,
                 false,
                 b.align[col] === 'center' ? TextAlign.Center : b.align[col] === 'right' ? TextAlign.End : TextAlign.Start
               )
@@ -420,7 +420,7 @@ export struct ChatMarkdown {
         }
         .width(layout.scrollable ? layout.totalWidth : '100%')
         .alignItems(VerticalAlign.Top)
-        .backgroundColor(index === 0 ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
+        .backgroundColor(index === 0 && b.cells.length > 1 ? $r('sys.color.comp_background_tertiary') : Color.Transparent)
         if (index < b.cells.length - 1) {
           Divider().color($r('sys.color.comp_divider')).width(layout.scrollable ? layout.totalWidth : '100%')
         }

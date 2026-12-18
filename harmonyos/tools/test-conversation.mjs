@@ -7,7 +7,7 @@ async function load(file,plugins=[]) {
   const out=await build({entryPoints:[file],bundle:true,format:'esm',write:false,platform:'node',plugins,resolveExtensions:['.ets','.ts','.js'],loader:{'.ets':'ts'}})
   return import('data:text/javascript;base64,'+Buffer.from(out.outputFiles[0].contents).toString('base64'))
 }
-const {reconcileGuides}=await load('entry/src/main/ets/services/Outbox.ets',[{name:'native-test-imports',setup(b){
+const {reconcileGuides,needsTranscriptRefresh,matchesReceipt}=await load('entry/src/main/ets/services/Outbox.ets',[{name:'native-test-imports',setup(b){
   b.onResolve({filter:/^@kit\./},args=>({path:args.path,namespace:'unit'}))
   b.onLoad({filter:/.*/,namespace:'unit'},()=>({contents:'export const cryptoFramework={},util={},image={},fileIo={},fileUri={},picker={},photoAccessHelper={};'}))
 }}])
@@ -20,6 +20,16 @@ assert.equal(held[0].guide,'accepted')
 const consumed={...ack,history:'queued_command'}
 assert.equal(reconcileGuides(held,[{...consumed,nativeQueue:{commandId:'other'}}],'ledger','pane'),held)
 assert.deepEqual(reconcileGuides(held,[consumed],'ledger','pane'),[])
+assert.equal(matchesReceipt({historyDigest:'new',text:'same'},'same','old'),false)
+assert.equal(matchesReceipt({historyDigest:'new',text:'short'},'full','new'),true)
+assert.equal(matchesReceipt({historyText:'a\r\nb'},'a\nb'),true)
+const firstGuide={...waiting,log:'absent:first',guide:'uncertain',uncertain:true}
+assert.deepEqual(reconcileGuides([firstGuide],[consumed],'real','pane','first'),[])
+assert.deepEqual(reconcileGuides([firstGuide],[consumed],'real','pane','other'),[firstGuide])
+const oldEvent={kind:'user',text:'<task-notification><event>work</event></task-notification>'}
+assert.equal(needsTranscriptRefresh([oldEvent]),true)
+assert.equal(needsTranscriptRefresh([{...oldEvent,history:'user_message'}]),false)
+assert.equal(needsTranscriptRefresh([{kind:'user',text:'\n\n<pasted_content id="abcd">\n正文\n</pasted_content id="abcd">\n'}]),true)
 const {messageFiles,attachmentFiles,markdownBlocks}=await load('entry/src/main/ets/desktop/references.js')
 const root='/opt/claude-code/workspace/mobile-test'
 const refs=messageFiles('[打开](docs/guide.md#L42)\n\n```\nsecret.txt\n```',root,root)
@@ -29,10 +39,26 @@ const mixedReply='产物：out/report_v1.pptx、out/report_v1.pdf，工程在 `p
 const mixedRefs=messageFiles(mixedReply,root,root)
 assert.deepEqual(attachmentFiles(mixedRefs).map(r=>r.path),['out/report_v1.pptx','out/report_v1.pdf'])
 assert.ok(!mixedRefs.some(r=>r.path.includes('pˢ') || r.path.endsWith('/2') || r.path.includes('build.sh v2')))
-const {conversationRows: harmonyRows}=await load('entry/src/main/ets/desktop/interactions.js')
+const {conversationRows: harmonyRows,initialTurnIndex}=await load('entry/src/main/ets/desktop/interactions.js')
 const ios = process.argv.includes('--ios')
   ? runInNewContext(readAsset(new URL('../../ios/App/ConversationEngine.txt',import.meta.url),'utf8')+';Harmony')
   : undefined
+const repeated = Array.from({length:8}, (_,i)=>[
+  {kind:'user',id:'u'+i,text:'继续',logOffset:i},
+  {kind:'assistant',id:'a'+i,text:'收到'},
+  {kind:'end',id:'e'+i,text:''}
+]).flat()
+repeated.push({kind:'assistant',id:'continuation',text:'核对完成'},{kind:'end',id:'end',text:''})
+assert.equal(initialTurnIndex(repeated),2)
+const userIds = rows => rows.filter(r=>r.kind==='user').map(r=>r.id)
+for (const start of [2,0]) {
+  const expected = Array.from({length:8-start},(_,i)=>'u'+(i+start))
+  assert.deepEqual(userIds(harmonyRows(repeated,false,true,{},'',false,false,false,start)),expected)
+  if (ios) {
+    assert.equal(ios.initialTurnIndex(repeated),2)
+    assert.deepEqual(userIds(JSON.parse(ios.project(repeated,false,true,{},'',false,'/workspace/claude',false,false,start))),expected)
+  }
+}
 let comparisons = 0
 function conversationRows(records,active,fold,overrides,background='',busy=false,idle=false,pendingNew=false) {
   const rows = harmonyRows(records,active,fold,overrides,background,busy,idle,pendingNew)
@@ -66,6 +92,34 @@ assert.equal(attachmentMessage(messageWithAttachments('',[file]),root,[file]).bo
 console.log('PASS desktop attachment payload and compact display')
 
 const {chatMarkdown}=await load('entry/src/main/ets/desktop/references.js')
+const diagram='┌─────┐\n│ 说明 │\n├──┬──┤\n│甲│乙│\n├──┴──┤\n│项目 | 数量│\n│合计 | 2│\n└─────┘'
+for (const source of [diagram,'~~~text\n'+diagram+'\n~~~']) {
+  const bands=chatMarkdown(source)
+  assert.deepEqual(bands.map(b=>b.kind),['table','table','table'])
+  assert.equal(bands[1].cells[0][1][0].text,'乙')
+  assert.equal(bands[2].cells[1][1][0].text,'2')
+}
+assert.equal(chatMarkdown('~~~\n┌─────┐\n│片段│\n~~~')[0].kind,'code')
+const activity={kind:'monitor',id:'monitor:0',description:'后台监控',text:'构建完成'}
+const finalAnswer={kind:'assistant',id:'reply:0',text:'Decompose monthly unit totals'}
+const thread=[records[0],finalAnswer,activity]
+const running=harmonyRows(thread,true,true,{})
+assert.equal(running[1].text,finalAnswer.text)
+assert.equal(running.at(-1).liveSteps.at(-1).text,activity.text)
+assert.match(running.at(-1).summaryHeadline,/监控 1 条/)
+const finished=harmonyRows([...thread,records[3]],false,true,{})
+assert.deepEqual(finished.map(r=>r.kind),['user','process','assistant'])
+assert.equal(finished.at(-1).text,finalAnswer.text)
+assert.equal(harmonyRows([...thread,records[3]],false,false,{}).filter(r=>r.kind==='monitor').length,1)
+const job={kind:'start',id:'job',tool:'cmd',name:'Bash',description:'核对报告',text:'do-work'}
+assert.equal(harmonyRows([records[0],job],true,true,{}).at(-1).liveSteps[0].command,'Bash · 核对报告')
+const {parseTerminalPromptLines:reviewPage,buildPromptKeystrokes:reviewKeys}=await load('entry/src/main/ets/desktop/terminalPrompt.js')
+for(const actions of [['❯ 1. Submit answers','  2. Cancel'],['❯ Submit answers'],[]]){
+  const q=reviewPage(['Review your answers','  • 格式 → PDF','',...actions,'Enter to submit · Esc to cancel'])
+  assert.ok(q?.isSubmitTab && q.options[0].isSubmit)
+  assert.deepEqual(reviewKeys(q,{type:'submit'}).map(k=>k.data),['\r'])
+}
+console.log('PASS Mac baseline: receipts, legacy cache refresh, diagrams, structured tool status, monitor folding and submit')
 const blocks=chatMarkdown('# 进度\n\n> **粗体**与 `code`\n\n1. 第一项\n2. [来源](docs/demo.md)\n\n| 项 | 值 |\n|---|---|\n| 数量 | 2 |\n\n~~~ts\nlet n = 2\n~~~',root,root)
 assert.equal(blocks[0].kind,'heading')
 assert.equal(blocks[1].quote,true)
@@ -573,6 +627,11 @@ assert.ok(remoteEts.includes("'fastForward': true") || remoteEts.includes("'fast
 assert.ok(remoteEts.includes("'reconcileAgents'") && indexEts.includes('activeAgentRefs'))
 const {activeAgentRefs}=await load('entry/src/main/ets/desktop/interactions.js')
 assert.deepEqual(activeAgentRefs([
+  {...agent('start','old','running',{childId:'resumed'}),time:'2026-12-14T01:00:00Z'},
+  {...agent('restart','new','running',{childId:'resumed'}),time:'2026-12-14T03:00:00Z'},
+  {...agent('notice','foreign','completed',{record:'notice',taskId:'resumed'}),time:'2026-12-14T02:00:00Z'},
+]),[{key:'new',childId:'resumed'}])
+assert.deepEqual(activeAgentRefs([
   agent('r1','toolu_r1','queued',{record:'spawn',name:'子任务1'}),
   agent('r2','toolu_r1','running',{childId:'child-r1'}),
   agent('r3','toolu_r2','queued',{record:'spawn',name:'子任务2'}),
@@ -706,7 +765,7 @@ assert.equal(turn1Reply?.turnStats?.totalTokens, 3620)
 assert.equal(turn1Reply?.turnStats?.finishedAt, Date.parse('2026-12-05T09:00:22.500Z'))
 assert.equal(twoTurnRows.at(-1).kind, 'live-work')
 
-// Transient English -ing focus phrases route to liveWorkRow.focusPhrase; duplicate prose collapses; thinkingSummary folds.
+// Only structured thinking summaries become the live focus phrase.
 const focusAndDupe = [
   {kind:'user',id:'fp:u',text:'检查代码',time:'2026-12-05T10:00:00.000Z'},
   {kind:'assistant',id:'fp:f1',text:'Locating MR path and imports',thinkingSummary:true,time:'2026-12-05T10:00:01.000Z'},
