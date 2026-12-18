@@ -56,6 +56,7 @@ struct Page {
 
 struct Screen: Decodable, Equatable {
     var phase, nativeInput, generation, openMenuField, catalogScope, mode, model, effort, backgroundTasks: String?
+    var effortSampledAt: Double?
     var pendingApprovalCount, attachedClients: Int?
     var canControl, canCycle, sendNow, queuedOnScreen, extendedKeys: Bool?
     var sendNowHint: String?

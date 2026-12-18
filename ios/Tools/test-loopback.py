@@ -109,6 +109,7 @@ async def main(device):
             state = sessions[sid]
             channels[command.split()[4]] = channel
             state["token"] = command.split()[4]
+            state.pop("setting",None)
             state.update(receipt="", question=False, answered=False, model="Sonnet", mode="default", effort="medium", menu="", cursor=0, checked=False)
             buffer = ""
             while True:
@@ -268,7 +269,7 @@ async def main(device):
                 state["reads"] = state.get("reads",0) + 1
                 phase = "menu" if state.get("rawPrompt") or state["question"] or state["menu"] else "busy" if req["sid"] == scrolling_sid or state.get("steerFixture") or state["receipt"] and not state["answered"] else "idle"
                 response = {"ok":True, "data":{"exclusive":True, "promptLines":["Fixture control prompt"] if state.get("rawPrompt") else question_lines(state) if state["question"] else [],
-                    "view":{"phase":phase,"nativeInput":phase,"generation":"g1","model":state["model"],"mode":state["mode"],"canCycle":phase == "idle","queuedOnScreen":state.get("queued",False),"sendNowHint":"alt+enter","effort":state["effort"],"openMenuField":state["menu"]}}}
+                    "view":{"phase":phase,"nativeInput":phase,"generation":"g1","model":state["model"],"mode":state["mode"],"canCycle":phase == "idle","queuedOnScreen":state.get("queued",False),"sendNowHint":"alt+enter","effort":state["effort"],"effortSampledAt":state["reads"]*1000,"openMenuField":state["menu"]}}}
                 if state.get("setting"):
                     # The post-switch footer omits effort. Only this binding's confirmation survives.
                     view = response["data"]["view"]
@@ -284,8 +285,13 @@ async def main(device):
                 response = {"ok":True,"data":{"mode":state["mode"],"receipt":state["mode"]}}
             elif req["op"] == "open" and req["field"] == "model":
                 state["menu"] = "model"
-                response = {"ok":True,"data":{"menu":{"revision":"models","choices":["Sonnet","Opus"]}}}
-            elif req["op"] == "apply" and req.get("field") == "model" and req.get("revision") == "models" and req.get("expectedLabel") == "Opus" and req.get("index") == 1:
+                selected = 1 if state["model"] == "Opus" else 0
+                response = {"ok":True,"data":{"menu":{"revision":"models","choices":["Sonnet","Opus"],
+                                                        "checked":selected,"modelTypes":["Sonnet 5.5","Opus 5.5"]}}}
+            elif req["op"] == "apply" and req.get("revision") == "models" and req.get("expectedLabel") == "Sonnet" and req.get("checkedModelType") == "Opus 5.5":
+                state.update(model="claude-sonnet-5-5",menu="",setting=None)
+                response = {"ok":False,"data":{"reason":"未收到此次会话级切换的回执，请在终端模式中核对"}}
+            elif req["op"] == "apply" and req.get("field") == "model" and req.get("revision") == "models" and req.get("expectedLabel") == "Opus" and req.get("index") == 1 and req.get("checkedModelType") == "Sonnet 5.5":
                 setting = {"model":"Opus","generation":"g1","at":100,"effort":"max","effortAt":100000}
                 state.update(model="Opus",menu="",setting=setting)
                 response = {"ok":True,"data":{"receipt":"Opus","model":"Opus","snapshot":{
@@ -296,7 +302,8 @@ async def main(device):
                 response = {"ok":True,"data":{"menu":{"revision":"menu1","choices":["medium","high"]},"priorReceipt":"medium"}}
             elif req["op"] == "apply" and req.get("field") == "effort" and req.get("revision") == "menu1" and req.get("index") == 1 and req.get("expectedLabel") == "high":
                 state.update(effort="high",menu="")
-                response = {"ok":True,"data":{"receipt":"high"}}
+                # Native state changed but the transient receipt scrolled away.
+                response = {"ok":False,"data":{"reason":"未收到此次会话级切换的回执，请在终端模式中核对"}}
 
         if response is None:
             channel.exit(1)

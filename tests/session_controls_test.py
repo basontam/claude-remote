@@ -1383,6 +1383,28 @@ class SelectTest(unittest.TestCase):
                 with self.assertRaisesRegex(controls.NativeOnly,"回执"):
                     ctrl.run()
 
+    def test_paginated_apply_with_hidden_notice_requires_checked_model_and_fresh_sample(self):
+        for checked, age, success in [(None, 0, False), ("Opus 5.5", 0, True),
+                                      ("Opus 5.5", 30, False), ("Sonnet 5.5", 0, False)]:
+            with self.subTest(checked=checked, age=age):
+                ctrl = self.fixture(op="apply")
+                ctrl.req.update(revision="0", index=1, targetNav=1, totalNav=3,
+                                expectedLabel="Sonnet 5.5", expectedModelType="Sonnet 5.5")
+                if checked:
+                    ctrl.req["checkedModelType"] = checked
+                types = ["Opus 5.5", "Sonnet 5.5"]
+                menu = dict(self.menu(types), modelTypes=types, moreBelow=1, totalCount=3)
+                moved = dict(menu, selected=1)
+                ctrl.read_menu = Mock(side_effect=[menu, menu, moved, moved])
+                self.samples.side_effect = lambda req: (
+                    dict(sid="test", model="claude-sonnet-5-5", sample_ts=controls.time.time()-age), {})
+                if success:
+                    self.assertEqual(ctrl.run()["model"], "claude-sonnet-5-5")
+                else:
+                    with self.assertRaisesRegex(controls.NativeOnly, "回执"):
+                        ctrl.run()
+                self.assertEqual(ctrl.keys.call_args_list.count(call("s")), 1)
+
     def test_model_alias_ids_and_prose_do_not_mix(self):
         rows = ["─────","Select model","❯ 1. Default ✔  Use the default model (currently Opus 5.5) · $4 per Mtok",
                 "  2. Opus    Opus 5.5 · Best for everyday work", "  3. My deployment    ID: gateway/model-r7",

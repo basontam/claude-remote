@@ -13,6 +13,57 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(Remote.quote("a'b"), "'a'\\''b'")
     }
 
+    func testLocalPreviewVerifiesActualMenuAndPassesCheckedModel() throws {
+        var view = Screen()
+        view.phase = "idle"; view.generation = "g"; view.model = "claude-sonnet-5-5"
+        let local = ChoiceMenu.preview("model",view:view,token:"a")
+        let opus = try XCTUnwrap(local.choices.firstIndex(of:"Opus"))
+        func live(_ labels:[String]) throws -> ChoiceMenu {
+            try ChoiceMenu(["menu":["revision":"r","checked":0,"choices":labels,
+                                    "modelTypes":["Sonnet 5.5",NSNull(),"Opus 5.5"]]],
+                           field:"model",view:view,token:"a")
+        }
+        let actual = try live(["Sonnet 5.5","Custom","Opus 5.5"])
+        XCTAssertEqual(local.resolve(opus,in:actual),2)
+        XCTAssertNil(local.resolve(opus,in:try live(["Sonnet 5.5","Opus 5.4","Opus 5.5"])))
+        XCTAssertNil(local.resolve(opus,in:try live(["Sonnet 5.5","Custom","Opus Team"])))
+        XCTAssertTrue(actual.isCurrent(0,in:view))
+        XCTAssertFalse(actual.isCurrent(2,in:view))
+        var after = view
+        after.model = "claude-opus-5-5"
+        XCTAssertTrue(actual.confirmedChange(2,from:view,to:after))
+        XCTAssertTrue(ChoiceMenu(actual.saved,field:"model",token:"a").isCurrent(2,in:after))
+        XCTAssertFalse(actual.confirmedChange(2,from:view,to:view))
+        after.generation = "other"
+        XCTAssertFalse(actual.confirmedChange(2,from:view,to:after))
+        after.generation = view.generation; after.model = "claude-opus-5-4"
+        XCTAssertFalse(actual.confirmedChange(2,from:view,to:after))
+        let request = actual.arguments(2)
+        XCTAssertEqual(request["checkedModelType"] as? String,"Sonnet 5.5")
+        XCTAssertEqual(request["expectedModelType"] as? String,"Opus 5.5")
+        XCTAssertNil(actual.arguments(nil)["checkedModelType"])
+        XCTAssertTrue(ChoiceMenu.preview("effort",view:view,token:"a").choices.contains("xhigh"))
+    }
+
+    func testEffortReconciliationNeedsSameProcessModelAndNewReading() {
+        var before = Screen()
+        before.generation = "g1"; before.phase = "idle"; before.model = "claude-opus-5-5"
+        before.effort = "high"; before.effortSampledAt = 80
+        var after = before
+        after.effort = "xhigh"; after.effortSampledAt = 90
+        let menu = ChoiceMenu.preview("effort",view:before,token:"a")
+        let target = menu.choices.firstIndex(of:"xhigh")!
+        XCTAssertTrue(menu.confirmedChange(target,from:before,to:after))
+        after.effortSampledAt = 80
+        XCTAssertFalse(menu.confirmedChange(target,from:before,to:after))
+        after.effortSampledAt = 90; after.generation = "g2"
+        XCTAssertFalse(menu.confirmedChange(target,from:before,to:after))
+        after.generation = "g1"; after.model = "Sonnet"
+        XCTAssertFalse(menu.confirmedChange(target,from:before,to:after))
+        after.model = before.model; after.effort = "max"
+        XCTAssertFalse(menu.confirmedChange(target,from:before,to:after))
+    }
+
     func testLocalChoiceLifetimeAndIsolation() throws {
         var view = Screen()
         view.phase = "idle"; view.model = "Opus"; view.catalogScope = "scope"

@@ -204,9 +204,11 @@ extension PairingTests {
         let effort = app.buttons["control-effort"]
         XCTAssertTrue(effort.waitForExistence(timeout:12))
         effort.tap()
+        XCTAssertTrue(app.buttons["刷新选项"].waitForExistence(timeout:2))
         app.buttons["high"].tap()
         expectation(for:NSPredicate(format:"value == %@", "high"),evaluatedWith:effort)
         waitForExpectations(timeout:10)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "未收到此次")).firstMatch.exists)
         effort.tap()
         XCTAssertTrue(app.buttons["刷新选项"].waitForExistence(timeout:3))
         app.buttons["取消选择"].tap()
@@ -278,6 +280,9 @@ extension PairingTests {
         expectation(for:NSPredicate(format:"exists == true AND enabled == true"),evaluatedWith:model)
         waitForExpectations(timeout:20)
         model.tap()
+        XCTAssertTrue(app.buttons["刷新选项"].waitForExistence(timeout:2))
+        app.buttons["取消选择"].tap()
+        model.tap()
         app.buttons["Opus"].tap()
         expectation(for:NSPredicate(format:"value == %@", "Opus"),evaluatedWith:model)
         waitForExpectations(timeout:10)
@@ -293,6 +298,11 @@ extension PairingTests {
         XCTAssertEqual(model.value as? String,"Opus")
         XCTAssertEqual(app.buttons["control-effort"].value as? String,"max")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS %@ AND label CONTAINS %@", "计划","已选择")).firstMatch.exists)
+        model.tap()
+        app.buttons["Sonnet"].tap()
+        expectation(for:NSPredicate(format:"enabled == true AND value == %@", "claude-sonnet-5-5"),evaluatedWith:model)
+        waitForExpectations(timeout:12)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "未收到此次")).firstMatch.exists)
         app.buttons["完成"].tap()
     }
 
