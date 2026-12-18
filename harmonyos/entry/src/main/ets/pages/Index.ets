@@ -15,6 +15,7 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { validateMessage, normalizeSteerText, validateSteerText, writablePrompt, isPeerDetachedError, isSshTransportError, isPreSendDropError, browseRootPath, Remote, Page, Host, Identity, Session, Approval, Screen, WORKSPACE, CLAUDE_WORKSPACE, ControlData, FileItem, FilePreview, SessionConflict, LifecycleQuota, ExistsBatchItem, BackgroundDetachEvent, SteerResult } from '../services/Remote';
+import { settingTitle, settingLabel, settingMenu, settingHint, modeChoices } from '../services/SessionPicker';
 import { ProcessInstance } from '../desktop/sessionProtocol';
 import { LocalStore, LocalDbStats } from '../services/LocalStore';
 import { appLog, LogEntry } from '../services/AppLog';
@@ -1228,6 +1229,7 @@ struct Index {
   @State field: string = '';
   @State choiceData: ControlData = {};
   @State risk: boolean = false;
+  private pickerToken: string = '';
   @State exclusive: boolean = false;
   @State conflict?: SessionConflict = undefined;
   @State confirmConflictAction: boolean = false;
@@ -1970,10 +1972,9 @@ struct Index {
     count += this.messages.length;
     if (this.liveWorkRow) count += 1;
     count += this.approvals.length;
-    if (this.screen.openMenuField && this.screen.canControl) count += 1;
     if (this.question && !this.approvals.length) {
       count += 1;
-    } else if (!this.question && !this.approvals.length && !this.screen.openMenuField && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
+    } else if (!this.question && !this.approvals.length && !settingMenu(this.screen) && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
       count += 1;
     }
     return count;
@@ -2072,7 +2073,7 @@ struct Index {
     return name === 'manage' || name === 'files' || name === 'matches';
   }
   private switchPanel(next: string): void {
-    const heightChanged = !!this.panel && !!next && this.isTallSheet(this.panel) !== this.isTallSheet(next);
+    const heightChanged = !!this.panel && !!next && (next === 'choices' || this.isTallSheet(this.panel) !== this.isTallSheet(next));
     if (heightChanged) {
       this.presentSheet = false;
       this.panel = next;
@@ -2259,11 +2260,13 @@ struct Index {
       }
       const prevQuestion = this.question;
       const prevQuestionId = prevQuestion?.id;
-      const parsedQuestion = data.promptLines ? parseTerminalPromptLines(data.promptLines, data.promptStyledLines) : undefined;
+      // A native settings menu owns its own sheet and never becomes a chat question.
+      const picker = settingMenu(this.screen);
+      const parsedQuestion = !picker && data.promptLines ? parseTerminalPromptLines(data.promptLines, data.promptStyledLines) : undefined;
       let question = parsedQuestion;
       if (parsedQuestion) {
         this.questionMissCount = 0;
-      } else if (prevQuestion && (this.screen.phase === 'menu' || this.screen.phase === 'approval') && this.questionMissCount < 1) {
+      } else if (!picker && prevQuestion && (this.screen.phase === 'menu' || this.screen.phase === 'approval') && this.questionMissCount < 1) {
         // Hold the active AskUserQuestion card across a single transient redraw frame so input/selection never flickers.
         this.questionMissCount += 1;
         question = prevQuestion;
@@ -2279,7 +2282,7 @@ struct Index {
         appLog.info('Prompt', 'Detected ' + question.kind + ' options=' + String(question.options.length) +
           ' tabs=' + String(question.tabs ? question.tabs.length : 0) + ' activeTab=' + String(question.activeTabIndex ?? -1) +
           ' title=' + question.title.slice(0, 60));
-      } else if (!question && data.promptLines && data.promptLines.length > 0 && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
+      } else if (!picker && !question && data.promptLines && data.promptLines.length > 0 && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) {
         const tailText = data.promptLines.slice(-8).map((s: string) => s.trim()).filter((s: string) => s.length > 0).join(' | ');
         const missKey = 'miss:' + (this.screen.phase || '') + ':' + tailText.slice(0, 80);
         if (missKey !== this.lastPromptLogKey) {
@@ -2288,7 +2291,7 @@ struct Index {
         }
       }
       this.question = question;
-      this.unparsedPromptLines = (!question && data.promptLines && (this.screen.phase === 'menu' || this.screen.phase === 'approval'))
+      this.unparsedPromptLines = (!picker && !question && data.promptLines && (this.screen.phase === 'menu' || this.screen.phase === 'approval'))
         ? data.promptLines.map((s: string) => s.trim()).filter((s: string) => s.length > 0).slice(-8)
         : [];
       if ((!published && (!wasReady || snapshot || forceScrollLatest || page.reset || page.events.length || extraReads)) ||
@@ -2965,19 +2968,45 @@ struct Index {
       this.fileActionStatus = '';
     }
   }
-  private async options(field: string, adoptOnly:boolean=false): Promise<void> {
-    try {
-      this.choiceData = await this.core.control('open', {'field':field,'adoptOnly':adoptOnly});
-    } catch (e) {
-      this.dismiss();
-      await this.refresh();
-      if (this.screen.openMenuField) this.issue = '远端选项仍打开，可在会话中继续选择。';
-      else if (!adoptOnly) throw Error((e as Error).message);
+  private openSetting(field: string): void {
+    if (this.busy) return;
+    const hint = !this.ready || !this.core.boundTo(this.selected) || this.conflict
+      ? '请先接回当前会话。' : settingHint(this.screen, field, this.exclusive);
+    if (hint) {
+      this.issue = hint;
       return;
     }
-    this.field = field; this.panel = 'choices';
+    this.issue = '';
+    this.risk = false;
+    this.field = field;
+    this.pickerToken = this.core.token;
+    this.choiceData = {};
+    this.switchPanel('choices');
+    if (field !== 'mode') void this.run(() => this.options(field));
+  }
+  private pickerConnected(): boolean {
+    if (this.panel !== 'choices') return false;
+    if (this.core.boundTo(this.selected) && this.pickerToken === this.core.token) return true;
+    this.dismiss();
+    this.issue = '会话连接已变化，请重新选择。';
+    return false;
+  }
+  private async options(field: string): Promise<void> {
+    if (!this.pickerConnected()) return;
+    try {
+      const data = await this.core.control('open', {'field':field,'adoptOnly':settingMenu(this.screen) === field});
+      if (!this.pickerConnected()) return;
+      if (!data.menu?.revision || !data.menu.choices.length) throw Error('未取得有效选项，请重试。');
+      this.choiceData = data;
+    } catch (e) {
+      if (!this.pickerConnected()) return;
+      this.dismiss();
+      await this.refresh();
+      this.issue = settingMenu(this.screen) ? '远端选项仍打开，点「＋」继续选择。' : (e as Error).message;
+    }
   }
   private async menuAction(i: number): Promise<void> {
+    if (!this.pickerConnected()) return;
     const data = this.choiceData; const menu = data.menu;
     if (!menu?.revision) throw Error('远端选项已过期');
     const args: Record<string,Object> = {'field':this.field,'revision':menu.revision};
@@ -2988,40 +3017,52 @@ struct Index {
       if (data.totalNav) args['totalNav'] = data.totalNav;
     }
     if (data.priorReceipt) args['priorReceipt'] = data.priorReceipt;
+    if (i >= 0 && this.field === 'model' && menu.modelTypes && typeof menu.checked === 'number' && menu.modelTypes[menu.checked]) {
+      args['checkedModelType'] = menu.modelTypes[menu.checked];
+    }
     let snapshot: ControlData | undefined = undefined;
     try {
       args['includeSnapshot'] = i >= 0;
       const result = await this.core.control(i >= 0 ? 'apply' : 'cancel',args);
+      if (!this.pickerConnected()) return;
       if (i >= 0 && this.field === 'effort' && result.receipt !== menu.choices[i]) throw Error('推理强度回执不匹配');
       snapshot = result.snapshot;
     } catch (e) {
+      if (!this.pickerConnected()) return;
       this.dismiss();
       await this.refresh();
-      if (this.screen.openMenuField) this.issue = '远端选项已变化，请继续选择。';
+      if (this.screen.openMenuField) this.issue = '远端选项已变化，点「＋」重新选择。';
       else this.issue = '选项操作未确认。' + (this.ready && this.screen.phase === 'idle' ? '请重新打开选项核对。' : (e as Error).message);
       return;
     }
     this.dismiss(); await this.refresh(snapshot);
   }
-  private modeName(mode: string): string {
-    const modes: Record<string,string> = {'default':'默认','manual':'手动审批','acceptEdits':'接受编辑','plan':'计划','auto':'自动','bypassPermissions':'完全访问','dontAsk':'免询问'};
-    return modes[mode] || '权限';
-  }
   private async setMode(mode: string): Promise<void> {
+    if (!this.pickerConnected()) return;
     if (mode === 'bypassPermissions' && !this.risk) { this.risk = true; return; }
-    await this.core.control('set-mode',{'targetMode':mode,'expectedMode':this.screen.mode || '', 'confirmedHighRisk':this.risk && mode === 'bypassPermissions'});
-    this.risk = false; this.dismiss(); await this.refresh();
+    const confirmed = this.risk && mode === 'bypassPermissions';
+    this.risk = false;
+    const result = await this.core.control('set-mode', {
+      'targetMode':mode, 'expectedMode':this.screen.mode || '', 'confirmedHighRisk':confirmed, 'includeSnapshot':true
+    });
+    if (!this.pickerConnected()) return;
+    this.dismiss();
+    await this.refresh(result.snapshot);
   }
   private parentPanel(): string {
     if (this.panel === 'logs' || this.panel === 'claudeWorkspace') return this.workspaceBindReturn === 'tools' && this.panel === 'claudeWorkspace' ? 'tools' : 'settings';
     if (this.panel === 'files' && this.pickingWorkspaceDir) return 'claudeWorkspace';
-    if (this.panel === 'controls' || this.panel === 'usage') return 'tools';
+    if (this.panel === 'usage') return 'tools';
     return '';
   }
   private closePanel(): void {
     if (this.panel === 'choices') {
       if (this.busy) return;
-      this.run(async () => { await this.menuAction(-1); });
+      if (this.field === 'mode' || !this.choiceData.menu) {
+        this.risk = false; this.dismiss();
+      } else {
+        this.run(() => this.menuAction(-1));
+      }
       return;
     }
     this.afterPairing=''; this.risk = false; this.dismiss();
@@ -4928,15 +4969,9 @@ struct Index {
             }.id('approvalPromptCard').padding(12).margin({right:16,top:6,bottom:6}).alignItems(HorizontalAlign.Start)
               .borderRadius(14).backgroundColor($r('sys.color.comp_background_tertiary'))
           } },(a: Approval) => a.id)
-          if (this.screen.openMenuField && this.screen.canControl) { ListItem() {
-            Column() {
-              this.small(this.screen.openMenuField === 'effort' ? '继续选择推理强度' : '继续选择模型',
-                () => this.run(() => this.options(this.screen.openMenuField!,true)))
-            }.width('100%').padding({top:6,bottom:6})
-          } }
           if (this.question && !this.approvals.length) { ListItem() {
             Column() { this.questionCard(this.question) }.width('100%').padding({right:16,top:6,bottom:6})
-          } } else if (!this.question && !this.approvals.length && !this.screen.openMenuField && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) { ListItem() {
+          } } else if (!this.question && !this.approvals.length && !settingMenu(this.screen) && (this.screen.phase === 'menu' || this.screen.phase === 'approval')) { ListItem() {
             Column() { this.fallbackPromptCard() }.width('100%').padding({right:16,top:6,bottom:6})
           } }
         }.id('chatHistoryList').width('100%').height('100%')
@@ -5150,8 +5185,9 @@ struct Index {
     }.layoutWeight(1).height('100%').padding({bottom:this.edgeBottom}).backgroundColor($r('app.color.conversation_surface'))
   }
   private head(): string {
+    if (this.panel === 'choices') return this.risk ? '启用完全访问？' : settingTitle(this.field);
     if (this.panel === 'files' && this.pickingWorkspaceDir) return '选择工作区目录';
-    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','controls':'会话控制','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','choices':'选择选项','attachment':'附件','settings':'设置','claudeWorkspace':'Claude 工作区路径','logs':'运行日志','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
+    const labels: Record<string,string> = {'form':'配置主机','hosts':'远端主机','trust':'主机指纹','keys':'设备密钥','authorize':'公钥授权','manage':'恢复会话','create':'新建会话','usage':'上下文与额度','queuedItem':'消息操作','tools':'会话工具','attachment':'附件','settings':'设置','claudeWorkspace':'Claude 工作区路径','logs':'运行日志','matches':'匹配的文件','files':'远端文件','preview':'文件预览','forget':'移除本机记录'};
     return labels[this.panel] || '';
   }
   @Builder
@@ -5486,21 +5522,12 @@ struct Index {
           void this.run(() => this.openBoundClaudeWorkspace());
         })
         this.toolRow('远端文件','','right', () => this.run(() => this.openRemoteFiles()))
-        this.toolRow('模型',this.screen.model || '默认','down', () => this.run(() => this.options('model')))
-        this.toolRow('推理强度',this.screen.effort || '默认','down', () => this.run(() => this.options('effort')))
-        this.toolRow('权限模式',this.modeName(this.screen.mode || ''),'down', () => { this.panel = 'controls'; })
+        this.toolRow('模型',settingMenu(this.screen) === 'model' ? '继续选择' : this.screen.model || '默认','down', () => this.openSetting('model'))
+        this.toolRow('思考强度',settingMenu(this.screen) === 'effort' ? '继续选择' : settingLabel('effort',this.screen.effort || ''),'down', () => this.openSetting('effort'))
+        this.toolRow('权限模式',settingLabel('mode',this.screen.mode || ''),'down', () => this.openSetting('mode'))
         this.toolRow('上下文与额度','','right', () => { this.panel = 'usage'; void this.refreshQuotaNow(); })
       } else if (this.panel === 'logs') {
         this.logsList()
-      } else if (this.panel === 'controls') {
-        ForEach(['default','acceptEdits','plan','auto','bypassPermissions'], (mode: string) => {
-          this.small((mode === this.screen.mode ? '✓ ' : '') + this.modeName(mode), () => this.run(() => this.setMode(mode)))
-        })
-        if (this.risk) {
-          Text('完全访问会跳过远端工具审批。').fontSize(14)
-          this.primary('确认启用完全访问', () => this.run(() => this.setMode('bypassPermissions')))
-        }
-
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({bottom:18})
   }
@@ -5805,6 +5832,63 @@ struct Index {
     }
   }
   @Builder
+  settingRow(value: string, index: number, checked: boolean) {
+    Button({type:ButtonType.Normal}) {
+      Row({space:8}) {
+        Text(settingLabel(this.field,value)).fontSize(16).fontWeight(checked ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(checked ? ACCENT_BRAND : this.field === 'mode' && value === 'bypassPermissions' ? '#CE443D' : $r('sys.color.font_primary'))
+          .wordBreak(WordBreak.BREAK_ALL).flexShrink(1)
+        if (this.field === 'effort' && value !== settingLabel('effort',value)) {
+          Text(value).fontSize(13).fontColor($r('sys.color.font_secondary'))
+        }
+        Blank()
+        if (checked) {
+          SymbolGlyph($r('sys.symbol.checkmark')).fontSize(18).fontColor([ACCENT_BRAND]).flexShrink(0)
+        }
+      }.width('100%').constraintSize({minHeight:52}).padding({left:14,right:14,top:10,bottom:10})
+    }.id('option-' + this.field + '-' + index).width('100%').padding(0).borderRadius(14)
+      .backgroundColor(checked ? '#20C97552' : Color.Transparent).enabled(!this.busy)
+      .accessibilityText(settingLabel(this.field,value) + (checked ? '，已选择' : ''))
+      .onClick(() => {
+        if (checked) { this.closePanel(); return; }
+        if (this.field === 'mode') this.run(() => this.setMode(value));
+        else this.run(() => this.menuAction(index));
+      })
+  }
+  @Builder
+  settingSheet() {
+    Column({space:8}) {
+      this.sheetHeader()
+      if (this.risk) {
+        Text('Claude 将跳过远端工具审批，可直接修改文件和执行命令。').fontSize(15).lineHeight(23).width('100%')
+        Button('确认启用完全访问').width('100%').height(46).backgroundColor('#B73932').fontColor('#FFFFFF')
+          .enabled(!this.busy).onClick(() => this.run(() => this.setMode('bypassPermissions')))
+        Button('取消').width('100%').height(46).backgroundColor($r('sys.color.comp_background_tertiary'))
+          .fontColor($r('sys.color.font_primary')).onClick(() => { this.risk = false; })
+      } else if (this.field !== 'mode' && !this.choiceData.menu) {
+        Row({space:10}) {
+          LoadingProgress().width(20).height(20)
+          Text('正在读取远端选项…').fontSize(15).fontColor($r('sys.color.font_secondary'))
+        }.height(80).width('100%').justifyContent(FlexAlign.Center)
+      } else {
+        Scroll() {
+          Column({space:2}) {
+            if (this.field === 'mode') {
+              ForEach(modeChoices(this.screen),(mode:string,i:number) => {
+                this.settingRow(mode,i,mode === this.screen.mode)
+              },(mode:string) => mode)
+            } else {
+              ForEach(this.choiceData.menu?.choices || [],(label:string,i:number) => {
+                this.settingRow(label,i,i === this.choiceData.menu?.checked)
+              },(label:string,i:number) => String(i) + ':' + label)
+            }
+          }.width('100%')
+        }.width('100%').scrollBar(BarState.Auto)
+          .constraintSize({maxHeight:Math.max(110,Math.min(420,this.effHeightVp()*0.6))})
+      }
+    }.id('sessionSettingSheet').width('100%').padding({left:16,right:16,top:8,bottom:18})
+  }
+  @Builder
   selectionSheet() {
     Column({space:8}) {
       this.sheetHeader()
@@ -5813,15 +5897,6 @@ struct Index {
         if (this.searchNote) { Text(this.searchNote).fontSize(13) }
         this.matchList()
         this.small('浏览目录', () => this.run(() => this.browse(this.filePath,false,this.fileRoot || this.core.projectRoot)))
-      } else {
-        List() {
-          ForEach(this.choiceData.menu?.choices || [],(label:string,i:number) => {
-            ListItem() {
-              Text(label).fontSize(15).width('100%').wordBreak(WordBreak.BREAK_ALL).constraintSize({minHeight:44})
-                .padding({left:8,right:16,top:8,bottom:8}).onClick(() => this.run(() => this.menuAction(i)))
-            }
-          })
-        }.width('100%').layoutWeight(1).scrollBar(BarState.On)
       }
     }.width('100%').height('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:8,bottom:12})
   }
@@ -5829,7 +5904,9 @@ struct Index {
   sheetBody() {
     if (this.panel === 'manage') {
       this.restoreSheet()
-    } else if (this.panel==='files' || this.panel==='matches' || this.panel==='choices') {
+    } else if (this.panel === 'choices') {
+      this.settingSheet()
+    } else if (this.panel==='files' || this.panel==='matches') {
       this.selectionSheet()
     } else {
       Scroll(this.sheetScroller) {
@@ -5908,7 +5985,7 @@ struct Index {
     .onAreaChange((_old: Area, now: Area) => { this.resize(Number(now.width), Number(now.height)); })
     .bindSheet(!this.previewing && this.panel.length > 0 && this.presentSheet,this.sheetBody(),{
       preferType:this.effWidthVp() >= 600 ? SheetType.CENTER : SheetType.BOTTOM,
-      height:['manage','files','matches'].includes(this.panel) ? '80%' : this.panel==='choices' ? Math.min(420,100+48*(this.choiceData.menu?.choices.length || 1)) : SheetSize.FIT_CONTENT, dragBar:this.effWidthVp() < 600, showClose:false,
+      height:['manage','files','matches'].includes(this.panel) ? '80%' : SheetSize.FIT_CONTENT, dragBar:this.effWidthVp() < 600, showClose:false,
       blurStyle:BlurStyle.Thick, keyboardAvoidMode:SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL,
       onWillDismiss:(dismissSheetAction: DismissSheetAction) => {
         if (!this.presentSheet || this.previewing) return;

@@ -621,6 +621,70 @@ assert.ok(remoteEts.includes('export function isSshTransportError') && remoteEts
 const bgEts = readFileSync(resolve('entry/src/main/ets/services/BackgroundKeepAlive.ets'), 'utf8')
 assert.ok(bgEts.includes('createNetConnection') && !bgEts.includes('startBackgroundRunning') && !bgEts.includes('DATA_TRANSFER'))
 const indexEts = readFileSync(resolve('entry/src/main/ets/pages/Index.ets'), 'utf8')
+// Run the actual sheet actions with a stub transport. Never submit a terminal prompt.
+{
+  const picker = await load('entry/src/main/ets/services/SessionPicker.ets')
+  const idle = {phase:'idle',mode:'plan',canControl:true}
+  const effort = {phase:'menu',openMenuField:'effort',canControl:true}
+  assert.equal(picker.settingMenu(effort),'effort')
+  assert.equal(picker.settingMenu({...effort,phase:'approval'}),'')
+  assert.equal(picker.settingMenu({phase:'menu'}),'')
+  assert.equal(picker.settingHint(effort,'effort',false),'')
+  assert.ok(picker.settingHint(effort,'model',false))
+  assert.ok(picker.settingHint({...idle,canCycle:false},'mode',true))
+  for (const phase of ['busy','draft','approval','menu']) assert.ok(picker.settingHint({...idle,phase},'model',true))
+  assert.equal(picker.settingLabel('effort','xhigh'),'超高')
+  assert.equal(picker.settingLabel('model','Tenant A'),'Tenant A')
+  assert.deepEqual(picker.modeChoices({...idle,availableModes:['manual','plan']}),['manual','plan'])
+  const actions=indexEts.slice(indexEts.indexOf('  private openSetting('),indexEts.indexOf('  private async syncSavedMetadataFromCatalog('))
+  const built=await build({stdin:{contents:'class Picker {'+actions+'}',loader:'ts'},write:false,target:'es2021'})
+  const Picker=runInNewContext(built.outputFiles[0].text+';Picker',{...picker})
+  const calls=[]
+  const page=Object.assign(new Picker(),{
+    selected:'session',ready:true,screen:idle,exclusive:true,panel:'tools',
+    core:{token:'one',boundTo:s=>s==='session',async control(op,args){
+      calls.push({op,...args})
+      if (op==='open') return {menu:{choices:['low','high'],checked:0,revision:'rev'}}
+      return {receipt:args.expectedLabel}
+    }},
+    switchPanel(name){this.panel=name},
+    dismiss(){this.panel=''},
+    refresh(){this.screen=idle},
+    run(job){this.pending=job()}
+  })
+  page.screen={...idle,phase:'busy'}
+  page.openSetting('model')
+  assert.equal(page.panel,'tools')
+  assert.equal(calls.length,0)
+  page.screen=effort
+  page.openSetting('effort')
+  assert.equal(page.panel,'choices')
+  await page.pending
+  assert.equal(calls[0].adoptOnly,true)
+  page.closePanel()
+  await page.pending
+  assert.deepEqual(calls.map(c=>c.op),['open','cancel'])
+  assert.equal(calls[1].revision,'rev')
+  page.openSetting('effort')
+  await page.pending
+  await page.menuAction(1)
+  assert.equal(calls.at(-1).expectedLabel,'high')
+  assert.equal(page.panel,'')
+  page.openSetting('mode')
+  await page.setMode('bypassPermissions')
+  assert.equal(page.risk,true)
+  assert.equal(calls.length,4)
+  await page.setMode('bypassPermissions')
+  assert.equal(calls.at(-1).confirmedHighRisk,true)
+  page.openSetting('model')
+  await page.pending
+  page.core.token='new'
+  await page.menuAction(1)
+  assert.equal(calls.at(-1).op,'open')
+  assert.equal(page.panel,'')
+  assert.ok(indexEts.includes('this.questionCard(this.question)') && !indexEts.includes('继续选择模型'))
+  console.log('PASS session picker, remote menu adoption, cancel, apply, high-risk confirmation and changed session')
+}
 assert.ok(indexEts.includes('Circle().width(this.d0d)') && indexEts.includes('#D97757'))
 assert.ok(indexEts.includes('refreshConversationBtn') && indexEts.includes('manualRefreshConversation') && indexEts.includes('syncSavedMetadataFromCatalog'))
 assert.ok(remoteEts.includes("'fastForward': true") || remoteEts.includes("'fastForward':true"))
