@@ -4,6 +4,7 @@ import {dirname} from 'node:path'
 import type {ControlField,ModelTypes} from '../shared/sessionControls'
 
 const lifetime=24*60*60*1000
+const previewLifetime=30*lifetime
 const limit=160
 type Entry={choices:string[]; modelTypes?:ModelTypes; at:number}
 
@@ -45,18 +46,21 @@ export class SessionCatalog {
         const [key,entry]=row
         if (typeof key==='string' && /^[0-9a-f]{64}$/.test(key) && entry &&
             validChoices(entry.choices) && (entry.modelTypes===undefined || validModelTypes(entry.modelTypes,entry.choices)) &&
-            this.fresh(entry.at)) this.entries.set(key,{choices:entry.choices,modelTypes:entry.modelTypes,at:entry.at})
+            this.fresh(entry.at,previewLifetime)) this.entries.set(key,{choices:entry.choices,modelTypes:entry.modelTypes,at:entry.at})
       }
     } catch { /* 首次启动或缓存损坏时重新读取原生菜单。 */ }
   }
-  private fresh(at:number) {
+  private fresh(at:number,ttl:number) {
     const age=this.now()-at
-    return Number.isFinite(at) && age>=0 && age<lifetime
+    return Number.isFinite(at) && age>=0 && age<ttl
   }
-  async get(key:string|undefined) {
+  get(key:string|undefined) { return this.lookup(key,lifetime) }
+  // 仅用于展示。提交仍要求有效的精确目录，或重新核对原生菜单。
+  preview(key:string|undefined) { return this.lookup(key,previewLifetime) }
+  private async lookup(key:string|undefined,ttl:number) {
     await this.ready
     const entry=key && this.entries.get(key)
-    return entry && this.fresh(entry.at)?{choices:[...entry.choices],modelTypes:entry.modelTypes?.slice(),expiresAt:entry.at+lifetime}:undefined
+    return entry && this.fresh(entry.at,ttl)?{choices:[...entry.choices],modelTypes:entry.modelTypes?.slice(),expiresAt:entry.at+ttl}:undefined
   }
   async save(key:string|undefined,choices:unknown,modelTypes?:unknown) {
     if (!key || !validChoices(choices) || (modelTypes!==undefined && !validModelTypes(modelTypes,choices))) return

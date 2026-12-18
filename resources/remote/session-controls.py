@@ -1713,6 +1713,8 @@ def receipt_model(receipt, label, offered):
 
 
 def _match_menu_footer(tail):
+    # 新版 CLI 将键名显示为小写。只统一键名，保留 s 与 S 及会话级提交语义的区别。
+    tail = re.sub(r"\b(enter|esc)(?= to )", lambda m: m[0].capitalize(), tail)
     if tail.endswith(MENU_END):
         return "commit", "s"
     if tail.endswith(MENU_END_SESSION_ONLY):
@@ -1742,7 +1744,7 @@ def menu_body_with_commit(lines):
     footer_lines = 1
     if footer_kind is None and len(lines) >= 2:
         prev = lines[-2].replace("\xa0", " ").strip()
-        if prev and ("·" in prev or prev.startswith(("←/→", "Enter to ", "s to ", "Esc to "))):
+        if prev and ("·" in prev or prev.startswith(("←/→", "Enter to ", "enter to ", "s to ", "Esc to ", "esc to "))):
             joined = re.sub(r"\s+", " ", prev + " " + tail).strip()
             footer_kind, commit_key = _match_menu_footer(joined)
             if footer_kind is not None:
@@ -1904,7 +1906,7 @@ def menu_window(lines, kind):
         pair = next(((row, after) for row, after in zip(body, body[1:]) if "▲" in row), None)
         if not pair or sum(row.count("▲") for row in body) != 1:
             return
-        ticks = re.sub(r"\s+Tab to toggle\s*$", "", pair[1].replace("\xa0", " "))
+        ticks = re.sub(r"\s+[Tt]ab to toggle\s*$", "", pair[1].replace("\xa0", " "))
         positions = list(re.finditer(r"\b(low|medium|high|xhigh|max)\b", ticks))
         choices = [m[0] for m in positions]
         if not choices or ticks.split() != choices or choices != [e for e in EFFORTS if e in choices]:
@@ -1948,6 +1950,14 @@ def menu_data(lines, kind):
     if not window:
         return
     result = public_menu(window)
+    if kind == "model" and window["selectedKind"] == "model":
+        # 只认原生菜单底部的独立调节提示，不从型号描述或历史输出猜测强度。
+        levels = [match[1].lower() for row in menu_body(lines)[-5:]
+                  if (match := re.fullmatch(
+                      r"\s*(?:[○◔◐◕●◈◇]\s*)?(low|medium|high|xhigh|max)\s+effort\s+←/→\s+to adjust\s*",
+                      row, re.I))]
+        if len(levels) == 1:
+            result["focusedEffort"] = levels[0]
     is_special_model = kind == "model" and (
         window["windowStart"] > 0 or window["moreAbove"] > 0 or window["moreBelow"] > 0
         or window.get("hasMoreToggle") or window.get("footerKind") != "commit"
@@ -2704,7 +2714,7 @@ class Control:
         return {"choices": source["choices"], "reason": "远端选项已更新，请重新选择",
                 **({"modelTypes":source["modelTypes"]} if "modelTypes" in source else {}), **context}
 
-    def build_read_payload(self, lines, view, sample, hook, read_started):
+    def build_read_payload(self, lines, view, sample, hook, read_started, focused_effort=None):
         req = self.req
         view = dict(view)
         if view.get("phase") == "menu":
@@ -2741,6 +2751,11 @@ class Control:
             measured = (sample.get("sid") == req["sid"] and sample.get("model") == model
                         and type(at) in (int, float) and since <= at <= time.time()
                         and sample.get("effort") in EFFORTS)
+            # 仅本次提交前核验的目标行可补齐缺失强度，后续实测仍可覆盖。
+            if (not view.get("effort") and not measured and focused_effort in EFFORTS
+                    and confirmed and model_name(confirmed["model"]) == model_name(model)):
+                view["effort"] = focused_effort
+                view["effortSampledAt"] = view["modelSince"]
             if not view.get("effort") and not measured:
                 # 普通部署已有同一次读取核验的路径时复用，避免再次启动 docker inspect。
                 cache = getattr(self, "cache", None)
@@ -2788,12 +2803,12 @@ class Control:
             payload["lifecycleQuota"] = lifecycle_quota
         return payload
 
-    def attach_snapshot(self, reply, lines, view):
+    def attach_snapshot(self, reply, lines, view, focused_effort=None):
         if self.req.get("includeSnapshot") is not True:
             return reply
         try:
             latest_sample, latest_hook = read_samples(self.req)
-            reply["snapshot"] = self.build_read_payload(lines, view, latest_sample, latest_hook, time.time())
+            reply["snapshot"] = self.build_read_payload(lines, view, latest_sample, latest_hook, time.time(), focused_effort)
         except (NativeOnly, OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
             pass
         return reply
@@ -3208,10 +3223,15 @@ class Control:
                 if model:
                     confirmation = {"model":model, "at":switched_at, "generation":self.generation}
                     self.req = {**self.req, "confirmation": confirmation}
+                    # 切换回执可能早于底栏重绘，旧型号的底栏不能覆盖本次确认或提供强度。
+                    view = dict(view)
+                    if view.get("footerModel") and model_name(view["footerModel"]) != model_name(model):
+                        view.pop("footerModel")
+                        view.pop("effort", None)
                     return self.attach_snapshot(
                         {"receipt":notice or model, "model":model, "confirmation":confirmation,
                          **({"scope":context["scope"]} if selecting else {})},
-                        lines, view,
+                        lines, view, selected.get("focusedEffort"),
                     )
             else:
                 prompt_y = self.cursor[1] if 0 <= self.cursor[1] < len(lines) else None

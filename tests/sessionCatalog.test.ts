@@ -114,3 +114,17 @@ it('主机级 LKG 兜底键同样使用哈希隔离，不泄露明文主机名�
   expect((await new SessionCatalog(filename).get(modelLkg))?.choices).toEqual(['Opus','Sonnet'])
   expect((await new SessionCatalog(filename).get(effortLkgA))?.choices).toEqual(['low','high'])
 })
+
+it('旧目录重启后仍能本地展示，但不能用作已核实的提交目录',async()=>{
+  let now=1000
+  const path=await location()
+  const key=lkgCatalogKey('alpha','model')
+  await new SessionCatalog(path,()=>now).save(key,['Opus','Sonnet'])
+  now+=102*3600000
+  const next=new SessionCatalog(path,()=>now)
+  expect(await next.get(key)).toBeUndefined()
+  expect((await next.preview(key))?.choices).toEqual(['Opus','Sonnet'])
+  expect(await next.preview(lkgCatalogKey('beta','model'))).toBeUndefined()
+  now+=30*86400000
+  expect(await next.preview(key)).toBeUndefined()
+})

@@ -327,8 +327,8 @@ export function setupSessionControlsIPC(
       const [models,efforts,lkgModels,lkgEfforts]=await Promise.all([
         store.get(keyFor(scope,'model')),
         store.get(keyFor(scope,'effort',model)),
-        store.get(lkgKeyFor('model')),
-        store.get(lkgKeyFor('effort',model)),
+        store.preview(lkgKeyFor('model')),
+        store.preview(lkgKeyFor('effort',model)),
       ])
       const lkgCatalogs=(!models && lkgModels) || (!efforts && lkgEfforts)
         ? { ...( !models && lkgModels ? {model:lkgModels.choices} : {}), ...(!efforts && lkgEfforts ? {effort:lkgEfforts.choices} : {}) }
@@ -345,7 +345,7 @@ export function setupSessionControlsIPC(
       const lookupModel=prior?.model || (typeof request.model==='string'?request.model:undefined)
       const [entry,lkg]=await Promise.all([
         store.get(keyFor(prior?.scope,request.field,prior?.model)),
-        store.get(lkgKeyFor(request.field,lookupModel)),
+        store.preview(lkgKeyFor(request.field,lookupModel)),
       ])
       return current() && scopes.get(client)===seen
         ? {choices:entry?.choices,modelTypes:entry?.modelTypes,scope:prior?.scope,model:prior?.model,

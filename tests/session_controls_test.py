@@ -1933,6 +1933,41 @@ class Batch2And3RemoteTest(unittest.TestCase):
 
 
 class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
+    def test_lowercase_native_menu_key_hints(self):
+        footer = "s to use this session only · enter to save · esc to cancel"
+        model = ["─────", "Select model", "",
+                 "❯ 1.  Default (recommended) ✔  Opus 5.5 · For complex work and everyday tasks",
+                 "  2.  Opus 5.5                 For complex work and everyday tasks",
+                 "  3.  Fable 5.2                For your toughest challenges",
+                 "  4.  Sonnet 5.5               Most efficient for simpler tasks",
+                 "  5.  Haiku 5.5                Fastest for quick answers",
+                 "  ▸   More models", "● High effort ←/→ to adjust",
+                 "↑/↓ to navigate · " + footer]
+        self.assertEqual(controls.analyze_screen(model, 0, 0)["phase"], "menu")
+        window = controls.menu_window(model, "model")
+        self.assertIsNotNone(window)
+        self.assertEqual(window["commitKey"], "s")
+        self.assertEqual(window["checked"], 0)
+        self.assertEqual(controls.menu_data(model, "model")["focusedEffort"], "high")
+        self.assertNotIn("focusedEffort", controls.menu_data(model[:-2] + [model[-1]], "model"))
+        self.assertNotIn("focusedEffort", controls.menu_data(model[:-1] + ["◈ Max effort ←/→ to adjust", model[-1]], "model"))
+        self.assertEqual(window["collapsedMoreNav"], 5)
+        ctrl = self._make_ctrl(op="read")
+        ctrl.screen = Mock(return_value=(model, controls.analyze_screen(model, 0, 0)))
+        self.assertEqual(ctrl.run()["view"]["openMenuField"], "model")
+        expanded = [*model[:3], model[3].replace("❯", " "), *model[4:8], "❯ ▸ More models", "enter to expand · esc to cancel"]
+        self.assertEqual(controls.menu_window(expanded, "model")["footerKind"], "expand")
+        self.assertIsNone(controls.menu_window(model[:-1] + [expanded[-1]], "model"))
+        self.assertIsNone(controls.menu_window(model[:-1] + ["enter to save · esc to cancel"], "model"))
+        effort = ["─────", "Effort", "         ▲", "    low  high      tab to toggle"]
+        for lines, key in [([footer], "s"), (["←/→ to adjust · s to use this session only · enter to save · esc", "to cancel"], "s"),
+                           (["enter to use this session only · esc to cancel"], "Enter")]:
+            menu = controls.menu_window(effort + lines, "effort")
+            self.assertIsNotNone(menu)
+            self.assertEqual(menu["commitKey"], key)
+            self.assertEqual(menu["checked"], 1)
+        self.assertIsNone(controls.menu_window(effort + [footer.replace("s to", "S to")], "effort"))
+
     scope = "b" * 64
 
     def setUp(self):
@@ -1975,6 +2010,7 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
             rows.append(f"  ↓ {more_below} more below")
         elif style == "ellipsis" and more_below > 0:
             rows.append(f"   … +{more_below} models")
+        rows.append("● High effort ←/→ to adjust" if cursor == 3 else "○ Low effort ←/→ to adjust")
         rows.append("  Enter to confirm · " + controls.MENU_END)
         return rows
 
@@ -2064,13 +2100,16 @@ class PaginatedModelAndEffortAdoptionTest(unittest.TestCase):
                 state["notice"] = ""
                 ctrl_sel = self._make_ctrl(
                     op="select", field="model", scope=self.scope,
-                    choices=all_labels, modelTypes=all_types, label="Sonnet 5.5",
+                    choices=all_labels, modelTypes=all_types, label="Sonnet 5.5", includeSnapshot=True,
                 )
                 ctrl_sel.keys = Mock(side_effect=send_keys)
                 ctrl_sel.screen = Mock(side_effect=read_screen)
                 selected = ctrl_sel.run()
                 self.assertEqual(selected["model"], "Sonnet 5.5")
                 self.assertIn("Sonnet 5.5", selected["receipt"])
+                snap = selected["snapshot"]["view"]
+                self.assertEqual(snap["effort"], "high")
+                self.assertGreaterEqual(snap["effortSampledAt"], snap["modelSince"])
 
     def test_effort_opening_tolerates_post_enter_redraw_and_dim_suggestion_receipt(self):
         upper = "─" * 105 + " test ─"

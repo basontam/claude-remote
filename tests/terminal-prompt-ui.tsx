@@ -75,6 +75,62 @@ async function confirmed(page = 0) {
   await until(()=>document.querySelector('.xterm-screen')?.textContent?.includes(title(page)) && card()?.querySelector('h3')?.textContent===title(page) && !buttons()[0]?.disabled && card(), 'confirmed page '+page)
   await pause(45); return card()!
 }
+async function verifySessionPickers() {
+  const ops:string[]=[]
+  let cold=false, switched=false, switchedBack=0
+  Object.assign(window,{ttmuxSessionControls:async (_target:ControlTarget, request:{op:string;field?:string})=>{
+    ops.push(request.op)
+    const choices=request.field==='model'?['Opus','Sonnet']:['low','high']
+    const view={exclusive:true,phase:'idle',nativeInput:'idle',model:switched && !switchedBack?'Sonnet':'Opus',mode:'plan',generation:'1',catalogScope:'a'.repeat(64)}
+    if(request.op==='read') return switchedBack
+      ? {view:{...view,modelSince:switchedBack,effort:'low',effortSampledAt:Date.now()}}
+      : {view}
+    if(request.op==='apply' && request.field==='model'){
+      if(switched){
+        switchedBack=Date.now()-100
+        return {receipt:'Opus',model:'Opus',view:{...view,model:'Opus',modelSince:switchedBack,effort:'high',effortSampledAt:switchedBack-100}}
+      }
+      switched=true
+      const now=Date.now()
+      return {receipt:'Sonnet',model:'Sonnet',view:{...view,model:'Sonnet',modelSince:now-450,effort:'high',effortSampledAt:now-240}}
+    }
+    if(request.op==='catalog'){
+      await pause(80)
+      return cold ? {} : {lkgChoices:choices}
+    }
+    if(request.op==='open') return {menu:{choices,checked:switched?1:0,revision:'live-menu'}}
+    if(request.op==='cancel') return {}
+    return {reason:'unexpected '+request.op}
+  }})
+  token='picker-fixture';render();await pause(100);native()
+  await until(()=>ops.includes('read'),'initial session read')
+  for(const field of ['model','effort','model']){
+    ops.length=0
+    const trigger=await until(()=>query<HTMLButtonElement>('.session-'+field),'session control button')
+    await click(trigger)
+    await until(()=>query('.session-pop')?.innerText.includes(field==='model'?'Sonnet':'高'),'picker choices')
+    check(ops.filter(op=>op==='open').length===(cold?1:0),'remote menu raced the local lookup: '+ops)
+    await click(trigger)
+    await until(()=>!query('.session-pop'),'picker dismissed')
+    if(cold) await until(()=>ops.includes('cancel'),'cancel owned native menu')
+    else check(!ops.includes('cancel'),'closing local menu sent remote input')
+    if(field==='effort') cold=true
+  }
+  await click(query<HTMLButtonElement>('.session-model')!)
+  const sonnet=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('.session-pop button')).find(b=>b.textContent?.includes('Sonnet')),'missing Sonnet')
+  await click(sonnet)
+  await until(()=>switched && query('.session-model')?.innerText.includes('Sonnet'),'missing model receipt')
+  await until(()=>query('.session-effort')?.innerText==='高','valid effort in model receipt was dropped')
+  await click(query<HTMLButtonElement>('.session-model')!)
+  const opus=await until(()=>Array.from(document.querySelectorAll<HTMLButtonElement>('.session-pop button')).find(b=>b.textContent?.includes('Opus')),'missing Opus')
+  await click(opus)
+  await until(()=>switchedBack && query('.session-effort')?.innerText==='待确认','stale effort reused after model change')
+  ops.length=0
+  await until(()=>query('.session-effort')?.innerText==='低','late effort was not refreshed')
+  check(ops.join(',')==='read','late effort should only require one read: '+ops)
+  console.log('PASS local model/effort choices, cold menu and inline effort via composer')
+}
+
 async function run() {
   render(); await until(()=>sizes.length && emit,'initial PTY size'); await pause(200)
   const baseline = sizes.length, initial = sizes.at(-1)!, draft = 'Example answer'
@@ -160,6 +216,8 @@ async function run() {
     await cycleConnection(old+'C',true); await pause(80)
     if(disconnect) paint(frame()); await confirmed()
   }
-  console.log('PASS direct connection replacement, disconnect and late old-token frames send no follow-up Enter'); check(!errors.length,errors.join('\n')); return 'passed'
+  console.log('PASS direct connection replacement, disconnect and late old-token frames send no follow-up Enter')
+  await verifySessionPickers()
+  check(!errors.length,errors.join('\n')); return 'passed'
 }
 Object.assign(window,{terminalPromptResult:run()})

@@ -721,6 +721,25 @@ export function useSessionControls(
     }
   }, [key, retryAllowed, reportedMode, waitingForOptions, coldBooting, maxStartupRetries])
 
+  // 某些版本切换后才异步写入强度。仅在本次切换缺读数时补读，不打开原生菜单。
+  const effortRetry = useRef({ id: '', count: 0 })
+  const missingEffort = nativeIdle && retryAllowed && !field && !hasPendingIntents &&
+    !!local?.effortSince && !!reportedModel && reportedEffortDisplay.label === '待确认'
+  useEffect(() => {
+    if (!missingEffort) return
+    const id = JSON.stringify([key, generation, effortModel, local?.effortSince])
+    if (effortRetry.current.id !== id) effortRetry.current = { id, count: 0 }
+    const attempt = effortRetry.current
+    const delay = [400, 1200, 3000][attempt.count]
+    if (delay === undefined) return
+    const timer = setTimeout(() => {
+      if (document.hidden || live.current !== key || lock.current || reading.current) return
+      attempt.count++
+      void refresh()
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [key, generation, effortModel, local?.effortSince, missingEffort, local?.readAt])
+
   const percent = screen?.footer.percent
   const screenAt = screen?.contextAt
   const contextGeneration = state.key === key ? state.view?.generation : undefined
@@ -895,6 +914,15 @@ export function useSessionControls(
           ? result.menu.choices[result.menu.checked]
           : undefined
       const at = Date.now()
+      // 回执里的强度采集于远端切换之后、IPC 返回之前，不能用本机收到回执的时间截断。
+      const switched = actualType && result.view?.model && result.view.generation && result.view.modelSince &&
+        modelName(result.view.model) === modelName(actualType) ? result.view : undefined
+      const switchAt = switched?.modelSince ?? at
+      const switchProof = switched?.effort && switched.effortSampledAt && switched.generation && actualType &&
+        Object.hasOwn(effortLabels, switched.effort) && switched.effortSampledAt >= switchAt &&
+        switched.effortSampledAt <= at + 5000
+        ? { effort: switched.effort, at: switched.effortSampledAt, generation: switched.generation, model: modelName(actualType) }
+        : undefined
       const menuEffort = result.menu?.checked != null ? result.menu.choices[result.menu.checked] : undefined
       const observedEffort =
         actionField === 'effort'
@@ -932,9 +960,9 @@ export function useSessionControls(
           : scope && observed && modelKey
             ? { modelChoice: { scope, model: modelName(modelKey), label: observed } }
             : {}),
-        ...(verifyModel ? { nativeEffort: undefined } : effortProof ? { nativeEffort: effortProof } : {}),
+        ...(verifyModel ? { nativeEffort: switchProof } : effortProof ? { nativeEffort: effortProof } : {}),
         readAt: at,
-        ...((verifyModel || (result.receipt && actionField === 'effort')) ? { effortSince: at } : {}),
+        ...((verifyModel || (result.receipt && actionField === 'effort')) ? { effortSince: switchAt } : {}),
         mode: result.receipt && result.mode ? { mode: result.mode, at } : old.mode,
         availableModes: result.availableModes?.length ? result.availableModes : old.availableModes,
         // 切模型时保留旧 nativeContext/usage，避免圆环归零闪烁；若带内联快照将在下方立即更新。
@@ -1005,22 +1033,22 @@ export function useSessionControls(
     }
   }
 
-  // SWR 局部目录读取：与远端 refresh() 完全解耦，点击弹窗 0ms 拉本地缓存（精确或 LKG）。
+  // 本次弹窗的本地查询明确未命中后，才允许自动打开远端菜单。
+  const [catalogMiss, setCatalogMiss] = useState<typeof opened.current>()
   useEffect(() => {
     let closed = false
-    if (!field || !target || !visible || !bridge || local?.menu || warmChoices?.length) return
+    if (!field || !target || !visible || !bridge || local?.menu || cached) return
     const opening = opened.current
     const activeField = field
     const connection = target
     const lookup = bridge
-    const requestSeq = seq.current
     const activeModel = effortKey || modelKey || undefined
     async function loadLocalCatalog() {
       const entry = await lookup(connection, { op: 'catalog', field: activeField, model: activeModel }).catch(
         () => ({ reason: '读取选项目录失败，请重试' } as ControlReply),
       )
-      if (closed || requestSeq !== seq.current || live.current !== key || opened.current !== opening) return
-      if (entry.choices?.length && entry.scope) {
+      if (closed || live.current !== key || opened.current !== opening) return
+      if (entry.choices?.length && entry.scope && entry.scope === scope) {
         const exact: List = {
           field: activeField,
           scope: entry.scope,
@@ -1042,17 +1070,17 @@ export function useSessionControls(
           source: 'lkg',
         }
         setState(old => ({ ...old, key, lkgList: fallbackList }))
-      } else if (entry.reason) {
-        setState(old => ({ ...old, key, lookupError: { field: activeField, reason: entry.reason! } }))
+      } else {
+        setCatalogMiss(opening)
       }
     }
     void loadLocalCatalog()
     return () => {
       closed = true
     }
-  }, [key, visible, field, scope, effortKey, modelKey, !!warmChoices?.length, !!local?.menu, paneId])
+  }, [key, visible, field, scope, effortKey, modelKey, !!cached, !!local?.menu, paneId])
 
-  // 冷目录回退：仅当精确缓存缺失且远端空闲独占、无待执行意图时，打开原生菜单拉取真实选项；
+  // 冷目录回退：仅当本地目录缺失且远端空闲独占、无待执行意图时，打开原生菜单拉取真实选项；
   // 若远端终端已独占处于本次点击对应的原生菜单（如 Effort / Select model），直接接管该实时菜单。
   useEffect(() => {
     if (
@@ -1065,10 +1093,10 @@ export function useSessionControls(
       void act({ op: 'open', field }, { softError: true })
       return
     }
-    if (exactCached || warmChoices?.length) return
+    if (cached || catalogMiss !== opened.current) return
     if (canSelect && current.current.phase === 'idle') {
       void act({ op: 'open', field }, { softError: true })
-    } else if (current.current.phase === 'idle' && !lkgCached) {
+    } else if (current.current.phase === 'idle') {
       setState(old => ({ ...old, key, lookupError: { field, reason: '暂未取得远端选项' } }))
     }
   }, [
@@ -1081,9 +1109,8 @@ export function useSessionControls(
     changedScope,
     canSelect,
     canAdoptOpenMenu,
-    !!exactCached,
-    !!lkgCached,
-    !!warmChoices?.length,
+    !!cached,
+    catalogMiss,
     readFlight,
     lookupError,
     hasPendingIntents,
@@ -1123,7 +1150,8 @@ export function useSessionControls(
       const started = controlOutbox.begin(next.id)
       if (!started) return
       void (async () => {
-        if (targetIndex < 0 || targetIndex >= liveMenu.choices.length) {
+        if (targetIndex < 0 || targetIndex >= liveMenu.choices.length ||
+            (next.field === 'model' && next.displayValue && next.displayValue !== (liveMenu.modelTypes?.[targetIndex] || liveMenu.choices[targetIndex]))) {
           await act({ op: 'cancel', field: liveMenuField, revision: liveMenu.revision }, { softError: true })
           controlOutbox.fail(
             started.id,
@@ -1216,7 +1244,8 @@ export function useSessionControls(
       }
 
       if (choices?.length && liveScope) {
-        if (!choices.includes(started.value)) {
+        const index = choices.indexOf(started.value)
+        if (index < 0 || (started.field === 'model' && started.displayValue && started.displayValue !== (types?.[index] || choices[index]))) {
           controlOutbox.fail(
             started.id,
             started.field === 'effort' ? '当前模型不支持所选推理强度，请重新选择' : '远端选项已更新，请重新选择',
@@ -1265,7 +1294,8 @@ export function useSessionControls(
           started.field === 'effort'
             ? openedMenu.menu.choices.indexOf(started.value)
             : modelOptionIndex(openedMenu.menu.choices, openedMenu.menu.modelTypes, started.value)
-        if (idx < 0) {
+        if (idx < 0 || (started.field === 'model' && started.displayValue &&
+            started.displayValue !== (openedMenu.menu.modelTypes?.[idx] || openedMenu.menu.choices[idx]))) {
           await bridge(target, { op: 'cancel', field: started.field, revision: openedMenu.menu.revision }).catch(() => {})
           controlOutbox.fail(
             started.id,

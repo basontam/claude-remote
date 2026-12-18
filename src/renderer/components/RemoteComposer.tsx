@@ -993,7 +993,7 @@ export default function RemoteComposer({outbox,inputRef:input,raw=false,pasteHan
               </span>{index===control.checked && <span>✓</span>}</button>)}
               {control.phase==='busy' && <small role="status">任务运行中 · 所选项将在本轮结束后自动应用</small>}
               {control.shared && <small role="status">{sharedPeerLabel} · 可安全切换</small>}
-              {control.catalogSource==='lkg' && <small role="status">上次核实的选项 · 后台核对中</small>}
+              {control.catalogSource==='lkg' && <small role="status">上次核实的选项 · 选中后核对</small>}
               {control.cached && control.checked===-1 && (popup==='model'?control.model:control.effort) && <small>当前会话 · {popup==='model'?control.model:effortLabels[control.effort!]||control.effort}</small>}
               {detachPeersBtn}
               {control.cached&&!control.canSelect?retryControls:control.cached?<button className="session-refresh" disabled={control.pending||!control.canSelect} onClick={()=>void control.openNative(popup)}>刷新选项</button>:<small>远端原生选项 · 仅此会话</small>}
