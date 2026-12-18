@@ -826,7 +826,7 @@ export class Remote {
       'identity': this.transcript,
       'offset': this.cursor,
       'recent': true,
-      'recentTurns': 2,
+      'recentTurns': 3,
       'turnBoundary': true,
       'fastForward': true,
       'skipSnapshots': true
@@ -855,7 +855,7 @@ export class Remote {
       if (token===this.token && (isPeerDetachedError(msg) || msg.includes('远端会话已结束或已切换'))) await this.detach();
       throw e as Error;
     }
-    const req: Record<string, Object> = {'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':2,'turnBoundary':true,'fastForward':true,'skipSnapshots':true};
+    const req: Record<string, Object> = {'sid':this.sid,'config':CONFIG,'root':this.root,'identity':this.transcript,'offset':this.cursor,'recent':true,'recentTurns':3,'turnBoundary':true,'fastForward':true,'skipSnapshots':true};
     if (reconcileAgents && reconcileAgents.length > 0 && this.transcript && this.cursor > 0) {
       req['reconcileAgents'] = reconcileAgents;
     }

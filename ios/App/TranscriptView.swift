@@ -95,6 +95,14 @@ struct TranscriptRow: View {
                         Image(systemName: row.expanded == true ? "chevron.down" : "chevron.right").imageScale(.small)
                     }.font(.subheadline).padding(.vertical, 8)
                 }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityIdentifier("turn-process")
+            case "monitor":
+                VStack(alignment: .leading, spacing: 5) {
+                    Label(row.summary ?? "后台监控", systemImage: "waveform.path.ecg")
+                        .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Text(verbatim: row.text).font(.footnote).textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             case "start", "thinking", "result":
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -394,12 +402,12 @@ struct MarkdownSection: View {
                     let cells = block.cells[row]
                     let align = block.align.indices.contains(column) ? block.align[column] : ""
                     rich(cells.indices.contains(column) ? cells[column] : [])
-                        .fontWeight(row == 0 ? .semibold : .regular)
+                        .fontWeight(row == 0 && block.cells.count > 1 ? .semibold : .regular)
                         .frame(maxWidth: .infinity, alignment: align == "right" ? .trailing : align == "center" ? .center : .leading)
                 }
             }
             .padding(.horizontal,10).padding(.vertical,7)
-            .background(row == 0 ? Color(uiColor:.secondarySystemBackground) : Color.clear)
+            .background(row == 0 && block.cells.count > 1 ? Color(uiColor:.secondarySystemBackground) : Color.clear)
             .overlay(alignment:.bottom) { if row + 1 < block.cells.count { Divider() } }
         }
     }

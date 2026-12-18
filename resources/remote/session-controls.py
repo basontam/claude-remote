@@ -24,6 +24,10 @@ class NativeOnly(ValueError):
     pass
 
 
+class ScreenChanged(NativeOnly):
+    pass
+
+
 class Unsent(NativeOnly):
     pass
 
@@ -989,6 +993,7 @@ def deployment_catalog(req, pid, observed_version, anonymous=False, *, launch_in
 
 
 SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+AGENT_WAIT = re.compile(r"[✻✽✢✶✳∗·∴*]\s+Waiting for [1-9]\d* background agents? to finish(?:…|\.\.\.)?", re.I)
 INTERRUPT_HINT = re.compile(r"(?:^|·\s*|\s{2,})esc to interrupt(?:$|\s*·)", re.I)
 PROMPT_TOP_LEGACY = re.compile(r"─{5,} 会话 [1-9][0-9]* ─")
 PROMPT_TOP_NAMED = re.compile(r"─{5,} ([^\x00-\x1f\x7f]+) ─")
@@ -1269,10 +1274,14 @@ def _parse_bg_task_overlay(lines):
 
 
 def _locate_prompt_box(lines, y, expected_title=None):
-    if 0 < y < len(lines) - 1 and lines[y].startswith("❯"):
-        footer_lines = lines[y + 2:]
-        if is_prompt_top(lines[y - 1], lines[y + 1], expected_title, has_native_footer_evidence(footer_lines)):
-            return y, y - 1, y + 1, False
+    if 0 < y < len(lines) - 1 and re.fullmatch("─{5,}", lines[y + 1].strip()):
+        # Ink 折行后光标在末行，只有第一行有 ❯。续行不能被当作底栏或空输入。
+        first = y
+        while first > 1 and (not lines[first] or lines[first].startswith("  ")):
+            first -= 1
+        if lines[first].startswith("❯") and is_prompt_top(
+                lines[first - 1], lines[y + 1], expected_title, has_native_footer_evidence(lines[y + 2:])):
+            return first, first - 1, y + 1, False
     if 0 <= y < len(lines):
         # Ink 忙碌渲染流式输出或子代理树时可能将硬件光标停在底栏，向上定位真实忙碌输入框。
         for py in range(len(lines) - 2, max(0, len(lines) - 16), -1):
@@ -1319,6 +1328,9 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
     )
     bg_overlay = None if fenced else _parse_bg_task_overlay(lines)
     send_hint = _detect_send_now_hint(controls) if fenced else None
+    waiting_agents = fenced and bool(AGENT_WAIT.fullmatch(
+        next((row.strip() for row in reversed(lines[max(0, top_y - 3):top_y]) if row.strip()), "")))
+    single_line = bottom_y == top_y + 2
     state = "unknown"
     if bg_overlay is not None:
         state = "busy" if bg_overlay["running"] else "unknown"
@@ -1329,13 +1341,13 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
               for line in controls)
           or (wrapped_control_tail and re.search(r"(?:^|·\s*|\s{2,})esc to (?:cancel|close)(?:$|\s*·)", wrapped_control_tail, re.I))):
         state = "menu"
-    elif (send_hint or any(INTERRUPT_HINT.search(line.strip()) or
+    elif (waiting_agents or send_hint or any(INTERRUPT_HINT.search(line.strip()) or
               re.search(r"(?:^|·\s*|\s{2,})esc to cancel[^·]*\brunning\b", line.strip(), re.I)
               for line in controls)
           or (wrapped_control_tail and INTERRUPT_HINT.search(wrapped_control_tail))):
         state = "busy"
     elif fenced:
-        state = "idle" if (parked or x == 2) and prompt == "❯" else "draft"
+        state = "idle" if single_line and (parked or x == 2) and prompt == "❯" else "draft"
     elif lines and ("Esc to " in lines[-1] or "Enter to " in lines[-1] or "Esc to " in wrapped_control_tail):
         state = "menu"
     result = {"phase": state}
@@ -1412,7 +1424,7 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
         any(INTERRUPT_HINT.search(line.strip()) for line in controls)
         or (bool(wrapped_control_tail) and bool(INTERRUPT_HINT.search(wrapped_control_tail)))
     )
-    busy_empty = (parked or x == 2) and (prompt == "❯" or (
+    busy_empty = single_line and (parked or x == 2) and (prompt == "❯" or (
         styled is not None and prompt_y < len(styled) and dim_prompt_suggestion(styled[prompt_y], prompt)))
     strong_footer = any(
         STATUS_ROW.fullmatch(re.sub(r"\s{2,}Not logged in · run /login\s*$", "", line.rstrip()).strip())
@@ -1421,7 +1433,7 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
     )
     if (state == "busy" and fenced
             and (expected_title is not None or re.fullmatch("─{5,}", lines[top_y].strip()) or strong_footer)
-            and busy_empty and (busy_interrupt or send_hint)
+            and busy_empty and (busy_interrupt or send_hint or waiting_agents)
             and not any(re.fullmatch(r"\s*--\s*(?:NORMAL|VISUAL(?: LINE)?)\s*--\s*", line, re.I) for line in controls)):
         result["nativeInput"] = "busy"
         if send_hint:
@@ -1448,7 +1460,7 @@ def analyze_screen(lines, x, y, styled=None, expected_title=None):
         # CLI 会把这个固定的登录提示右对齐在同一行。
         cells = [re.sub(r"\s{2,}Not logged in · run /login\s*$", "", row).strip() for row in footer.splitlines()]
         matches = [m for cell in cells if (m := STATUS_ROW.fullmatch(cell))]
-        empty_suggestion = (state == "draft" and (parked or x == 2) and (idle_controls or len(seen_modes) == 1 or len(matches) == 1)
+        empty_suggestion = (single_line and state == "draft" and (parked or x == 2) and (idle_controls or len(seen_modes) == 1 or len(matches) == 1)
                             and styled is not None and prompt_y < len(styled) and dim_prompt_suggestion(styled[prompt_y], prompt))
         if empty_suggestion:
             result["phase"] = "idle"
@@ -1570,27 +1582,11 @@ def ensure_extended_keys():
         return False
 
 
-def detect_send_now_keys(rows, bottom):
-    # 优先适配原生底栏实时标注的插队快捷键；未标注时回落到兼容 tmux 的默认组合键。
-    footer = rows[bottom+1:] if 0 <= bottom < len(rows) - 1 else []
-    for row in footer:
-        match = re.search(
-            r"(ctrl\+x\s+ctrl\+s|ctrl\+(?:enter|⏎)|(?:alt|meta|opt|option)\+(?:enter|⏎)|ctrl\+s)\s+to\s+(?:send\s+now|steer)\b",
-            row,
-            re.I,
-        )
-        if not match:
-            continue
-        hint = re.sub(r"\s+", " ", match[1].lower())
-        if hint == "ctrl+x ctrl+s":
-            return ("C-x", "C-s")
-        if hint in ("ctrl+enter", "ctrl+⏎"):
-            return ("C-Enter",)
-        if hint in ("alt+enter", "meta+enter", "opt+enter", "option+enter", "alt+⏎", "meta+⏎", "opt+⏎", "option+⏎"):
-            return ("M-Enter",)
-        if hint == "ctrl+s":
-            return ("C-s",)
-    return ("C-x", "C-s")
+def detect_send_now_keys(rows, bottom, previous_hint=None):
+    # 输入文字后 CLI 可能收起快捷键提示。优先用当前提示，否则沿用粘贴前的提示。
+    hint = _detect_send_now_hint(rows[bottom+1:]) or previous_hint
+    return {"ctrl+enter": ("C-Enter",), "alt+enter": ("M-Enter",),
+            "ctrl+s": ("C-s",)}.get(hint, ("C-x", "C-s"))
 
 
 def native_draft_matches(lines, cursor, text, expected_title=None):
@@ -1615,20 +1611,24 @@ def draft_echo_matches(lines, cursor, text, top):
         collapsed = re.fullmatch(r"❯[ \xa0]\[Pasted text #[1-9][0-9]*(?: \+([1-9][0-9]*) lines?)?\]", lines[y])
         if collapsed and int(collapsed[1] or 0) == text.count("\n"):
             return x == len(lines[y])
-    remaining = text
+    remaining = text.replace("\xa0", " ")
+    wrapped = y > top + 1 and display_width(remaining) + 2 > display_width(lines[y+1].strip())
     for i in range(top+1, y+1):
         prefix = "❯ " if i == top+1 else "  "
         row = lines[i].replace("\xa0", " ")
         if i != y and i != top+1 and not row and remaining.startswith("\n"):
             row = prefix
+        # Ink may wrap before a quoted path. capture-pane drops the separator at
+        # the end of that row; only consume it at a verified soft line break.
+        if (wrapped and i > top+1 and remaining.startswith(" ") and row.startswith(prefix)
+                and row[2:] and not row[2].isspace() and remaining[1:].startswith(row[2:])):
+            remaining = remaining[1:]
         if not row.startswith(prefix) or not remaining.startswith(row[2:]) or row == prefix and not remaining.startswith("\n"):
             return False
         remaining = remaining[len(row)-2:]
         if i != y and remaining.lstrip(" ").startswith("\n"):
             remaining = remaining.lstrip(" ")[1:]
-    width = sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ("W","F") else 1
-                for ch in row)
-    return not remaining and x == width
+    return not remaining and x == display_width(row)
 
 
 def sample_time(sample, sid):
@@ -2084,7 +2084,7 @@ class Control:
                 return tmux("display", "-p", "-t", self.target, fmt) == snapshot
 
             if not same_pane():
-                raise NativeOnly("读取期间窗格或光标已变化，请重试")
+                raise ScreenChanged("读取期间窗格或光标已变化，请重试")
             proof_pane, self.clients = self._probe_clients()
             if proof_pane != pane:
                 raise NativeOnly("读取期间连接窗格已变化，请重试")
@@ -2228,6 +2228,7 @@ class Control:
             if (self.paste_flag != paste_flag or current.get("nativeInput") != "busy" or hook.get("kind") == "approval"
                     or not self.send_now_allowed(version)):
                 raise NativeOnly("发送前原生输入状态已变化")
+            stage = "paste"
             may_have_pasted = True
             try:
                 self.guarded_command("paste-buffer " + paste_option + " -d -b " + buf + " -t " + self.pane)
@@ -2236,24 +2237,38 @@ class Control:
                 raise
             for _ in range(12):
                 time.sleep(.06)
-                rows, state = self.screen(True)
-                if state["phase"] != "busy":
+                stage = "screen"
+                try:
+                    rows, state = self.screen(True)
+                except ScreenChanged:
+                    # 只重读画面。粘贴和最终提交都不在重试范围内。
+                    continue
+                # 空框检查只适用于粘贴前。输入框有了本次正文后，CLI 会隐藏
+                # Esc 提示，phase 变为 draft；此时以完整回显和光标核对提交。
+                if state["phase"] in ("unknown", "idle"):
+                    continue
+                if state["phase"] not in ("busy", "draft"):
+                    stage = "interaction"
                     break
+                stage = "echo"
                 if not native_draft_matches(rows, self.cursor, text, expected_title):
                     continue
+                stage = "recheck"
                 _, hook = read_samples(self.req)
                 if hook.get("kind") == "approval" or not self.send_now_allowed(version):
                     break
                 # 同一个 tmux 命令发送完整组合键，避免只留下半个组合键。
+                stage = "submit"
                 if self.req.get("queueOnly") is True:
                     self.keys("C-x", "Enter")
                 else:
-                    self.keys(*detect_send_now_keys(rows, self.cursor[1] + 1))
+                    hint = current.get("sendNowHint") or view.get("sendNowHint")
+                    self.keys(*detect_send_now_keys(rows, self.cursor[1] + 1, hint))
                 return {"submission":"written"}
-            return {"submission":"uncertain"}
+            return {"submission":"uncertain", "stage":stage}
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             if may_have_pasted:
-                return {"submission":"uncertain"}
+                return {"submission":"uncertain", "stage":stage}
             raise
         finally:
             try:

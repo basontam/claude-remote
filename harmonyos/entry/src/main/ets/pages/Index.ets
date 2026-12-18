@@ -5,8 +5,8 @@ import { Attachment, AttachmentMessage, pickAttachments, selectedName, messageWi
 import { FileRef, Choice, deliveryReference, fileLabel, messageFileLink, messageFiles, attachmentFiles, ReadBlock, markdownBlocks, parseDiff, ParsedDiff } from '../desktop/references';
 import { fileAction, galleryImage, officeFile } from '../services/FileActions';
 import { PreviewLines } from '../services/PreviewLines';
-import { conversationRows, activeAgentRefs, ActiveAgentRef, ActiveAgentItem, ActiveShellItem, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
-import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState } from '../services/Outbox';
+import { conversationRows, initialTurnIndex, activeAgentRefs, ActiveAgentRef, ActiveAgentItem, ActiveShellItem, parseTerminalPromptLines, Question, QuestionAction, Option, Tab, Message, LiveStep, TurnStats } from '../desktop/interactions';
+import { newItem, restoreQueue, QueuedItem, prepareGuide, reconcileGuides, withGuideState, messageDigest, matchesReceipt, needsTranscriptRefresh } from '../services/Outbox';
 import { fileIcon } from '../services/FileType';
 import { FrameCallback } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
@@ -92,6 +92,9 @@ function isLikelyCodeLine(line: string): boolean {
 function formatCleanPromptDisplay(q: Question): CleanPromptDisplay {
   let title = (q.title || '').replace(/^[│┃\s]+/, '').trim();
   const ctx = (q.contextLines || []).map((l: string) => l.replace(/^[│┃]\s?/, '').trimEnd()).filter((l: string) => l.trim().length > 0);
+  if (q.isSubmitTab && !q.multiSelect && q.options.some((o: Option) => !!o.isSubmit)) {
+    return { title:'确认提交答案', summaryLines:ctx, detailLines:[] };
+  }
   const summaryLines: string[] = [];
   const detailLines: string[] = [];
   let toolName = '';
@@ -1171,6 +1174,10 @@ struct Index {
   private records: Message[] = [];
   private sentEchoes: Message[] = [];
   @State earlierBoundary: number = 0;
+  @State firstTurn: number = 0;
+  private hasEarlier(): boolean {
+    return this.firstTurn > 0 || this.earlierBoundary > 0;
+  }
   @State loadingEarlier: boolean = false;
   @State earlierError: string = '';
   private firstChatItem: number = 0;
@@ -1959,7 +1966,7 @@ struct Index {
   }
   private totalChatItems(): number {
     let count = 0;
-    if (this.earlierBoundary > 0) count += 1;
+    if (this.hasEarlier()) count += 1;
     count += this.messages.length;
     if (this.liveWorkRow) count += 1;
     count += this.approvals.length;
@@ -2035,7 +2042,7 @@ struct Index {
     this.scrollingToLatestUntil = 0;
     this.clearBottomScrollTimers();
     this.suppressAutoLoadUntil = Date.now() + 900;
-    const firstMsgIdx = this.earlierBoundary > 0 ? 1 : 0;
+    const firstMsgIdx = this.hasEarlier() ? 1 : 0;
     try {
       this.scroller.scrollToIndex(firstMsgIdx, true, ScrollAlign.START);
     } catch { /* ignore */ }
@@ -2218,19 +2225,17 @@ struct Index {
       const previousInput = this.screen.nativeInput;
       const previousBackground = this.screen.backgroundTasks;
       const wasReady = this.ready;
-      const next=reconcileGuides(this.queue,page.events,page.identity,this.core.identity);
+      const next=reconcileGuides(this.queue,this.applyLivePage(page),page.identity,this.core.identity,this.selected);
       if (next!==this.queue) { this.queue=next; await this.saveQueue(); }
       const follow = forceScrollLatest || !this.messages.length || (!(this.widthVp<600 && this.workspace) && (this.pendingScrollToBottom || this.scroller.isAtEnd()));
-      this.applyLivePage(page);
       let extraReads = 0;
       while (page.more && extraReads < 2 && this.selected === this.core.sid) {
         extraReads += 1;
         page = await this.core.messages();
-        const nextMore = reconcileGuides(this.queue, page.events, page.identity, this.core.identity);
+        const nextMore = reconcileGuides(this.queue, this.applyLivePage(page), page.identity, this.core.identity, this.selected);
         if (nextMore !== this.queue) { this.queue = nextMore; await this.saveQueue(); }
-        this.applyLivePage(page);
       }
-      const published = previousPhase === 'busy' && page.events.length > 0 && !page.more && !snapshot;
+      const published = (page.events.length > 0 || extraReads > 0) && !page.more && !snapshot;
       if (published) this.updateRows();
       let data = snapshot || await this.core.control('read');
       if (this.issue===this.refreshError) this.issue='';
@@ -2368,12 +2373,13 @@ struct Index {
     const hostKey = this.hostId(this.host);
     void this.localDb.saveSessionMeta(hostKey, s.id, s.summary || '', s.cwd || '', s.conversationExcerpt || '', s.mtime || 0);
     const cached = await this.localDb.loadSession(hostKey, s.id);
-    if (!cached || !cached.records.length) return false;
+    if (!cached || !cached.records.length || needsTranscriptRefresh(cached.records)) return false;
     this.selected = s.id;
     this.titleText = s.summary || '会话';
     this.records = cached.records;
     this.sentEchoes = [];
     this.earlierBoundary = cached.earliestBefore;
+    this.firstTurn = initialTurnIndex(this.records);
     this.earlierError = '';
     this.firstChatItem = 0;
     this.overrides = {};
@@ -2416,7 +2422,7 @@ struct Index {
       this.selected = s.id;
       this.titleText = s.summary || '新会话';
       this.records = []; this.sentEchoes = []; this.messages = []; this.liveWorkRow = undefined;
-      this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {};
+      this.firstTurn = 0; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {};
       this.question = undefined; this.unparsedPromptLines = []; this.approvals = [];
       this.ready = false; this.exclusive = false; this.screen = {};
       this.workspace = false;
@@ -2433,7 +2439,7 @@ struct Index {
         this.confirmConflictAction = false;
         this.ready = false; this.exclusive = false; this.meters = []; this.screen = {}; this.approvals = []; this.question = undefined;
         if (!sameSession && !hydrated) {
-          this.records = []; this.sentEchoes = []; this.earlierBoundary = 0; this.firstChatItem = 0; this.overrides = {};
+          this.records = []; this.sentEchoes = []; this.firstTurn = 0; this.earlierBoundary = 0; this.firstChatItem = 0; this.overrides = {};
           this.messages = []; this.parsedAttachments.clear(); this.refCache.clear(); this.lastPersistedOffset = -1;
           this.attachments = JSON.parse(this.core.get(this.storage('attachments-' + s.id)) || '[]') as Attachment[];
           this.draft = this.core.get(this.storage('draft-' + s.id));
@@ -2478,7 +2484,7 @@ struct Index {
       this.lastUserSendAt = 0;
       this.questionMissCount = 0;
     }
-      this.records = []; this.sentEchoes=[]; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
+      this.records = []; this.sentEchoes=[]; this.firstTurn = 0; this.earlierBoundary = 0; this.earlierError = ''; this.firstChatItem = 0; this.overrides = {}; this.question = undefined;
       this.selected = s.id; this.titleText = s.summary || '会话'; this.messages = []; this.liveWorkRow = undefined;
       this.parsedAttachments.clear(); this.lastPersistedOffset = -1;
       this.nextAgentCheck = 0;
@@ -3124,7 +3130,7 @@ struct Index {
       this.sentEchoes = [];
       this.messages = [];
       this.liveWorkRow = undefined;
-      this.earlierBoundary = 0;
+      this.firstTurn = 0; this.earlierBoundary = 0;
       this.earlierError = '';
       this.firstChatItem = 0;
       this.overrides = {};
@@ -3262,7 +3268,7 @@ struct Index {
       this.persistLastSelected('');
       this.meters=[]; this.ready=false; this.selected=''; this.titleText=''; this.exclusive=false;
       this.conflict=undefined; this.confirmConflictAction=false;
-      this.records=[]; this.messages=[]; this.liveWorkRow=undefined; this.queue=[]; this.attachments=[]; this.earlierBoundary=0; this.earlierError=''; this.sentEchoes=[];
+      this.records=[]; this.messages=[]; this.liveWorkRow=undefined; this.queue=[]; this.attachments=[]; this.firstTurn=0; this.earlierBoundary=0; this.earlierError=''; this.sentEchoes=[];
       this.screen={}; this.question=undefined; this.approvals=[]; this.draft=''; this.workspace=true;
       this.atChatBottom=true; this.pendingScrollToBottom=false; this.lastPromptLogKey=''; this.clearBottomScrollTimers();
       this.resetFileExistsCache();
@@ -3284,12 +3290,12 @@ struct Index {
     this.panel = 'manage'; this.catalog = await this.core.list();
     await this.syncSavedMetadataFromCatalog(this.catalog);
   }
-  private applyLivePage(page:Page):void {
+  private applyLivePage(page:Page):Message[] {
     const sid = this.selected;
     const hostKey = this.hostId(this.host);
     if (page.reset) {
       this.sentEchoes=[];
-      this.records=[]; this.refCache.clear(); this.parsedAttachments.clear(); this.earlierBoundary=0;
+      this.records=[]; this.refCache.clear(); this.parsedAttachments.clear(); this.firstTurn=0; this.earlierBoundary=0;
       this.lastPersistedOffset = -1;
       this.nextAgentCheck = 0;
     }
@@ -3298,15 +3304,14 @@ struct Index {
     if (page.events.length) {
       const existing = new Set<string>(this.records.map((r: Message) => r.id));
       for (const m of page.events) {
+        if (existing.has(m.id)) continue;
         if (m.kind==='user' && m.logOffset!==undefined) {
-          const index=this.sentEchoes.findIndex((echo:Message) => (m.historyText ?? m.text).replace(/\r\n?/g,'\n')===echo.text && m.logOffset! >= (echo.logOffset ?? 0));
+          const index=this.sentEchoes.findIndex((echo:Message) => matchesReceipt(m,echo.text,echo.historyDigest) && m.logOffset! >= (echo.logOffset ?? 0));
           if (index>=0) this.sentEchoes.splice(index,1);
         }
-        if (!existing.has(m.id)) {
-          if (m.kind === 'agent') this.nextAgentCheck = 0;
-          existing.add(m.id);
-          added.push(m);
-        }
+        if (m.kind === 'agent') this.nextAgentCheck = 0;
+        existing.add(m.id);
+        added.push(m);
       }
       if (added.length) {
         this.records = this.records.concat(added);
@@ -3321,6 +3326,7 @@ struct Index {
         void this.localDb.appendEvents(hostKey, sid, page.identity, page.offset, page.before, added);
       }
     }
+    return added;
   }
   private historyLayout():Promise<void> {
     return new Promise<void>((done) => {
@@ -3341,7 +3347,7 @@ struct Index {
     return {rows:Math.max(1,Math.ceil(screens*(rows || 6))), turns:Math.max(1,Math.min(64,Math.ceil(screens*(prompts || 1))))};
   }
   private pickStableAnchor(): string | undefined {
-    const startIdx = Math.max(0, this.firstChatItem - (this.earlierBoundary > 0 ? 1 : 0));
+    const startIdx = Math.max(0, this.firstChatItem - (this.hasEarlier() ? 1 : 0));
     for (let i = startIdx; i < this.messages.length; i++) {
       const k = this.messages[i].kind;
       if (k === 'user' || k === 'assistant' || k === 'command-divider') return this.messages[i].id;
@@ -3349,6 +3355,13 @@ struct Index {
     return this.messages[startIdx]?.id;
   }
   private async loadEarlierInternal(): Promise<void> {
+    if (this.firstTurn > 0) {
+      const anchor = this.pickStableAnchor();
+      this.firstTurn = Math.max(0, this.firstTurn - 6);
+      this.updateRows();
+      await this.restoreHistoryAnchor(this.selected, anchor);
+      return;
+    }
     let before = this.earlierBoundary;
     if (!before) return;
     const sid = this.selected;
@@ -3400,21 +3413,24 @@ struct Index {
       this.updateRows();
       appLog.info('History', 'Loaded earlier rows=+' + String(this.messages.length - oldRowCount) +
         ' events=' + String(added.length) + ' before=' + String(before));
-      await this.historyLayout();
-      if (anchor) {
-        const index = this.messages.findIndex((m: Message) => m.id === anchor);
-        if (sid === this.selected && index >= 0) {
-          this.scroller.scrollToIndex(index + (before > 0 ? 1 : 0), false, ScrollAlign.START);
-          await this.historyLayout();
-          if (this.chatHeight > 0) {
-            this.scroller.scrollBy(0, -Math.min(140, this.chatHeight / 4));
-            await this.historyLayout();
-          }
-        }
-      }
+      await this.restoreHistoryAnchor(sid, anchor);
     } else if (fetchError) {
       this.earlierError = fetchError;
       throw Error(fetchError);
+    }
+  }
+  private async restoreHistoryAnchor(sid:string, anchor?:string):Promise<void> {
+    await this.historyLayout();
+    if (anchor) {
+      const index = this.messages.findIndex((m: Message) => m.id === anchor);
+      if (sid === this.selected && index >= 0) {
+        this.scroller.scrollToIndex(index + (this.hasEarlier() ? 1 : 0), false, ScrollAlign.START);
+        await this.historyLayout();
+        if (this.chatHeight > 0) {
+          this.scroller.scrollBy(0, -Math.min(140, this.chatHeight / 4));
+          await this.historyLayout();
+        }
+      }
     }
   }
   private async loadEarlier(fromRefresh: boolean = false):Promise<void> {
@@ -3423,7 +3439,7 @@ struct Index {
       setTimeout(() => { this.loadingEarlier = false; }, 0);
       return;
     }
-    if (!this.earlierBoundary) {
+    if (!this.hasEarlier()) {
       setTimeout(() => { this.loadingEarlier = false; }, 0);
       return;
     }
@@ -3473,13 +3489,13 @@ struct Index {
   private updateRows(): void {
     const terminalBusy = this.screen.phase === 'busy' || this.screen.nativeInput === 'busy';
     const terminalIdle = this.isTerminalAuthoritativeIdle();
-    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy, terminalIdle, this.sentEchoes.length > 0);
+    const rows = conversationRows(this.records, this.isConversationActive(), this.foldWork, this.overrides, this.screen.backgroundTasks || '', terminalBusy, terminalIdle, this.sentEchoes.length > 0, this.firstTurn);
     let liveRow: Message | undefined = undefined;
     if (rows.length > 0 && (rows[rows.length - 1].kind === 'live-work' || rows[rows.length - 1].kind === 'live-agents')) {
       liveRow = rows.pop();
     }
     for (const item of this.queue) {
-      if (!item.guide) continue;
+      if (!item.guide || item.uncertain) continue;
       const echo:Message={id:'guide-'+item.id,kind:'user',text:item.text};
       const index=rows.findIndex((m:Message) => m.logOffset!==undefined && m.logOffset >= (item.offset ?? Infinity));
       rows.splice(index<0 ? rows.length : index,0,echo);
@@ -3623,7 +3639,7 @@ struct Index {
     } else {
       res = await this.core.directSteer(steerText, state.view.generation, state.view.sendNowHint, state.view.extendedKeys === true, queueOnly);
     }
-    this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id ? v : res.status === 'unavailable' ? steerItem : withGuideState(marked, res.status));
+    this.queue = this.queue.map((v: QueuedItem) => v.id !== item.id || v.guide === 'accepted' ? v : res.status === 'unavailable' ? steerItem : withGuideState(marked, res.status));
     await this.saveQueue();
     this.updateRows();
     if (res.status === 'unavailable') {
@@ -3813,11 +3829,12 @@ struct Index {
     }
   }
   private async sendVisible(text:string, claim?:()=>Promise<void>):Promise<boolean> {
+    const digest=text.length>64000 ? await messageDigest(text) : undefined;
     const offset=this.core.cursor;
     if (!await this.core.send(text,claim)) return false;
     if (!text.trimStart().startsWith('/')) {
       this.lastUserSendAt = Date.now();
-      this.sentEchoes.push({id:'sent-'+util.generateRandomUUID(),kind:'user',text:text.replace(/\r\n?/g,'\n'),logOffset:offset});
+      this.sentEchoes.push({id:'sent-'+util.generateRandomUUID(),kind:'user',text:text.replace(/\r\n?/g,'\n'),logOffset:offset,historyDigest:digest});
       this.updateRows(); this.scrollToLatest(false);
     }
     return true;
@@ -3899,6 +3916,11 @@ struct Index {
     payload: string,
     echoId: string,
   ): Promise<void> {
+    if (echoId && payload.length>64000) {
+      const digest=await messageDigest(payload);
+      const echo=this.sentEchoes.find((m:Message) => m.id===echoId);
+      if (echo) echo.historyDigest=digest;
+    }
     if (this.polling) {
       await new Promise<void>((resolve) => {
         let done = false;
@@ -4108,7 +4130,8 @@ struct Index {
     return this.isCompactLandscape() ? 20 : 24;
   }
   private choiceOptions(q: Question): Option[] {
-    return q.options.filter((o: Option) => !o.freeText && !o.isSubmit);
+    return q.options.filter((o: Option) => !o.freeText && !o.isSubmit &&
+      !(q.isSubmitTab && q.canCancel && /^(cancel|取消)$/i.test(o.label)));
   }
   private freeTextOptions(q: Question): Option[] {
     return q.options.filter((o: Option) => o.freeText);
@@ -4606,7 +4629,7 @@ struct Index {
       // 跳过 + 下一步（最后一页为“提交”）两个按钮单独一行，且等宽
       if (!extractYesNoPair(q, this.choiceOptions(q))) {
         Row({space:10}) {
-          Button('跳过', {type: ButtonType.Normal})
+          Button(this.isLastPromptPage(q) ? '取消' : '跳过', {type: ButtonType.Normal})
             .id('promptSkipButton')
             .layoutWeight(1)
             .height(this.isCompactLandscape() ? 36 : 40)
@@ -4615,7 +4638,7 @@ struct Index {
             .backgroundColor($r('sys.color.comp_background_primary'))
             .borderRadius(10)
             .onClick(() => this.run(() => this.respond({type: this.isLastPromptPage(q) ? 'cancel' : 'skip'})))
-          Button(this.isLastPromptPage(q) ? '提交' : '下一步', {type: ButtonType.Normal})
+          Button(q.isSubmitTab && !q.multiSelect ? '提交答案' : this.isLastPromptPage(q) ? '提交' : '下一步', {type: ButtonType.Normal})
             .id('promptPrimaryButton')
             .layoutWeight(1)
             .height(this.isCompactLandscape() ? 36 : 40)
@@ -4695,7 +4718,7 @@ struct Index {
         Stack({alignContent:Alignment.BottomEnd}) {
         Refresh({refreshing:$$this.loadingEarlier}) {
         List({space:0,initialIndex:Math.max(0, this.totalChatItems() - 1),scroller:this.scroller}) {
-          if (this.earlierBoundary>0) { ListItem() {
+          if (this.hasEarlier()) { ListItem() {
             Column({space:4}) {
               Row({space:6}) {
                 if (this.loadingEarlier) {
@@ -4726,6 +4749,12 @@ struct Index {
                     .constraintSize({minHeight:this.isCompactLandscape() ? 32 : 36,maxWidth:'100%'}).accessibilityGroup(true)
                     .accessibilityText(m.text + (m.expanded ? '，点击收起工作明细' : '，点击展开工作明细'))
                     .onClick(() => { if (m.turnId) this.overrides[m.turnId] = !m.expanded; this.updateRows(); })
+                } else if (m.kind === 'monitor') {
+                  Column({space:4}) {
+                    Text(m.description || '后台监控').fontSize(12).fontWeight(FontWeight.Medium)
+                    Text(m.text).fontSize(13).copyOption(CopyOptions.InApp)
+                  }.width('100%').alignItems(HorizontalAlign.Start).padding(10).borderRadius(10)
+                    .backgroundColor($r('sys.color.comp_background_tertiary'))
                 } else if (m.kind === 'thinking' || m.kind === 'start' || m.kind === 'result') {
                   WorkStepCard({ item: m, compact: this.isCompactLandscape(), wide: this.effWidthVp() >= 600 })
                 } else if (m.kind === 'assistant' && m.inProcess) {
@@ -4772,9 +4801,6 @@ struct Index {
                       this.attachmentLink(a, attachmentDisplayName(this.bodyOf(m).files, i))
                     },(a:Attachment,i:number) => a.path + ':' + i + ':' + String(this.sentThumbVersion))
                   }.width('100%')
-                }
-                if (m.id.startsWith('guide-') && this.queue.some((v:QueuedItem) => 'guide-'+v.id===m.id && v.uncertain)) {
-                  Text('远端回执待核对').fontSize(this.isCompactLandscape() ? 11 : 12).fontColor($r('sys.color.font_secondary'))
                 }
                 if (m.kind === 'assistant') {
                   ForEach(this.attachmentRefs(m),(ref:FileRef) => {
@@ -4921,7 +4947,7 @@ struct Index {
          .onScrollStop(() => { this.updateBottomState(); })
          .onReachEnd(() => { this.atChatBottom = true; })
          .onScrollIndex((first:number,last:number) => { this.firstChatItem=first; this.lastChatItem=last; this.updateBottomState(last); })
-        }.width('100%').height('100%').refreshOffset(64).pullToRefresh(this.loadingEarlier || (this.earlierBoundary>0 && !this.busy))
+        }.width('100%').height('100%').refreshOffset(64).pullToRefresh(this.loadingEarlier || (this.hasEarlier() && !this.busy))
          .onRefreshing(() => { this.loadEarlier(true); }).padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:this.edgeRight,top:14,bottom:14})
         if (!this.atChatBottom && this.totalChatItems() > 1) {
           if (this.question || this.approvals.length > 0) {
@@ -4993,11 +5019,11 @@ struct Index {
               }))
           }.width('100%').padding({left:14+(this.rail && this.effWidthVp()>=600 ? 0 : this.edgeLeft),right:14+this.edgeRight,top:4,bottom:2}).alignItems(VerticalAlign.Center)
         }
-        if (this.queue.filter((v: QueuedItem) => !v.guide).length > 0) {
+        if (this.queue.some((v: QueuedItem) => !v.guide || v.uncertain)) {
           // Docked Queue Tray directly above the composer (mirrors macOS design):
           // theme-matched surface with 3 compact 1-tap actions: steer now, edit in composer, remove from queue.
           Column({ space: 6 }) {
-            ForEach(this.queue.filter((v: QueuedItem) => !v.guide), (item: QueuedItem) => {
+            ForEach(this.queue.filter((v: QueuedItem) => !v.guide || v.uncertain), (item: QueuedItem) => {
               Row({ space: 6 }) {
                 Text(item.uncertain ? '待核对' : '待发')
                   .fontSize(10.5)

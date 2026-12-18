@@ -67,13 +67,16 @@ async def main(device):
             return username == "tester" and candidate == password
 
     def question_lines(state):
+        if state.get("review"):
+            return [" ← ✔ 功能  ✔ Submit →", "Review your answers", "  • 功能 → 自动保存", "",
+                    " Enter to submit · Esc to cancel"]
         options = ["[ ] 深色模式", ("[x]" if state["checked"] else "[ ]") + " 自动保存", "[ ] Type something.", "Next"]
         return ["────────────────────────────────", " ← ☐ 功能  ✔ 提交 →", "需要启用哪些功能？"] + [
             (" ❯ " if i == state["cursor"] else "   ") + str(i+1) + ". " + label for i,label in enumerate(options)
         ] + ["", " Space to toggle · Enter to select · ↑/↓ to navigate · Esc to cancel"]
 
     def open_question(state):
-        state.update(question=True, cursor=0, checked=False)
+        state.update(question=True, review=False, cursor=0, checked=False)
 
     async def process(channel):
         sid = primary_sid
@@ -119,12 +122,15 @@ async def main(device):
                     state["typed"] = state.get("typed","") + chunk
                     continue
                 if state.get("question"):
-                    if chunk in ("\x1b[A","\x1b[B"):
+                    if state.get("review"):
+                        if chunk == "\r":
+                            state.update(question=False, review=False, answered=state["checked"])
+                    elif chunk in ("\x1b[A","\x1b[B"):
                         state["cursor"] = max(0,min(3,state["cursor"] + (1 if chunk.endswith("B") else -1)))
                     elif chunk == " " and state["cursor"] == 1:
                         state["checked"] = not state["checked"]
                     elif chunk == "\r" and state["cursor"] == 3:
-                        state.update(question=False, answered=state["checked"])
+                        state.update(review=True)
                     continue
                 buffer += chunk
                 if buffer.startswith("\x1b[200~") and buffer.endswith("\x1b[201~\r"):

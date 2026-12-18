@@ -1,3 +1,37 @@
+// ../src/shared/conversation.ts
+function terminalAgentPhase(phase) {
+  return phase === "completed" || phase === "failed" || phase === "stopped";
+}
+function agentNoticeKey(event, children, starts) {
+  const { key, taskId, phase } = event.agent;
+  const at = Date.parse(event.time);
+  if (children.has(key)) {
+    const child = children.get(key);
+    if (taskId && child && taskId !== child) return;
+    return at < (starts.get(key) ?? -Infinity) ? void 0 : key;
+  }
+  if (!taskId) return;
+  const runs = [];
+  for (const [tool, child] of children) {
+    if (child === taskId) runs.push(tool);
+  }
+  if (runs.length === 1) {
+    const start = starts.get(runs[0]);
+    return start === void 0 || at >= start ? runs[0] : void 0;
+  }
+  if (!Number.isFinite(at) || !terminalAgentPhase(phase)) return;
+  let latest = -Infinity, match;
+  for (const tool of runs) {
+    const start = starts.get(tool);
+    if (start === void 0) return;
+    if (start <= at && start >= latest) {
+      match = start === latest ? void 0 : tool;
+      latest = start;
+    }
+  }
+  return match;
+}
+
 // ../src/main/agentHistory.ts
 var shellRegistry = /* @__PURE__ */ new WeakMap();
 function getShells(state) {
@@ -44,23 +78,21 @@ function linkAgentPage(state, events) {
   for (const { agent } of [...deferred, ...events]) {
     if (agent?.childId && agent.record !== "notice" && agents.get(agent.key) === "") agents.set(agent.key, agent.childId);
   }
-  const byChild = /* @__PURE__ */ new Map();
-  if (deferred.length || pendingAgentNotices.size || events.some((e) => e.agent?.record === "notice" || e.stoppedAgentTask)) {
-    for (const [key, child] of agents) {
-      if (child) byChild.set(child, byChild.has(child) ? null : key);
-    }
-  }
+  const owners = state.noticeOwners ??= /* @__PURE__ */ new Map();
   function resolveNotice(event) {
     const agent = event.agent;
-    const linked = agent.taskId ? byChild.get(agent.taskId) : void 0;
-    const key = agents.has(agent.key) ? !linked || linked === agent.key ? agent.key : void 0 : linked;
-    if (key && Date.parse(event.time) < (startedAt.get(key) ?? -Infinity)) return void 0;
-    return key ? { ...event, agent: { ...agent, key } } : void 0;
+    const key = owners.get(event.id) ?? agentNoticeKey(event, agents, startedAt);
+    if (!key) return;
+    owners.set(event.id, key);
+    return { ...event, agent: { ...agent, key } };
   }
   const output = [];
   function appendNotice(event) {
+    const previous = pendingAgentNotices.get(event.id);
+    if (previous && previous.agent?.key === event.agent?.key && previous.time < event.time) event = previous;
     const linked = resolveNotice(event);
     if (linked) {
+      pendingAgentNotices.delete(event.id);
       output.push(linked);
       return;
     }
@@ -83,9 +115,7 @@ function linkAgentPage(state, events) {
       return;
     }
     if ((taskId || key) && !agents.has(key)) {
-      const slot = JSON.stringify([key, taskId, phase]);
-      const previous = pendingAgentNotices.get(slot);
-      if (!previous || event.time >= previous.time) pendingAgentNotices.set(slot, event);
+      pendingAgentNotices.set(event.id, event);
       if (pendingAgentNotices.size > 256) pendingAgentNotices.delete(pendingAgentNotices.keys().next().value);
     }
   }
@@ -219,42 +249,6 @@ function collectBackgroundShells(records) {
   return Array.from(byTool.values());
 }
 
-// ../src/renderer/utils/sessionFooter.ts
-var modeText = "(auto|manual|accept edits|plan|bypass permissions|don[\u2019']t ask)(?: mode)? on\\b";
-var modeMarker = "[\u23F5\u23F8\u23E9\u25B6\u25BA]+\\s*";
-var footerMode = new RegExp("^" + modeMarker + modeText, "i");
-
-// ../src/renderer/utils/terminalPreview.ts
-var livePrimaryMetric = "(?:(?:\\d+\\s*h\\s*)?(?:\\d+\\s*m\\s*)?\\d+(?:\\.\\d+)?\\s*s|\\d+\\s*[hm]|[\u2193\u2191]\\s*\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|\\d+\\s+tool\\s+uses?|(?:still\\s+)?running|in\\s+background|ctrl\\+o\\s+to\\s+expand)(?:\\.\\.\\.|\u2026)?";
-var liveSecondaryMetric = `(?:${livePrimaryMetric}|\\d+(?:\\.\\d+)?\\s*[kKmM]?\\s*tokens?|thought\\s+for\\s+[^\xB7]+)`;
-var liveTimedMetricSuffix = new RegExp(`\\s+\xB7\\s+${livePrimaryMetric}(?:\\s+\xB7\\s+${liveSecondaryMetric})*\\s*$`, "iu");
-var liveTimedTaskLine = new RegExp(`^[^\u3002\uFF01\uFF1F!?\\r\\n]{1,160}${liveTimedMetricSuffix.source}`, "iu");
-var transientFocusGerund = /^[A-Z][a-z]{2,}ing\b/;
-var nonActionFocusWord = /^(?:Everything|Something|Nothing|Anything|During|Morning|Evening|According|Regarding|Warning)\b/;
-var transientFocusNonProse = /[\r\n]|```|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|[。！？；：!?]|\|.*\|/;
-var cjkFocusChar = /[\u3400-\u9fff\uf900-\ufaff]/;
-function normalizeLiveFocusPhrase(text) {
-  return text.trim().replace(liveTimedMetricSuffix, "").trim();
-}
-function isTransientFocusPhrase(text) {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 160) return false;
-  if (liveTimedTaskLine.test(trimmed)) return true;
-  if (trimmed.length > 140) return false;
-  if (transientFocusNonProse.test(trimmed) || cjkFocusChar.test(trimmed)) return false;
-  const endsWithEllipsis = /(?:\.\.\.|…)$/.test(trimmed);
-  if (!endsWithEllipsis && /\.\s*$/.test(trimmed)) return false;
-  if (nonActionFocusWord.test(trimmed)) return false;
-  const words = trimmed.replace(/(?:\.\.\.|…)$/, "").trim().split(/\s+/);
-  if (words.length < 2 || words.length > 18) return false;
-  return transientFocusGerund.test(trimmed);
-}
-
-// ../src/shared/conversation.ts
-function terminalAgentPhase(phase) {
-  return phase === "completed" || phase === "failed" || phase === "stopped";
-}
-
 // tools/mobile/agentActivity.ts
 function linkTranscriptRecords(records) {
   const agents = /* @__PURE__ */ new Map();
@@ -372,7 +366,5 @@ export {
   activeAgentInfo,
   activeAgentLabel,
   activeAgentRefs,
-  activeBackgroundShellInfo,
-  isTransientFocusPhrase,
-  normalizeLiveFocusPhrase
+  activeBackgroundShellInfo
 };

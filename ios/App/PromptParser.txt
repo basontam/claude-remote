@@ -14,6 +14,9 @@ const CHECKBOX_OPTION = /^(\s*)([❯›>])?\s*(?:\[([ xX✓✔●]?)\]|([☐☑�
 const CURSOR_OPTION = /^(\s*)([❯›>])\s+(.+)$/u;
 const SHORT_ACTION_LABEL = /^(?:submit(?:\s+answers?)?|next|confirm|done|continue|cancel|back|skip|yes(?:,\s*[^.]{0,40})?|no(?:,\s*[^.]{0,40})?|chat about this|提交|下一步|确认|取消|跳过|返回)$/i;
 const SUBMIT_LABEL = /^(?:submit(?:\s+answers?)?|next|confirm|done|continue|提交|下一步|确认)$/i;
+const REVIEW_TITLE = /^(?:review your answers|ready to submit(?: your answers)?|submit your answers)[?:：？]?$/i;
+const REVIEW_ACTION = /^(?:submit(?:\s+(?:your\s+)?answers?)?|提交(?:答案)?)$/i;
+const SUBMIT_HINT = /(?:^|[·•|]\s*)(?:press )?enter to submit(?: (?:your )?answers?)?(?:$|\s*[·•|])/i;
 const FREE_TEXT_LABEL = /^(?:type\s+(?:something|here|a\s+custom|your\s+own|custom)|other\b|tell\s+claude\b|no,\s*(?:and\s*)?tell\s+claude\b|custom\s+(?:answer|response|input)|自定义|输入其他|其他(?:（|\(|：|:|$))/i;
 const INTERNAL_MENU_TITLE = /^(?:select\s+model|choose\s+model|models?\b|select\s+(?:reasoning\s+)?effort|reasoning\s+effort|effort\s+level|choose\s+a?\s*theme|select\s+(?:a\s+)?theme|resume\s+session|select\s+a?\s*session|settings\b|configure\b|manage\s+mcp|permissions\b)/i;
 const MODEL_OPTION = /^(?:default\s*\(recommended\)|sonnet\b|opus\b|haiku\b|claude-(?:sonnet|opus|haiku|fable)|opusplan\b)/i;
@@ -281,7 +284,16 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
         const trimmed = lines[idx].trim();
         if (INTERRUPT_OR_RUNNING.test(trimmed))
             return undefined;
-        if (ACTION_HINT.test(trimmed)) {
+        // A wrapped footer can end in "submit · Esc to cancel", which also matches Esc alone.
+        if (idx > 0 && /^(?:press )?enter(?: to)?$/i.test(lines[idx - 1].trim())) {
+            const joined = lines[idx - 1].trim() + ' ' + trimmed;
+            if (SUBMIT_HINT.test(joined)) {
+                hintIdx = idx - 1;
+                hintText = joined;
+                break;
+            }
+        }
+        if (ACTION_HINT.test(trimmed) || SUBMIT_HINT.test(trimmed)) {
             hintIdx = idx;
             hintText = trimmed;
             break;
@@ -301,7 +313,7 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
                 const joined = `${prevTrimmed} ${trimmed}`.replace(/\s+/g, ' ');
                 if (INTERRUPT_OR_RUNNING.test(joined))
                     return undefined;
-                if (ACTION_HINT.test(joined)) {
+                if (ACTION_HINT.test(joined) || SUBMIT_HINT.test(joined)) {
                     hintIdx = prevIdx;
                     hintText = joined;
                     break;
@@ -526,8 +538,25 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
         break;
     }
     parsedItems.reverse();
-    if (parsedItems.length < 2)
+    // AskUserQuestion 的复核页有时只有一个提交项，或只在底栏指明 Enter to submit。
+    // 仅为明确的复核页补出回车动作，普通菜单仍须有多项和唯一光标。
+    if (!parsedItems.length && SUBMIT_HINT.test(hintText)) {
+        for (let i = scanEnd; i >= Math.max(0, hintIdx - 32); i--) {
+            const row = lines[i];
+            if (RULE_LINE.test(row) || NUMBERED_OPTION.test(row) || CURSOR_OPTION.test(row) || CHECKBOX_OPTION.test(row))
+                break;
+            if (REVIEW_TITLE.test(row.trim())) {
+                optionRegionTop = hintIdx;
+                parsedItems.push({ lineIndex: hintIdx, indent: 0, cursor: true, label: 'Submit answers', descriptions: [] });
+                break;
+            }
+        }
+    }
+    const single = parsedItems.length === 1 ? parsedItems[0] : undefined;
+    if (!parsedItems.length || (single && (single.checked !== undefined || !REVIEW_ACTION.test(single.label))))
         return undefined;
+    if (single && SUBMIT_HINT.test(hintText))
+        single.cursor = true;
     // 若仅有无编号项，要求存在光标标记且不含任意非选项长段落
     const selectedIndices = parsedItems.map((it, idx) => (it.cursor ? idx : -1)).filter(idx => idx >= 0);
     if (selectedIndices.length !== 1)
@@ -536,7 +565,7 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
     // 校验编号连续性（防止误吞正文里不连续的编号列表；若顶部有滚动折叠提示允许从 >1 开始）
     if (sawNumbered) {
         const numbered = parsedItems.filter(it => it.number !== undefined);
-        if (numbered.length < 2 || (!sawTopOverflow && numbered[0].number !== 1))
+        if ((!single && numbered.length < 2) || (!sawTopOverflow && numbered[0].number !== 1))
             return undefined;
         for (let i = 1; i < numbered.length; i++) {
             if (numbered[i].number !== numbered[i - 1].number + 1)
@@ -547,7 +576,7 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
     const options = parsedItems.map((item, idx) => {
         const freeText = isFreeTextOption(item.label);
         const isSubmit = item.checked === undefined && ((multiSelect && SUBMIT_LABEL.test(item.label.trim())) ||
-            /^(?:submit(?:\s+answers?)?|提交)$/i.test(item.label.trim()));
+            REVIEW_ACTION.test(item.label.trim()));
         return {
             index: idx,
             ...(item.number !== undefined ? { number: item.number } : {}),
@@ -620,8 +649,13 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
         }
         prevQuoted = entry.quoted;
     }
-    let titleIdx = -1;
-    for (let i = cleanedHeader.length - 1; i >= 0; i--) {
+    const reviewIdx = cleanedHeader.findIndex(line => REVIEW_TITLE.test(line));
+    const submit = options.find(o => o.isSubmit && REVIEW_ACTION.test(o.label));
+    const review = Boolean(submit && !multiSelect && (reviewIdx >= 0 || /answers?|答案/i.test(submit.label) || tabs?.some(t => t.isSubmit) || SUBMIT_HINT.test(hintText)));
+    if (single && !review)
+        return undefined;
+    let titleIdx = review ? reviewIdx : -1;
+    for (let i = cleanedHeader.length - 1; titleIdx < 0 && i >= 0; i--) {
         const l = cleanedHeader[i];
         if (/[?？]$/.test(l) || /^(?:do you want|would you like|allow\b|ready to\b|review your answers|select\b|choose\b|which\b|how\b|what\b|请|是否|确认)/i.test(l)) {
             titleIdx = i;
@@ -645,7 +679,8 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
     const isApproval = /\b(?:do you want to|allow this|permission|proceed\?)\b/i.test(title) ||
         APPROVAL_HINT.test(hintText) ||
         Boolean(detectToolBadge(contextLines, title));
-    const isQuestion = Boolean(tabs?.length) ||
+    const isQuestion = review ||
+        Boolean(tabs?.length) ||
         multiSelect ||
         (!isPlan && !isApproval && (options.some(o => o.freeText) || /\benter to select\b/i.test(hintText)));
     if (isQuestion) {
@@ -665,9 +700,7 @@ function parseTerminalPromptLines(rawLines, rawStyledLines) {
         badge = '终端选择';
     }
     const activeTabIndex = tabs ? tabs.findIndex(t => t.active) : -1;
-    const isSubmitTab = Boolean((activeTabIndex >= 0 && tabs?.[activeTabIndex]?.isSubmit) ||
-        /^(?:ready to submit|review your answers)/i.test(title.trim()) ||
-        options.some(o => /^submit\s+answers?$/i.test(o.label.trim())));
+    const isSubmitTab = Boolean(review || (activeTabIndex >= 0 && tabs?.[activeTabIndex]?.isSubmit));
     const { id, signature } = buildIds(kind, title, tabs, options, contextLines, selectedIndex);
     return {
         id,
@@ -815,9 +848,9 @@ function buildPromptKeystrokes(prompt, action) {
         const explicit = action.index !== undefined && action.index >= 0 && action.index < prompt.options.length
             ? prompt.options[action.index]
             : undefined;
-        const submitOpt = explicit ||
-            prompt.options.find(o => o.isSubmit) ||
-            (prompt.isSubmitTab ? prompt.options.find(o => /^submit/i.test(o.label.trim())) || prompt.options[0] : undefined);
+        const submitOpt = explicit ?? prompt.options.find(o => o.isSubmit);
+        if (prompt.isSubmitTab && !submitOpt?.isSubmit && !prompt.multiSelect)
+            return [];
         if (submitOpt) {
             const steps = navigationSteps(prompt.selectedIndex, submitOpt.index);
             steps.push({ data: '\r', delayMs: steps.length > 0 ? 45 : 0 });

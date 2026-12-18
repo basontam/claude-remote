@@ -106,9 +106,10 @@ struct TranscriptProjection {
     let busy: Bool
     let cwd: String
     let idle, pendingNew: Bool
+    var firstTurn = 0
 
     func rows(in context: JSContext?) throws -> [ConversationRow] {
-        let value = try Conversation.invoke(context,"project",[events.map(\.raw),active,fold,overrides,background,busy,cwd,idle,pendingNew])
+        let value = try Conversation.invoke(context,"project",[events.map(\.raw),active,fold,overrides,background,busy,cwd,idle,pendingNew,firstTurn])
         guard let json = value.toString() else { throw RemoteError("会话内容无效") }
         return try JSONDecoder().decode([ConversationRow].self,from:Data(json.utf8))
     }

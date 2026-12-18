@@ -438,7 +438,7 @@ final class Remote: Hashable, ObservableObject {
 
     func page(_ row: SessionRow, identity: String, offset: Int, before: Int? = nil, agents: [[String:String]] = []) async throws -> Page {
         var req: [String: Any] = ["sid":row.id, "config":Self.config, "root":try Self.directory(row.cwd), "identity":identity,
-                                  "offset":offset, "recent":true, "recentTurns":2, "turnBoundary":true, "skipSnapshots":true]
+                                  "offset":offset, "recent":true, "recentTurns":3, "turnBoundary":true, "skipSnapshots":true]
         if before == nil {
             req["fastForward"] = true
             if !identity.isEmpty, offset > 0, !agents.isEmpty { req["reconcileAgents"] = agents }

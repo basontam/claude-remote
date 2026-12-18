@@ -1,7 +1,7 @@
 // Keep the platform adapter thin. Grouping, receipts, Markdown and references belong to Harmony.
 import {conversationRows} from '../../harmonyos/entry/src/main/ets/desktop/interactions';
 import {deliveryReference, chatMarkdown, projectFileRoot, messageFiles, messageFileLink, attachmentFiles, findDelivery, projectQueryPath} from '../../harmonyos/entry/src/main/ets/desktop/references';
-export {activeAgentRefs} from '../../harmonyos/entry/src/main/ets/desktop/interactions';
+export {activeAgentRefs,initialTurnIndex} from '../../harmonyos/entry/src/main/ets/desktop/interactions';
 export {parseAnsiSegments,hasAnsiCodes} from '../../harmonyos/entry/src/main/ets/desktop/references';
 export {fileKind} from 'file-kinds';
 import {attachmentMessage, attachmentDisplayName, messageWithAttachments} from 'attachment-format';
@@ -10,14 +10,15 @@ import {formatTurnStatsText, summarizeWorkStep, getToolBadgeMeta, computePatchSt
 import {validateSteerText} from 'chat-format';
 export function guideError(text) { return validateSteerText(text) || ""; }
 export {normalizeSteerText,summarizeApprovalCard,formatCleanPromptDisplay,stripMarkdownPreview} from 'chat-format';
-export {reconcileGuides} from 'queue-receipts';
+export {reconcileGuides,needsTranscriptRefresh} from 'queue-receipts';
 const cache = new Map();
-export function project(records, active, fold, overrides, background, busy, cwd, idle = false, pendingNew = false) {
+export function project(records, active, fold, overrides, background, busy, cwd, idle = false, pendingNew = false, firstTurn = 0) {
   const root = projectFileRoot(cwd);
-  return JSON.stringify(conversationRows(records,active,fold,overrides,background,busy,idle,pendingNew)
+  return JSON.stringify(conversationRows(records,active,fold,overrides,background,busy,idle,pendingNew,firstTurn)
     .filter(row => !row.pairedWithStart)
     .map(row => {
       if (row.turnStats) row = {...row,footer:formatTurnStatsText(row.turnStats)};
+      if (row.kind === 'monitor') return {...row,summary:row.description || '后台监控'};
       if (['start','thinking','result'].includes(row.kind))
         return {...row,files:row.path ? attachmentFiles(messageFiles("",row.cwd || cwd,root,row.path)) : [],badge:getToolBadgeMeta(row).tag,summary:summarizeWorkStep(row),diffStat:computePatchStats(row.patch)};
       if (row.kind === 'live-work' || row.kind === 'live-agents') {

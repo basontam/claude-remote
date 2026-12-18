@@ -21,6 +21,12 @@ struct Prompt: Decodable {
     let options: [Option]
     let selectedIndex: Int
     let canCancel, multiSelect: Bool
+    let isSubmitTab: Bool?
+    var reviewing: Bool { isSubmitTab == true && !multiSelect && options.contains { $0.isSubmit == true } }
+    var choices: [Option] {
+        options.filter { !$0.freeText && $0.isSubmit != true &&
+            !(reviewing && canCancel && ["cancel","取消"].contains($0.label.lowercased())) }
+    }
 }
 
 @MainActor enum Parser {
@@ -62,7 +68,7 @@ struct PromptView: View {
                         Button(pair.yesLabel) { respond(q,"select",pair.yes) }.buttonStyle(.borderedProminent)
                     }
                 } else {
-                    ForEach(q.options.filter { !$0.freeText && $0.isSubmit != true }) { o in
+                    ForEach(q.choices) { o in
                         let on = q.multiSelect ? o.checked == true : o.selected == true
                         Button { respond(q,q.multiSelect ? "toggle" : "select",o.index) } label: {
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -89,14 +95,17 @@ struct PromptView: View {
                     if q.canCancel && q.pair == nil { Button("取消") { respond(q,"cancel") } }
                     Spacer()
                     let submits = q.options.filter { $0.isSubmit == true && !$0.freeText }
-                    ForEach(submits) { o in Button(o.label) { respond(q,"submit",o.index) }.buttonStyle(.borderedProminent) }
+                    ForEach(submits) { o in
+                        Button(q.reviewing ? "提交答案" : o.label) { respond(q,"submit",o.index) }
+                            .buttonStyle(.borderedProminent)
+                    }
                     if q.multiSelect && submits.isEmpty { Button("提交选择") { respond(q,"submit") }.buttonStyle(.borderedProminent) }
                 }
                 if let tabs = q.tabs, tabs.count > 1, let i = tabs.firstIndex(where: \.active) {
                     HStack {
                         Button("上一题", systemImage:"chevron.left") { respond(q,"prevTab") }.disabled(i == 0)
                         Spacer()
-                        if i + 1 < tabs.count { Button("跳过此题") { respond(q,"skip") } }
+                        if !q.reviewing && i + 1 < tabs.count { Button("跳过此题") { respond(q,"skip") } }
                         Spacer()
                         Button("下一题",systemImage:"chevron.right") { respond(q,"nextTab") }.disabled(i + 1 == tabs.count)
                     }

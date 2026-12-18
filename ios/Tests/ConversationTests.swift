@@ -3,6 +3,77 @@ import XCTest
 
 @MainActor final class ConversationTests: XCTestCase {
     private let cwd = "/workspace/claude"
+    func testRecentTurnsKeepRepeatedMessagesAndExpandFromCache() throws {
+        let events = (0..<8).flatMap { i in
+            [Event(raw:["id":"u\(i)","kind":"user","text":"继续","logOffset":i]),
+             Event(raw:["id":"a\(i)","kind":"assistant","text":"收到"]),
+             Event(raw:["id":"e\(i)","kind":"end","text":""])]
+        }
+        let start = try Conversation.call("initialTurnIndex",[events.map(\.raw)]).toInt32()
+        XCTAssertEqual(start,2)
+        var projection = TranscriptProjection(events:events,active:false,fold:true,overrides:[:],background:"",
+                                            busy:false,cwd:cwd,idle:false,pendingNew:false,firstTurn:Int(start))
+        XCTAssertEqual(try projection.rows(in:Conversation.context).filter { $0.kind == "user" }.map(\.id),
+                       (2..<8).map { "u\($0)" })
+        projection.firstTurn = 0
+        XCTAssertEqual(try projection.rows(in:Conversation.context).filter { $0.kind == "user" }.count,8)
+    }
+
+    func testReviewActionsAndWrappedFooter() throws {
+        for actions in [["❯ 1. Submit answers","  2. Cancel"], ["❯ Submit answers"], []] {
+            let lines = ["Review your answers","  • 格式 → PDF",""] + actions + ["Enter to","submit · Esc to cancel"]
+            let prompt = try XCTUnwrap(Parser.parse(lines))
+            XCTAssertTrue(prompt.reviewing)
+            XCTAssertTrue(prompt.choices.isEmpty)
+            XCTAssertEqual(prompt.display.summaryLines,["• 格式 → PDF"])
+            let input = try XCTUnwrap(Parser.value(lines))
+            let keys = try Conversation.call("buildPromptKeystrokes",[input,["type":"submit"]]).toArray() as? [[String:Any]]
+            XCTAssertEqual(keys?.compactMap { $0["data"] as? String },["\r"])
+        }
+        XCTAssertNil(Parser.parse(["Review your answers","❯ 1. Cancel","Enter to select · Esc to cancel"]))
+    }
+
+    func testLongPasteAndNewTranscriptReceipt() throws {
+        let echo = ChatState.sentEcho(id:"local",text:String(repeating:"日",count:64_001)+"\r\n报告",cursor:20)
+        let hash = try XCTUnwrap(echo.raw["historyDigest"] as? String)
+        let receipt:[String:Any] = ["history":"user_message","logOffset":21,"historyDigest":hash,"text":"摘要"]
+        XCTAssertTrue(ChatState.matchesEcho(echo, receipt:Event(raw:receipt)))
+        XCTAssertFalse(ChatState.matchesEcho(echo,receipt:Event(raw:["logOffset":19,"historyDigest":hash])))
+        XCTAssertFalse(ChatState.matchesEcho(echo,receipt:Event(raw:["logOffset":21,"historyDigest":"wrong","text":echo.text])))
+        let item:[String:Any] = ["id":"g","guide":"uncertain","log":"absent:first","process":"pane","offset":0,"digest":hash]
+        let pending = try Conversation.call("reconcileGuides",[[item],[receipt],"log","pane","first"]).toArray()
+        XCTAssertEqual(pending?.count,0)
+    }
+
+    func testMonitorStaysInWorkAndEnglishProseStaysVisible() throws {
+        let old = ["kind":"user","text":"<task-notification><event>ok</event></task-notification>"]
+        XCTAssertTrue(try Conversation.call("needsTranscriptRefresh",[[old]]).toBool())
+        XCTAssertFalse(try Conversation.call("needsTranscriptRefresh",[[old.merging(["history":"user_message"]){$1}]]).toBool())
+        let events = [Event(raw:["id":"u","kind":"user","text":"开始"]),
+                      Event(raw:["id":"a","kind":"assistant","text":"Decompose monthly unit totals"]),
+                      Event(raw:["id":"m","kind":"monitor","description":"构建进度","text":"完成 20 项"])]
+        let live = try Conversation.rows(events,active:true,fold:true,overrides:[:],background:"2 个后台子 Agent 运行中",busy:true,cwd:cwd)
+        XCTAssertEqual(live[1].text, events[1].text)
+        XCTAssertEqual(live.last?.agentCount,2)
+        XCTAssertEqual(live.last?.liveSteps?.last?.text,"完成 20 项")
+        let done = events + [Event(raw:["id":"e","kind":"end","text":""])]
+        let folded = try Conversation.rows(done,active:false,fold:true,overrides:[:],background:"",busy:false,cwd:cwd)
+        XCTAssertEqual(folded.map(\.kind),["user","process","assistant"])
+        let opened = try Conversation.rows(done,active:false,fold:false,overrides:[:],background:"",busy:false,cwd:cwd)
+        XCTAssertEqual(opened.first(where: { $0.kind == "monitor" })?.summary,"构建进度")
+    }
+
+    func testBoxDiagramUsesNativeCells() throws {
+        let diagram = "┌─────┐\n│ 说明 │\n├──┬──┤\n│甲│乙│\n├──┴──┤\n│项目 | 数量│\n│合计 | 2│\n└─────┘"
+        for source in [diagram,"~~~text\n"+diagram+"\n~~~"] {
+            let rows = try Conversation.rows([Event(raw:["id":"a","kind":"assistant","text":source])],
+                active:false,fold:true,overrides:[:],background:"",busy:false,cwd:cwd)
+            let blocks = try XCTUnwrap(rows.last?.blocks)
+            XCTAssertEqual(blocks.map(\.kind),["table","table","table"])
+            XCTAssertEqual(blocks.last?.cells.last?.last?.first?.text,"2")
+        }
+    }
+
     private func fixture() throws -> [Event] {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "conversation", withExtension: "json"))
         let records = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [[String:Any]])

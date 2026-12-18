@@ -137,7 +137,11 @@ final class SessionTests: XCTestCase {
             _ = try await remote.answer(question,action:"submit",index:3,text:"",initial:toggled,proof:proof,sid:row.id)
             XCTFail("过期问题仍可提交")
         } catch { XCTAssertEqual(error.localizedDescription,"当前选项不可提交") }
-        let submitted = try await remote.answer(checked,action:"submit",index:3,text:"",initial:toggled,proof:proof,sid:row.id)
+        let review = try await remote.answer(checked,action:"submit",index:3,text:"",initial:toggled,proof:proof,sid:row.id)
+        let confirmation = try XCTUnwrap(Parser.parse(review.promptLines))
+        XCTAssertTrue(confirmation.reviewing)
+        XCTAssertEqual(confirmation.display.title, "确认提交答案")
+        let submitted = try await remote.answer(confirmation,action:"submit",index:0,text:"",initial:review,proof:proof,sid:row.id)
         XCTAssertNil(Parser.parse(submitted.promptLines))
         _ = try await remote.exec("test-steer-busy")
         let busy = try await remote.snapshot(row.id,proof)
@@ -149,10 +153,14 @@ final class SessionTests: XCTestCase {
         let second = try await remote.steer("第二条",sid:row.id,proof:proof,state:queued,queueOnly:true)
         let third = try await remote.steer("第三条",sid:row.id,proof:proof,state:queued)
         XCTAssertEqual([second,third],["written","written"])
+        let attachment = "示例2024年信息披露报告 \"/workspace/claude/example_pdf_analysis/.tmp/示例在线财产保险股份有限公司2024年年度信息披露报告.pdf\""
+        let withAttachment = try await remote.steer(attachment,sid:row.id,proof:proof,state:queued)
+        XCTAssertEqual(withAttachment,"written")
         let typed = try await remote.exec("test-steer-bytes")
         let expected = "\u{1b}[200~先核对结果\u{1b}[201~\u{1b}\r"
             + "\u{1b}[200~第二条\u{1b}[201~\u{18}\r"
             + "\u{1b}[200~第三条\u{1b}[201~\u{1b}\r"
+            + "\u{1b}[200~\(attachment)\u{1b}[201~\u{1b}\r"
         XCTAssertEqual(Data(base64Encoded:typed),Data(expected.utf8))
         _ = try await remote.exec("test-steer-end")
         let other = SessionRow(id:UUID().uuidString.lowercased(),summary:"B",cwd:row.cwd)

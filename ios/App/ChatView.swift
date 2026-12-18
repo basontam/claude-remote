@@ -34,6 +34,8 @@ final class ChatState: ObservableObject {
     private var log = ""
     private var offset = 0
     @Published var before = 0
+    @Published private(set) var firstTurn = 0
+    var hasEarlier: Bool { firstTurn > 0 || before > 0 }
     private var events: [Event] = []
     private var echoes: [Event] = []
     private var overrides: [String: Bool] = [:]
@@ -130,8 +132,12 @@ final class ChatState: ObservableObject {
                 try? FileManager.default.removeItem(at:cacheFile)
             } catch { cacheNeedsReplace = true; AppLog.shared.write("WARN","LocalStore",error.localizedDescription) }
         }
-        if let page = cached {
+        if let page = cached, (try? Conversation.call("needsTranscriptRefresh",[page.events.map(\.raw)]).toBool()) == true {
+            // Keep the stored transcript until a fresh remote read replaces it.
+            cacheNeedsReplace = true
+        } else if let page = cached {
             events = page.events; offset = page.offset; before = page.before ?? 0; log = page.identity
+            firstTurn = (try? Conversation.call("initialTurnIndex",[events.map(\.raw)]).toInt32()).map(Int.init) ?? 0
             rebuild(); AppLog.shared.write("INFO","LocalStore","恢复 \(events.count) 条消息")
         }
 
@@ -196,7 +202,7 @@ final class ChatState: ObservableObject {
                         try Task.checkCancellation()
                         let changed = apply(page)
                         // Publish streaming text before waiting for the separate terminal snapshot.
-                        let published = changed && snapshot.view.phase == "busy" && page.more != true
+                        let published = changed && page.more != true
                         if published { try await rebuildFromPoll() }
                         var state = try await remote.snapshot(row.id, binding)
                         if !state.exclusive, state.view.canControl == true, Date() >= nextPeerCheck {
@@ -264,7 +270,7 @@ final class ChatState: ObservableObject {
         let phase = snapshot.view.phase ?? ""
         return TranscriptProjection(events:source,active:conflict?.externallyBusy == true || ["busy","approval"].contains(phase) || Parser.parse(snapshot.promptLines,snapshot.promptStyledLines) != nil,
             fold:fold,overrides:overrides,background:snapshot.view.backgroundTasks ?? "",busy:phase == "busy" || snapshot.view.nativeInput == "busy",
-            cwd:row.cwd,idle:terminalIdle,pendingNew:!echoes.isEmpty)
+            cwd:row.cwd,idle:terminalIdle,pendingNew:!echoes.isEmpty,firstTurn:firstTurn)
     }
 
     private func rebuild(advance: Bool = true) {
@@ -285,10 +291,9 @@ final class ChatState: ObservableObject {
         var next = projected
         let live = next.last.flatMap { ["live-work","live-agents"].contains($0.kind) ? $0 : nil }
         if live != nil { next.removeLast() }
-        for guide in outbox.guides {
+        for guide in outbox.guides where !guide.uncertain {
             let index = next.firstIndex { ($0.logOffset ?? -1) >= guide.offset } ?? next.endIndex
-            var raw: [String:Any] = ["id":"guide-" + guide.id,"kind":"user","text":guide.text]
-            if guide.uncertain { raw["footer"] = "远端回执待核对" }
+            let raw: [String:Any] = ["id":"guide-" + guide.id,"kind":"user","text":guide.text]
             next.insert(try localRow(Event(raw:raw)), at: index)
         }
         if !echoes.isEmpty {
@@ -346,10 +351,25 @@ final class ChatState: ObservableObject {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else { return nil }
         lastUserSend = Date()
         let id = "sent-" + UUID().uuidString
-        echoes.append(Event(raw: ["id":id, "kind":"user",
-                                  "text":text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"),"logOffset":cursor]))
+        echoes.append(Self.sentEcho(id:id,text:text,cursor:cursor))
         rebuild()
         return id
+    }
+
+    static func sentEcho(id:String, text:String, cursor:Int) -> Event {
+        let normalized = text.replacingOccurrences(of:"\r\n", with:"\n").replacingOccurrences(of:"\r", with:"\n")
+        var raw: [String:Any] = ["id":id, "kind":"user", "text":normalized, "logOffset":cursor]
+        if text.utf8.count > 64_000 {
+            raw["historyDigest"] = SHA256.hash(data:Data(normalized.utf8)).map { String(format:"%02x",$0) }.joined()
+        }
+        return Event(raw:raw)
+    }
+
+    static func matchesEcho(_ echo:Event, receipt:Event) -> Bool {
+        guard let cursor = receipt.raw["logOffset"] as? Int, cursor >= (echo.raw["logOffset"] as? Int ?? 0) else { return false }
+        if let digest = receipt.raw["historyDigest"] as? String { return digest == echo.raw["historyDigest"] as? String }
+        let text = receipt.raw["historyText"] as? String ?? receipt.text
+        return text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n") == echo.text
     }
 
     private var nextAgentCheck = Date.distantPast
@@ -381,22 +401,19 @@ final class ChatState: ObservableObject {
         if reset {
             events = []; echoes = []; nextAgentCheck = .distantPast
             if log != page.identity { overrides = [:]; existingFiles = []; checkedMissing = [:] }
-            before = 0
+            firstTurn = 0; before = 0
         }
         let oldBefore = before
         if let earlier = page.before { before = earlier }
         let added = unseenEvents(page.events)
         for event in added where event.raw["kind"] as? String == "user" {
-            let text = (event.raw["historyText"] as? String ?? event.text).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-            if let cursor = event.raw["logOffset"] as? Int, let i = echoes.firstIndex(where: {
-                $0.text == text && cursor >= ($0.raw["logOffset"] as? Int ?? 0)
-            }) { echoes.remove(at: i) }
+            if let i = echoes.firstIndex(where: { Self.matchesEcho($0,receipt:event) }) { echoes.remove(at:i) }
         }
         let previous = outbox.guides
-        if !previous.isEmpty, !page.events.isEmpty, let identity = proof?.identity {
+        if !previous.isEmpty, !added.isEmpty, let identity = proof?.identity {
             do {
                 let items = try JSONSerialization.jsonObject(with: JSONEncoder().encode(previous))
-                let result = try Conversation.call("reconcileGuides", [items,page.events.map(\.raw),page.identity,identity])
+                let result = try Conversation.call("reconcileGuides", [items,added.map(\.raw),page.identity,identity,row.id])
                 if let array = result.toArray() {
                     let updated = try JSONDecoder().decode([Guide].self, from: JSONSerialization.data(withJSONObject: array))
                     if previous != updated { outbox.guides = updated }
@@ -440,7 +457,13 @@ final class ChatState: ObservableObject {
     }
 
     func earlier() async {
-        guard before > 0, !working, proof != nil || conflict != nil else { return }
+        guard !working else { return }
+        if firstTurn > 0 {
+            firstTurn = max(0, firstTurn - 6)
+            rebuild(advance:false)
+            return
+        }
+        guard before > 0, proof != nil || conflict != nil else { return }
         let token = proof?.token
         working = true
         defer { working = false }
@@ -534,7 +557,7 @@ final class ChatState: ObservableObject {
         }
     }
 
-    func clearGuide() { outbox.guides.removeAll(where: \.uncertain); rebuild() }
+    func clearGuide(_ id:String) { outbox.guides.removeAll { $0.id == id && $0.uncertain }; rebuild() }
 
     func guide(_ index: Int) {
         guard queue.indices.contains(index) else { return }
@@ -578,7 +601,8 @@ final class ChatState: ObservableObject {
         box.waiting.removeFirst()
         box.guides.append(marked); self.outbox = box; self.rebuild()
         let submission = try? await self.remote.steer(guideText,sid:self.row.id,proof:proof,state:state,queueOnly:queueOnly)
-        guard let slot = self.outbox.guides.firstIndex(where: { $0.id == marked.id }) else { return }
+        guard let slot = self.outbox.guides.firstIndex(where: { $0.id == marked.id }),
+              self.outbox.guides[slot].guide != "accepted" else { return }
         if submission == "unavailable" {
             var restored = self.outbox
             restored.guides.remove(at:slot); restored.waiting.insert(text, at:0)
@@ -636,7 +660,7 @@ struct ChatView: View {
         ScrollViewReader { scroller in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    if chat.before > 0 { Button("载入更早的消息") { Task { await loadHistory() } }.disabled(chat.working) }
+                    if chat.hasEarlier { Button("载入更早的消息") { Task { await loadHistory() } }.disabled(chat.working) }
                     if connection.status != .connected { Text(connection.status.label).font(.callout).foregroundStyle(.secondary) }
                     if chat.connecting { ProgressView("正在接回会话…") }
                     if !chat.issue.isEmpty {
@@ -793,12 +817,12 @@ struct ChatView: View {
     }
 
     private func loadHistory() async {
-        guard chat.before > 0, !chat.working else { return }
-        let boundary = chat.before
+        guard chat.hasEarlier, !chat.working else { return }
+        let boundary = chat.before, localStart = chat.firstTurn
         let anchor = chat.rows.first?.id
         follow = false
         await chat.earlier()
-        if !Task.isCancelled && chat.before < boundary { historyAnchor = anchor }
+        if !Task.isCancelled && (chat.before < boundary || chat.firstTurn < localStart) { historyAnchor = anchor }
     }
 
     private var queueItems: some View {
@@ -858,8 +882,12 @@ struct ChatView: View {
                 Text([label, chat.snapshot.view.model, chat.snapshot.view.effort].compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if chat.outbox.guides.contains(where: \.uncertain) {
-                Button("已核对远端回执") { chat.clearGuide() }.disabled(chat.working)
+            ForEach(chat.outbox.guides.filter(\.uncertain), id: \.id) { guide in
+                HStack {
+                    Text("待核对").foregroundStyle(.orange)
+                    Text(verbatim: guide.text).lineLimit(2).frame(maxWidth:.infinity,alignment:.leading)
+                    Button("已核对") { chat.clearGuide(guide.id) }.disabled(chat.working)
+                }.font(.callout)
             }
             if chat.queue.count == 1 {
                 queueItems

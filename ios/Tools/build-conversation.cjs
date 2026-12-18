@@ -20,7 +20,7 @@ esbuild.build({
     build.onResolve({filter:/^queue-receipts$/}, () => ({path:'outbox',namespace:'outbox'}));
     build.onLoad({filter:/.*/,namespace:'outbox'}, () => {
       const src = fs.readFileSync(path.join(pages, 'services/Outbox.ets'),'utf8');
-      const names = ['withGuideState','reconcileGuides'];
+      const names = ['withGuideState','matchesReceipt','reconcileGuides','needsTranscriptRefresh'];
       return {contents:names.map(name => {
         const start = src.indexOf('export function '+name+'(');
         if (start < 0) throw Error('Missing outbox function '+name);

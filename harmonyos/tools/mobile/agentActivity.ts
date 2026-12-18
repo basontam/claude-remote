@@ -1,9 +1,6 @@
 import { linkAgentPage } from '../../../src/main/agentHistory'
 import { collectBackgroundShells } from '../../../src/renderer/utils/conversationWork'
-import { isTransientFocusPhrase, normalizeLiveFocusPhrase } from '../../../src/renderer/utils/terminalPreview'
 import { terminalAgentPhase, type AgentPhase, type ConversationEvent } from '../../../src/shared/conversation'
-
-export { isTransientFocusPhrase, normalizeLiveFocusPhrase }
 
 export interface ActiveAgentRef {
   key: string

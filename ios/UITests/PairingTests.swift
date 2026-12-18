@@ -248,6 +248,10 @@ extension PairingTests {
         let question = XCTAttachment(screenshot:app.screenshot())
         question.name = "iPhone 交互问答"; question.lifetime = .keepAlways; add(question)
         app.buttons["Next"].tap()
+        let submit = app.buttons["提交答案"]
+        XCTAssertTrue(submit.waitForExistence(timeout:15))
+        XCTAssertFalse(app.staticTexts["已启用自动保存。"].exists)
+        submit.tap()
         XCTAssertTrue(app.staticTexts["已启用自动保存。"].waitForExistence(timeout:15))
         let rendered = app.images.matching(identifier:"rendered-equation").firstMatch
         XCTAssertTrue(rendered.waitForExistence(timeout:15))

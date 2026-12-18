@@ -57,6 +57,54 @@
   font-weight: 600;
 }
 
+/* 字符框图 */
+.chat-box { container-type: inline-size; }
+.chat-box .box-content { display: flow-root; background: var(--desk-plane); color: var(--desk-ink); }
+.box-content .box-columns { display: flex; }
+.box-content .box-columns + .box-columns { border-top: 1px solid var(--desk-line); }
+.box-content .box-column {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 14px 18px;
+  overflow-wrap: anywhere;
+}
+.box-content .box-column + .box-column { border-inline-start: 1px solid var(--desk-line); }
+.box-column > * + * { margin-top: 6px; }
+.box-column .box-text { white-space: pre-wrap; }
+.box-column .box-title { display: flex; align-items: baseline; gap: 7px; margin-bottom: 9px; }
+.box-column .box-title:last-child { margin-bottom: 0; }
+.box-title > span { color: var(--desk-link); font-size: 1.15em; line-height: 1; }
+.box-column .box-formula {
+  background: color-mix(in srgb, var(--desk-link) 6%, var(--desk-plane));
+  border-radius: 7px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  text-align: center;
+  font: 1.18em/1.55 KaTeX_Main, serif;
+  font-variant-numeric: tabular-nums;
+}
+.box-formula sub { font-size: .75em; vertical-align: sub; line-height: 0; }
+.box-formula .box-fraction {
+  display: inline-grid;
+  vertical-align: middle;
+  line-height: 1.25;
+  margin: 0 .1em;
+}
+.box-fraction > i:first-child { padding: 0 .2em .15em; border-bottom: 1px solid currentColor; }
+.box-column .box-bullet { display: list-item; list-style: disc; margin-inline-start: 1.15em; text-wrap: pretty; }
+.box-bullet::marker { color: var(--desk-muted); }
+.box-content .box-table { margin: 0 18px 15px; }
+.box-table tr > :first-child { font-weight: 550; }
+.box-table thead { background: var(--desk-field); }
+.box-table table { min-width: 21em; }
+.box-table th:first-child { min-width: 4.5em; }
+@container (max-width: 540px) {
+  .box-content .box-columns { flex-direction: column; }
+  .box-content .box-column { flex: auto; padding: 12px; }
+  .box-content .box-column + .box-column { border-inline-start: none; border-top: 1px solid var(--desk-line); }
+  .box-content .box-table { margin: 0 12px 12px; }
+}
+
 /* ─── P0-1: Mermaid 图表 ─── */
 .chat-mermaid {
   margin: 10px 0 14px;

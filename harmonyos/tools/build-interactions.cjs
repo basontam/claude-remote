@@ -1,10 +1,10 @@
-// Port the device-independent Windows v1.0.18 turn logic and Mac terminal question parser.
+// Use the same turn partitioning and terminal question parser as the Mac renderer.
 const fs = require('node:fs');
 const path = require('node:path');
 const sdk = process.env.DEVECO_SDK_HOME || '/Applications/DevEco-Studio.app/Contents/sdk';
 const ts = require(path.join(sdk,'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
 const dest = 'entry/src/main/ets/desktop';
-const modules = [['conversationWork','upstream/windows/conversationWork.ts'],['terminalPrompt','../src/renderer/utils/terminalPrompt.ts']];
+const modules = [['conversationWork','../src/renderer/utils/conversationWork.ts'],['terminalPrompt','../src/renderer/utils/terminalPrompt.ts']];
 for (const [name,input] of modules) {
   let source = fs.readFileSync(input,'utf8');
   if (name==='terminalPrompt') {
