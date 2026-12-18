@@ -31,6 +31,7 @@ import './ConversationPane.css'
 
 type Opened={ref:Reference;source:string;kind:'file'|'dir';token:string;directoryKey:string;downloadReason?:string}
 const WHEEL_IDLE_MS=240
+const LOCAL_TURNS=6
 const noOutbox=()=>undefined
 const noOutboxSubscription=()=>()=>{}
 
@@ -706,6 +707,12 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const {results,snapshots,net}=groupedRecords
   const displayTurns=useMemo(()=>mergeContinuationTurns(groupedRecords),[groupedRecords])
   const turns=useMemo(()=>displayTurns.map(d=>d.turn),[displayTurns])
+  // 只在恢复时缩小初始 DOM。新增消息不挤掉已读轮次，搜索和子任务仍使用完整记录。
+  const [windowStart,setWindowStart]=useState<{epoch:number;index:number}>()
+  const firstTurn=windowStart?.epoch===epoch?Math.min(windowStart.index,Math.max(0,turns.length-1)):Math.max(0,turns.length-LOCAL_TURNS)
+  useLayoutEffect(()=>{
+    if(turns.length&&windowStart?.epoch!==epoch)setWindowStart({epoch,index:firstTurn})
+  },[epoch,firstTurn,turns.length,windowStart])
   const hasNewPendingUser=optimisticMessages.length>0||Boolean(terminalPromptBubble)
   const lastDisplayTurn=displayTurns.at(-1)
   const showLive=connected&&visible&&activity?.kind!=='approval'&&effectiveLiveParts!==undefined
@@ -713,6 +720,8 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     ()=>showLive?filterDuplicateLiveAssistantParts(effectiveLiveParts,hasNewPendingUser?undefined:lastDisplayTurn?.turn):[],
     [showLive,effectiveLiveParts,hasNewPendingUser,lastDisplayTurn],
   )
+  const liveMessages=useMemo(()=>liveProseParts.map(part=>
+    deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)),[liveProseParts,sessionCwd,root])
   const liveThinking=showLive&&livePreview?.active?livePreview.thinking:undefined
   const progressSummary=showLive&&livePreview?.active?livePreview.summary:undefined
   const liveStatus=showLive?livePreview?.status:undefined
@@ -722,8 +731,9 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const hasLivePreviewWork=showLive&&(liveBody||!!progressSummary||!!liveStatus||!!livePreview?.active)
   const backgroundShells=useMemo(()=>collectBackgroundShells(records),[records])
   const activeBackgroundShells=useMemo(()=>backgroundShells.filter(s=>s.phase==='running'),[backgroundShells])
+  const messageCache=useMemo(()=>new WeakMap<Event,{tools:string;value:ReturnType<typeof deliveryMessage>}>(),[root,sessionCwd])
   const turnToolRefsByEvent=useMemo(()=>{
-    const map=new WeakMap<Event,Reference[]>()
+    const map=new WeakMap<Event,{refs:Reference[];tools:string}>()
     if(!root)return map
     const fileTools=new Set(['Read','Write','Edit','MultiEdit','NotebookEdit'])
     for(const turn of turns){
@@ -739,21 +749,24 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         }
       }
       if(refs.length){
+        const context={refs,tools:JSON.stringify(refs.map(r=>[r.root,r.path]))}
         for(const ev of turn){
-          if(ev.kind==='assistant')map.set(ev,refs)
+          if(ev.kind==='assistant')map.set(ev,context)
         }
       }
     }
     return map
   },[turns,results,root,sessionCwd])
-  const messageFor=useMemo(()=>{
-    const cache=new WeakMap<Event,ReturnType<typeof deliveryMessage>>()
-    return (event:Event)=>{
-      let message=cache.get(event)
-      if(!message){message=deliveryMessage(event.text,event.cwd || sessionCwd,root,turnToolRefsByEvent.get(event));cache.set(event,message)}
-      return message
-    }
-  },[root,sessionCwd,turnToolRefsByEvent])
+  const messageFor=useCallback((event:Event)=>{
+    const context=turnToolRefsByEvent.get(event)
+    const tools=context?.tools??''
+    const cached=messageCache.get(event)
+    if(cached?.tools===tools)return cached.value
+    const value=deliveryMessage(event.text,event.cwd||sessionCwd,root,context?.refs)
+    messageCache.set(event,{tools,value})
+    return value
+  },[root,sessionCwd,turnToolRefsByEvent,messageCache])
+
   const [autoCollapse,setAutoCollapse]=useState(true)
   const [allWorkExpanded,setAllWorkExpanded]=useState(false)
   const [globalExpandSignal,setGlobalExpandSignal]=useState<WorkExpandSignal>()
@@ -819,9 +832,10 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     suppressAutoLoadUntil.current=Date.now()+900
     follow.current=false
     setAtBottom(false)
+    setWindowStart({epoch,index:0})
     el.scrollTo({top:0,behavior:'smooth'})
     lastScroll.current=0
-  },[])
+  },[epoch])
   const forceScrollToLatest=useCallback(()=>{
     select(null)
     anchor.current=undefined
@@ -898,7 +912,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     if(follow.current)bottom()
     else if(liveCount>prior.liveCount&&prior.epoch===epoch)setUnread(v=>v+liveCount-prior.liveCount)
     lastScroll.current=el.scrollTop
-  },[records,epoch,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,optimisticMessages,activity,livePreview,terminalRuntime,terminalBusy,hasDockedPrompt])
+  },[records,epoch,firstTurn,liveCount,visible,currentAgent,bottom,pending?.id,optimisticKey,optimisticMessages,hasDockedPrompt])
   const fileScope=useRef<symbol|null>(null)
   useLayoutEffect(()=>{
     fileScope.current=Symbol()
@@ -933,20 +947,30 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       anchor.current=captureBookmark(el)
     }
   }),[earlier])
+  const showEarlier=(reveal=false)=>{
+    if(!firstTurn)return void requestEarlier(reveal)
+    const el=scroller.current
+    if(el){
+      follow.current=false
+      manualReveal.current=reveal
+      anchor.current=captureBookmark(el)
+    }
+    setWindowStart({epoch,index:Math.max(0,firstTurn-LOCAL_TURNS)})
+  }
   // 尾页可能只有子任务与检查点。找到第一段正文即停止补读，不按容器高度循环取页。
   useEffect(()=>{
     if(visible&&connected&&hasEarlier&&turns.length===0)void earlier()
   },[visible,connected,hasEarlier,before,turns.length,epoch,earlier])
   useEffect(()=>{upwardWheel.current={at:-Infinity,paged:false}},[visible,epoch])
   const pageAtStart=()=>{
-    if(!visible||!connected||!hasEarlier||loadingOlder||searchingEarlier)return
+    if(!visible||(!firstTurn&&(!connected||!hasEarlier))||loadingOlder||searchingEarlier)return
     if(Date.now()<suppressAutoLoadUntil.current)return
     const wheel=upwardWheel.current
     if(performance.now()-wheel.at<WHEEL_IDLE_MS){
       if(wheel.paged)return
       wheel.paged=true
     }
-    void requestEarlier()
+    showEarlier()
   }
   const onWheel=(event:React.WheelEvent<HTMLDivElement>)=>{
     if(event.ctrlKey||event.shiftKey||!event.deltaY||Math.abs(event.deltaX)>=Math.abs(event.deltaY))return
@@ -980,7 +1004,12 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     lastScroll.current=el.scrollTop
   },[])
   useLayoutEffect(()=>{if(activeMatch&&hit!==activeMatch)setHit(activeMatch)},[activeMatch,hit])
-  useEffect(()=>{if(activeMatch)jump(activeMatch)},[activeMatch,query,jump])
+  useLayoutEffect(()=>{
+    if(!activeMatch||!firstTurn)return
+    const index=turns.findIndex(turn=>turn.some(e=>e.id===activeMatch))
+    if(index>=0&&index<firstTurn)setWindowStart({epoch,index})
+  },[activeMatch,turns,firstTurn,epoch])
+  useEffect(()=>{if(activeMatch)jump(activeMatch)},[activeMatch,query,jump,firstTurn])
   useEffect(()=>{
     searchRun.current++
     setSearchingEarlier(false)
@@ -1213,7 +1242,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     setFileExistsVersion(v=>v+1)
   },[pane.ptyId,directory?.key,root])
   useEffect(()=>{
-    if(!remoteFileFilterActive||!directory?.key||!pane.ptyId||!root)return
+    if(!visible||!remoteFileFilterActive||!directory?.key||!pane.ptyId||!root)return
     const prev=prevLiveForFiles.current
     const recheckMissing=liveCount>prev.liveCount||(prev.busy&&!hasLiveActivity)
     prevLiveForFiles.current={liveCount,busy:hasLiveActivity}
@@ -1254,15 +1283,8 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
         }
       }
     }
-    if(effectiveLiveParts?.length){
-      for(const part of effectiveLiveParts){
-        if(part.kind!=='assistant'||!part.text)continue
-        for(const ref of deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root).refs){
-          enqueueRef(ref)
-        }
-      }
-    }
-    for(let t=turns.length-1;t>=0;t--){
+    for(const message of liveMessages)for(const ref of message.refs)enqueueRef(ref)
+    for(let t=turns.length-1;t>=firstTurn;t--){
       const turn=turns[t]
       for(let i=turn.length-1;i>=0;i--){
         const ev=turn[i]
@@ -1303,7 +1325,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
           })
       }
     }
-  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,effectiveLiveParts,liveCount,hasLiveActivity])
+  },[remoteFileFilterActive,directory?.key,pane.ptyId,root,sessionCwd,turns,messageFor,liveMessages,liveCount,hasLiveActivity,firstTurn,visible])
   const canLinkRemoteFile=useCallback((ref:Reference)=>fileExistsCache.current.get((ref.root||root)+'\0'+ref.path)===true,[root])
   const lastTurnAlreadyEnded=Boolean(
     lastDisplayTurn &&
@@ -1718,7 +1740,8 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
   const lastTurnHandledByBar=showLiveWorkBar&&lastTurnActive&&!hasNewPendingUser
   const activeTurnHasClaudeHeader=lastTurnActive&&!hasNewPendingUser&&displayTurns[lastTurnIdx].turn.some(e=>e.kind==='assistant'||e.kind==='thinking'||e.kind==='start'||e.kind==='monitor')
   // 子会话切换、未读状态和预览操作无需重新构建主会话历史。
-  const renderedTurns=useMemo(()=>displayTurns.map((item,index)=>{
+  const renderedTurns=useMemo(()=>displayTurns.slice(firstTurn).map((item,i)=>{
+    const index=firstTurn+i
     const {turn,head:prompt,ended,endTime,endDurationMs,finalPhaseStartId}=item
     const next=displayTurns[index+1]?.head
     const completed=isTurnCompleted({
@@ -1732,7 +1755,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       activeBackgroundShellCount,
     })
     const stats=completed?computeTurnStats(turn,results,endTime,endDurationMs):undefined
-    return <ConversationTurn key={prompt.id} turn={turn} next={next} root={root} connected={connected}
+    return <ConversationTurn key={prompt.id} turn={turn} next={next} root={root} sessionCwd={sessionCwd} connected={connected}
       ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key}
       a={snapshots.get(prompt.id.split(':')[0])} b={next&&snapshots.get(next.id.split(':')[0])} live={net.get(prompt.id)}
       activeMatch={activeMatch&&turn.some(e=>e.id===activeMatch)?activeMatch:undefined}
@@ -1742,7 +1765,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
       onBeforeAutoCollapse={beforeAutoCollapse} onAfterAutoCollapse={afterAutoCollapse}
       canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion}
       results={results} messageFor={messageFor} open={open} openTerminal={openTerminal} nodes={nodes.current}/>
-  }),[displayTurns,results,snapshots,net,hasLiveActivity,effectiveActiveSubagentCount,activeBackgroundShellCount,lastTurnIdx,lastTurnHandledByBar,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
+  }),[firstTurn,displayTurns,results,snapshots,net,hasLiveActivity,effectiveActiveSubagentCount,activeBackgroundShellCount,lastTurnIdx,lastTurnHandledByBar,autoCollapse,globalExpandSignal,beforeAutoCollapse,afterAutoCollapse,root,messageFor,connected,pane.ptyId,directory?.key,activeMatch,open,openTerminal,remoteFileFilterActive,canLinkRemoteFile,fileExistsVersion])
   const preview=opened&&directory?.key===opened.directoryKey?opened:null
   const [assetFullscreen,setAssetFullscreen]=useState(false)
   useEffect(()=>{if(!preview||!visible)setAssetFullscreen(false)},[!!preview,visible])
@@ -1802,7 +1825,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     <div className="chat-scroll" ref={scroller} onScroll={onScroll} onWheel={onWheel}>
     <div className="chat-inner" ref={innerRef}><h1 className="chat-heading">{heading}</h1>
     {!connected&&<SessionRecoveryCard pane={pane} terminal={terminal}/>}
-    {hasEarlier&&<div className="chat-history-prev"><button type="button" disabled={!connected||loadingOlder||searchingEarlier} onClick={()=>void requestEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
+    {(firstTurn>0||hasEarlier)&&<div className="chat-history-prev"><button type="button" disabled={(!firstTurn&&!connected)||loadingOlder||searchingEarlier} onClick={()=>showEarlier(true)}>{loadingOlder?'正在加载更早记录…':'加载更早记录'}</button></div>}
     {olderError&&<p className="chat-empty" role="status">加载更早记录失败 · {olderError}</p>}
     {!turns.length&&!pending&&!optimisticMessages.length&&!terminalPromptBubble&&!activity&&!status&&!liveBody&&!liveStatus&&!liveBusyFallback&&<p className="chat-empty">{hasEarlier&&!olderError?'正在查找最近的对话正文…':timeline.identity?'暂无可显示的对话正文':'等待远端会话记录…'}</p>}
     {renderedTurns}
@@ -1815,8 +1838,7 @@ export default function ConversationPane({pane,terminal,visible,syncActive,headi
     </section>}
     {liveBody&&<section className="chat-turn chat-live-preview" data-continuation={activeTurnHasClaudeHeader?'true':undefined} aria-label="Claude 实时正文">
       {!activeTurnHasClaudeHeader&&<div className="chat-author"><ClaudeMark/>Claude</div>}
-      {liveProseParts.map((part,i)=>{
-        const prepared=deliveryMessage(closeStreamingMarkdown(part.text),sessionCwd,root)
+      {liveMessages.map((prepared,i)=>{
         return <article key={livePreview?.stream?.id??i} className="chat-message assistant chat-md" data-preview-kind="assistant">
           <ConversationMarkdown value={prepared.markdown} root={root} cwd={prepared.cwd} source={'live:'+(livePreview?.stream?.id??i)} references={prepared.refs} open={open} canLink={remoteFileFilterActive?canLinkRemoteFile:undefined} linkVersion={fileExistsVersion} ptyId={pane.ptyId ?? undefined} directoryKey={directory?.key} connected={connected}/>
         </article>

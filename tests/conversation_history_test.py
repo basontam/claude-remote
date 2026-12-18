@@ -33,6 +33,65 @@ class TranscriptTests(unittest.TestCase):
         row.update(extra)
         return json.dumps(row).encode() + b"\n"
 
+    def test_long_user_line_crossing_first_scan_block_is_not_skipped(self):
+        before = self.line("before")
+        user = self.line("", type="user", message={"content": "x" * 300000})
+        data = before + user + self.line("after")
+        start, count = history.find_turn_start(io.BytesIO(data), len(data), self.sid, 1, len(data), time.monotonic() + 2)
+        self.assertEqual((start, count), (len(before), 1))
+
+    def test_slow_manifest_does_not_block_transcript_or_cross_file_changes(self):
+        from datetime import datetime, timezone
+        from threading import Event
+
+        root = "/opt/claude-code/workspace/test"
+        for changed in (False, True):
+            release, notified = Event(), Event()
+            self.log.write_bytes(self.line("before"))
+            base = history.page(self.req)
+            with self.log.open("ab") as f:
+                f.write(self.line("", type="user", cwd=root, message={"content": "hello"},
+                                  timestamp=datetime.now(timezone.utc).isoformat()))
+            req = dict(self.req, root=root, identity=base["identity"], offset=base["offset"], watch=True, asyncSamples=True)
+
+            class Output(io.StringIO):
+                def flush(self):
+                    if "transcriptChanged" in self.getvalue():
+                        notified.set()
+
+            out = Output()
+
+            def manifest(*_):
+                if not release.wait(3):
+                    raise ValueError("blocked")
+                return dict(directory="test", files={})
+
+            def requests():
+                yield json.dumps(req).encode()
+                first = json.loads(out.getvalue().splitlines()[0])
+                self.assertEqual(first["sampling"], "start")
+                self.assertEqual(first["events"][-1]["text"], "hello")
+                req["offset"] = first["offset"]
+                yield json.dumps(req).encode()
+                self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["sampling"], "waiting")
+                if changed:
+                    with self.log.open("ab") as f:
+                        f.write(self.line("later"))
+                release.set()
+                self.assertTrue(notified.wait(2))
+                yield json.dumps(req).encode()
+
+            with patch.object(history.sys, "stdin") as stdin, \
+                    patch.object(history, "watch_transcript", return_value=None), \
+                    patch.object(history, "project_manifest", side_effect=manifest), patch.object(history.sys, "stdout", out):
+                stdin.buffer = requests()
+                history.serve()
+            last = json.loads(out.getvalue().splitlines()[-1])
+            if changed:
+                self.assertNotIn("sample", last)
+            else:
+                self.assertEqual(last["sample"]["edge"], "start")
+
     def test_bash_description_is_separate_from_command_and_background_flag(self):
         for background in (False, True):
             command = dict(command="printf 42", description="Decompose monthly unit totals")

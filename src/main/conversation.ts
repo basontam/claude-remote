@@ -34,7 +34,7 @@ function sanitizeKnownAgents(input: unknown): KnownAgentHint[] {
 }
 
 type Sample={edge:'start'|'end';event:string;root:string;directory:string;files:Record<string,string>}
-type Capture=AgentHistory & {key:string;offset:number;pending?:Sample;completed:Map<string,ConversationEvent>;agentPhases:Map<string,{phase:AgentPhase;time?:number}>;reconciledAgents:Set<string>;knownSpawns:Set<string>;lastCwd?:string}
+type Capture=AgentHistory & {key:string;offset:number;pending?:Sample;awaitingEnd?:boolean;completed:Map<string,ConversationEvent>;agentPhases:Map<string,{phase:AgentPhase;time?:number}>;reconciledAgents:Set<string>;knownSpawns:Set<string>;lastCwd?:string}
 let activeSubagentsListener:((client:RemoteAttach,count:number)=>void)|undefined
 export function onActiveSubagentsChanged(fn:(client:RemoteAttach,count:number)=>void){activeSubagentsListener=fn}
 let sessionCwdListener:((client:RemoteAttach,cwd:string)=>void)|undefined
@@ -110,7 +110,7 @@ export async function readSubagentTranscript(client:RemoteAttach|undefined,tool:
   const belongs=()=>current() && state?.key.startsWith(key) && captures.get(remote)===state && state.agents.get(tool)===childId
   if (!belongs()) throw Error('尚未在当前主会话中确认此子智能体')
   try{
-    const {stdout}=await readPage(remote,host,{sid,config,root,identity,offset,childId,tool})
+    const {stdout}=await readHistoryPage(remote,host,key+remote.status.clientToken+':child:'+childId,{sid,config,root,identity,offset,childId,tool})
     if (belongs()) return JSON.parse(stdout) as TranscriptPage
   }catch{throw Error('子智能体会话记录暂不可读')}
   throw Error('远端会话已切换')
@@ -180,8 +180,8 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
     const reconcileAgents=reconcileTargets.map(a=>a.childId?{key:a.key,childId:a.childId}:{key:a.key})
     try{
       const requestStartedAt = Date.now()
-      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,watch:true,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
-      const {sample,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample}
+      const {stdout}=await readLivePage(remote,host,key+connection,{sid,config,root,identity,offset,watch:true,asyncSamples:true,recent:true,recentTurns:3,turnBoundary:true,fastForward:true,pending:!!pending,pendingCwd:pending?.root,pendingAgents,...(reconcileAgents.length?{reconcileAgents}:{})})
+      const {sample,sampling,...page}=JSON.parse(stdout) as TranscriptPage & {sample?:Sample;sampling?:'start'|'end'|'waiting'}
       if(!current())throw Error('会话目录或连接已切换')
       const captureKey=key+page.identity
       const latest=captures.get(remote)
@@ -229,7 +229,13 @@ export async function readTranscript(client:RemoteAttach|undefined,identity:stri
         const known=state.completed.get(e.id)
         if(known)page.events.push(known)
       }
-      state.pending=sample?.edge==='start'?sample:hasUser||page.events.some(e=>e.kind==='end')?undefined:start
+      // 核对可能晚于轮末正文。只保留原始基线到对应的异步结果，失败后不能传给下一轮。
+      const waitingEnd=sampling==='end'||(state.awaitingEnd&&sampling==='waiting')
+      const ended=page.events.some(e=>e.kind==='end')
+      if(sample?.edge==='start'&&!state.awaitingEnd&&!ended&&(!hasUser||page.events.some(e=>e.id===sample.event)))state.pending=sample
+      else if(hasUser||(!waitingEnd&&(ended||state.awaitingEnd)))state.pending=undefined
+      else state.pending=start
+      state.awaitingEnd=!!waitingEnd&&!!state.pending
       state.offset=page.offset
       captures.set(remote,state)
       return page

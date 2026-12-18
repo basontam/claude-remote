@@ -4,7 +4,7 @@ import type { RemoteAttach } from '../src/main/remoteAttach'
 import { onSessionCwdObserved, readEarlierTranscript, readSubagentTranscript, readTranscript } from '../src/main/conversation'
 
 type Request = Record<string, unknown>
-type Reply = TranscriptPage & { sample?: unknown }
+type Reply = TranscriptPage & { sample?: unknown; sampling?: 'start'|'end'|'waiting' }
 const transport = vi.hoisted(() => vi.fn<(request: Request) => Promise<Reply>>())
 vi.mock('../src/main/transcriptReader', () => ({
   readLivePage: async (_client: unknown, _host: string, _key: string, request: Request) =>
@@ -198,4 +198,26 @@ describe('主进程会话前翻', () => {
     await readTranscript(client, identity, 380, [{ key: 'tool-a', childId: 'child-a', active: true }], true)
     expect(transport.mock.calls.at(-1)?.[0]).toMatchObject({ reconcileAgents: [{ key: 'tool-a', childId: 'child-a' }] })
   })
+})
+
+it('轮末先返回正文，稍后补入文件变化，不将结果带入新轮次',async()=>{
+  for(const switched of [false,true]){
+    const client=connect()
+    const sample={root,directory:'test',files:{},event:'u',edge:'start'}
+    transport.mockResolvedValueOnce(tail({events:[event('u',{kind:'user'})],sampling:'start'}))
+    await readTranscript(client,'',0)
+    transport.mockResolvedValueOnce(tail({reset:false,sample}))
+    await readTranscript(client,identity,300)
+    transport.mockResolvedValueOnce(tail({reset:false,offset:400,events:[event('e',{kind:'end'})],sampling:'end'}))
+    expect((await readTranscript(client,identity,300)).events.map(e=>e.kind)).toEqual(['end'])
+    expect(transport).toHaveBeenLastCalledWith(expect.objectContaining({asyncSamples:true,pending:true}))
+    transport.mockResolvedValueOnce(tail({reset:false,offset:400,sampling:'waiting'}))
+    await readTranscript(client,identity,400)
+    transport.mockResolvedValueOnce(tail({reset:false,offset:400,sample:{...sample,edge:'end',event:'e'},
+      events:switched?[event('u2',{kind:'user'})]:[]}))
+    expect((await readTranscript(client,identity,400)).events.map(e=>e.id)).toEqual(switched?['u2']:['net:u'])
+    transport.mockResolvedValueOnce(tail({reset:false,offset:400}))
+    expect((await readTranscript(client,identity,400)).events).toEqual([])
+    expect(transport).toHaveBeenLastCalledWith(expect.objectContaining({pending:false}))
+  }
 })

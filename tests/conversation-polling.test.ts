@@ -28,7 +28,7 @@ beforeEach(()=>vi.useFakeTimers())
 afterEach(()=>{vi.useRealTimers();vi.unstubAllGlobals()})
 
 describe('会话增量轮询',()=>{
-  it('只接受当前 PTY 和连接的落盘事件，40ms 合并，隐藏时仍跟进运行中的子代理',async()=>{
+  it('只接受当前 PTY 和连接的落盘事件，同一事件循环合并，隐藏时仍跟进运行中的子代理',async()=>{
     let running=false
     const f=fixture(()=>running)
     await vi.advanceTimersByTimeAsync(0)
@@ -41,9 +41,8 @@ describe('会话增量轮询',()=>{
     await vi.advanceTimersByTimeAsync(0)
     const before=f.read.mock.calls.length
     for(let i=0;i<6;i++)f.changed(9,'linked')
-    await vi.advanceTimersByTimeAsync(39)
     expect(f.read).toHaveBeenCalledTimes(before)
-    await vi.advanceTimersByTimeAsync(1)
+    await vi.advanceTimersByTimeAsync(0)
     expect(f.read).toHaveBeenCalledTimes(before+1)
     running=true
     f.changed(9,'linked')

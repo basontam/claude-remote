@@ -71,7 +71,7 @@ export interface WorkExpandSignal { seq: number; open: boolean }
 
 interface Props {
   turn:Event[];next?:Event;a?:Event;b?:Event;live?:Event;results:Map<string,Event>
-  root:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
+  root:string;sessionCwd:string;connected:boolean;ptyId?:number;directoryKey?:string;activeMatch?:string;messageFor:(event:Event)=>ReturnType<typeof deliveryMessage>
   open:(ref:DeliveryReference,source:string)=>void;openTerminal:()=>void;nodes:Map<string,HTMLElement>
   canLink?:(ref:Reference)=>boolean;linkVersion?:number
   completed?:boolean;liveHandledByBar?:boolean;endTime?:string;finalPhaseStartId?:string;turnStats?:TurnStats;autoCollapse?:boolean;globalExpandSignal?:WorkExpandSignal
@@ -410,7 +410,7 @@ export default memo(function ConversationTurn({
         completed={completed}
         onToggle={()=>setOverride(workOpen?'closed':'open')}
       >
-        {partition.process.map(block=>renderBlock(block,true))}
+        {workOpen&&partition.process.map(block=>renderBlock(block,true))}
       </ConversationWorkSummary>
       {partition.final.map(block=>renderBlock(block,true))}
     </> : blocks.map(block=>renderBlock(block,false))}
@@ -435,14 +435,14 @@ export default memo(function ConversationTurn({
       {verified.map(c=>{const name=c.path.split('/').filter(Boolean).pop()||c.path;return <div key={c.path} className="chat-change-file"><span>{c.state}　</span>{c.state==='删除'?<code title={c.path}>{name}</code>:<button className="chat-path" title={c.path} onClick={()=>void open({path:c.path},assets.get(c.path)?.source||prompt.id)}>{name}</button>}{finalReply&&assets.get(c.path)?.source===finalReply.id&&<span>　· 最后回复已引用</span>}</div>})}</details>}
   </section>
 },(before,after)=>{
-  // 结果和轮初快照可迟到，比较该轮真正使用的数据，再复用已渲染的内容。
+  // messageFor 由本轮事件、工具结果、root 和 sessionCwd 决定。其他轮次追加时函数会变，输入未变则复用。
   return before.root===after.root&&before.connected===after.connected&&before.ptyId===after.ptyId&&before.directoryKey===after.directoryKey&&before.activeMatch===after.activeMatch&&
     before.next===after.next&&before.a===after.a&&before.b===after.b&&before.live===after.live&&
     before.completed===after.completed&&before.liveHandledByBar===after.liveHandledByBar&&before.endTime===after.endTime&&before.finalPhaseStartId===after.finalPhaseStartId&&before.autoCollapse===after.autoCollapse&&
     before.turnStats?.finishedAt===after.turnStats?.finishedAt&&before.turnStats?.totalTokens===after.turnStats?.totalTokens&&
     before.globalExpandSignal===after.globalExpandSignal&&
     before.onBeforeAutoCollapse===after.onBeforeAutoCollapse&&before.onAfterAutoCollapse===after.onAfterAutoCollapse&&
-    before.messageFor===after.messageFor&&before.open===after.open&&before.openTerminal===after.openTerminal&&
+    before.sessionCwd===after.sessionCwd&&before.open===after.open&&before.openTerminal===after.openTerminal&&
     before.canLink===after.canLink&&before.linkVersion===after.linkVersion&&
     before.nodes===after.nodes&&before.turn.length===after.turn.length&&
     before.turn.every((event,i)=>event===after.turn[i]&&(!event.tool||before.results.get(event.tool)===after.results.get(event.tool)))

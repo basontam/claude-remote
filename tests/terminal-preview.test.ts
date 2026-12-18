@@ -1,5 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import {Terminal} from '@xterm/xterm'
+import {terminalOptimisticPrompt} from '../src/renderer/components/ConversationTimeline'
 import {displayTerminalPreview,filterDuplicateLiveAssistantParts,readTerminalPreviewScreen,reconcileTerminalPreview,TerminalPreviewTracker} from '../src/renderer/utils/terminalPreview'
 import type {ConversationEvent} from '../src/shared/conversation'
 
@@ -40,6 +41,28 @@ describe('终端对话预览',()=>{
       const long='核对'.repeat(35)+'保留末尾。'
       const real=await draw(frame('','')+row(3,'● '+long))
       expect(real?.parts).toEqual([{kind:'assistant',text:long}])
+    }finally{term.dispose()}
+  })
+
+  it('区分后台重绘和实际回车，空闲后再次提交相同内容仍可预览',async()=>{
+    const {term,tracker,draw}=fixture()
+    const u=event('u','user','继续'), end=event('end','end')
+    const records=[u,end,event('return','agent')]
+    const anchor=records.at(-1)
+    try{
+      await draw(content(['● 历史']))
+      const echo=await draw(content(['● 历史','❯ 继续',status('Working…')]))
+      expect(echo?.prompt).toBe(u.text)
+      expect(terminalOptimisticPrompt(echo,records,anchor,[])).toBeUndefined()
+      tracker.stop()
+      await draw(content(['● 历史','❯ 继续','● 已完成']))
+      const input=tracker.arm(false,u.text)
+      tracker.arm(true)
+      const next=await draw(content(['● 历史','❯ 继续','● 已完成','❯ 继续',status('Working…')]))
+      expect(next?.round).toBe(input.round)
+      expect(terminalOptimisticPrompt(next,records,anchor,[])).toBe(u.text)
+      expect(terminalOptimisticPrompt(next,[...records,{...u,id:'u2'}],anchor,[])).toBeUndefined()
+      expect(terminalOptimisticPrompt(tracker.stop(),records,anchor,[],true)).toBeUndefined()
     }finally{term.dispose()}
   })
 

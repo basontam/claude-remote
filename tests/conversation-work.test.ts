@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { ConversationEvent as Event } from '../src/shared/conversation'
 import ConversationTurn from '../src/renderer/components/ConversationTurn'
-import { needsMonitorRefresh } from '../src/renderer/components/useConversationHistory'
+import { needsMonitorRefresh, newestCachedTimeline } from '../src/renderer/components/useConversationHistory'
 import { deliveryMessage } from '../src/renderer/components/fileReference'
 import {
   blocksContainEvent,
@@ -507,4 +507,16 @@ describe('ConversationTurn 折叠渲染行为', () => {
     expect(blocksContainEvent(finalPart.final, 'final1')).toBe(true)
     expect(blocksContainEvent(finalPart.final, 'mid2')).toBe(false)
   })
+})
+
+it('恢复使用同一绑定最新的有效游标，允许新日志替换长日志',()=>{
+  const small={key:'key',identity:'log',offset:32,records:[ev('u1','user')],savedAt:1}
+  const large={...small,offset:8000000,savedAt:2}
+  expect(newestCachedTimeline('key',small,large)).toBe(large)
+  const rotated={...small,identity:'new',savedAt:3}
+  expect(newestCachedTimeline('key',rotated,large)).toBe(rotated)
+  expect(newestCachedTimeline('key',small,{...large,key:'other'})).toBe(small)
+  expect(newestCachedTimeline('key',small,{...large,offset:-1})).toBe(small)
+  expect(newestCachedTimeline('key',small,{...large,records:[null as unknown as Event]})).toBe(small)
+  expect(newestCachedTimeline('other',small,large)).toBeUndefined()
 })

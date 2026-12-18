@@ -82,68 +82,38 @@ export function needsMonitorRefresh(cache: Pick<StoredTimeline, 'monitorEvents' 
     e.kind === 'user' && !e.history && e.text.trimStart().startsWith('<task-notification>') && e.text.includes('<event>'))
 }
 
-function readCachedTimelineSync(key: string, nextEpoch: number): ConversationTimeline | undefined {
-  const mem = memoryCache.get(key)
-  if (mem && mem.records.length > 0 && mem.identity) {
-    memoryCache.delete(key)
-    memoryCache.set(key, mem)
-    return { ...mem, epoch: nextEpoch, liveCount: 0 }
-  }
-  if (typeof localStorage === 'undefined') return undefined
+function readSmallTimeline(key:string):StoredTimeline|undefined {
   try {
-    const raw = localStorage.getItem(cacheSlotKey(key))
-    if (!raw) return undefined
-    const parsed = JSON.parse(raw) as StoredTimeline
-    if (!parsed || !parsed.identity || !Array.isArray(parsed.records) || !parsed.records.length) return undefined
-    if (needsMonitorRefresh(parsed)) return undefined
-    const restored: ConversationTimeline = {
-      identity: parsed.identity,
-      offset: typeof parsed.offset === 'number' ? parsed.offset : 0,
-      before: typeof parsed.before === 'number' ? parsed.before : undefined,
-      complete: parsed.complete ?? true,
-      more: false,
-      records: parsed.records,
-      epoch: nextEpoch,
-      liveCount: 0,
-    }
-    memoryCache.set(key, restored)
-    return restored
-  } catch {
-    return undefined
-  }
+    const raw=localStorage.getItem(cacheSlotKey(key))
+    return raw ? JSON.parse(raw) : undefined
+  } catch { return undefined }
 }
 
-async function readCachedTimelineAsync(key: string, nextEpoch: number): Promise<ConversationTimeline | undefined> {
-  const db = await openCacheDb()
-  if (!db) return undefined
-  return new Promise<ConversationTimeline | undefined>((resolve) => {
+async function readStoredTimeline(key:string):Promise<StoredTimeline|undefined> {
+  const db=await openCacheDb()
+  if(!db)return
+  return new Promise(resolve=>{
     try {
-      const tx = db.transaction(IDB_STORE, 'readonly')
-      const req = tx.objectStore(IDB_STORE).get(key)
-      req.onsuccess = () => {
-        const parsed = req.result as StoredTimeline | undefined
-        if (!parsed || !parsed.identity || !Array.isArray(parsed.records) || !parsed.records.length || needsMonitorRefresh(parsed)) {
-          resolve(undefined)
-          return
-        }
-        const restored: ConversationTimeline = {
-          identity: parsed.identity,
-          offset: typeof parsed.offset === 'number' ? parsed.offset : 0,
-          before: typeof parsed.before === 'number' ? parsed.before : undefined,
-          complete: parsed.complete ?? true,
-          more: false,
-          records: parsed.records,
-          epoch: nextEpoch,
-          liveCount: 0,
-        }
-        memoryCache.set(key, restored)
-        resolve(restored)
-      }
-      req.onerror = () => resolve(undefined)
-    } catch {
-      resolve(undefined)
-    }
+      const req=db.transaction(IDB_STORE,'readonly').objectStore(IDB_STORE).get(key)
+      req.onsuccess=()=>resolve(req.result)
+      req.onerror=()=>resolve(undefined)
+    } catch { resolve(undefined) }
   })
+}
+
+export function newestCachedTimeline(key:string,small?:StoredTimeline,stored?:StoredTimeline){
+  const valid=(v?:StoredTimeline):v is StoredTimeline=>!!v && v.key===key && typeof v.identity==='string' && !!v.identity &&
+    Number.isFinite(v.savedAt) &&
+    Number.isSafeInteger(v.offset) && v.offset>=0 && Array.isArray(v.records) && v.records.length>0 &&
+    v.records.every(e=>e&&typeof e.text==='string') && !needsMonitorRefresh(v)
+  if(!valid(stored))return valid(small)?small:undefined
+  return valid(small)&&small.savedAt>stored.savedAt?small:stored
+}
+
+function rememberTimeline(key:string,timeline:ConversationTimeline){
+  memoryCache.delete(key)
+  memoryCache.set(key,timeline)
+  if(memoryCache.size>MEMORY_CACHE_LIMIT)memoryCache.delete(memoryCache.keys().next().value!)
 }
 
 async function writeCachedTimelineIdb(payload: StoredTimeline, large: boolean): Promise<void> {
@@ -172,8 +142,7 @@ async function writeCachedTimelineIdb(payload: StoredTimeline, large: boolean): 
             const slot = cacheSlotKey(payload.key)
             const raw = localStorage.getItem(slot)
             const old: StoredTimeline | null = raw && JSON.parse(raw)
-            if (old?.key === payload.key && old.savedAt < payload.savedAt &&
-                collectKnownAgentHints(old.records).some(h => h.active && !h.shell)) localStorage.removeItem(slot)
+            if (old?.key === payload.key && old.savedAt < payload.savedAt) localStorage.removeItem(slot)
           } catch { /* best-effort cache */ }
         }
         resolve()
@@ -187,13 +156,6 @@ async function writeCachedTimelineIdb(payload: StoredTimeline, large: boolean): 
 
 function writeCachedTimeline(key: string, timeline: ConversationTimeline): void {
   if (!key || !timeline.identity || !timeline.records.length) return
-  memoryCache.delete(key)
-  memoryCache.set(key, timeline)
-  while (memoryCache.size > MEMORY_CACHE_LIMIT) {
-    const oldest = memoryCache.keys().next().value
-    if (oldest !== undefined) memoryCache.delete(oldest)
-    else break
-  }
   const compactRecords = timeline.records.map(compactRecordForStorage)
   const payload: StoredTimeline = {
     monitorEvents: true,
@@ -267,8 +229,7 @@ export function useConversationHistory(source:ConversationBinding, key:string, c
 
   const schedulePersist=useCallback((cacheKey:string, next:ConversationTimeline)=>{
     if(!cacheKey || !next.identity || !next.records.length)return
-    memoryCache.delete(cacheKey)
-    memoryCache.set(cacheKey, next)
+    rememberTimeline(cacheKey,next)
     clearTimeout(persistTimer.current)
     persistTimer.current=setTimeout(()=>writeCachedTimeline(cacheKey, next), 350)
   },[])
@@ -283,32 +244,41 @@ export function useConversationHistory(source:ConversationBinding, key:string, c
     if(cacheKey)schedulePersist(cacheKey, next)
   },[schedulePersist])
 
-  // 当冷启动命中大体积 IndexedDB 缓存且尚未收到远端首包时，立刻秒开历史记录
+  // 小快照可能比 IndexedDB 落后数 MB。首读先选最新游标，磁盘异常时限时回退。
+  const [restoredKey,setRestoredKey]=useState('')
   useEffect(()=>{
-    if(!key)return
-    let cancelled = false
-    if(binding.current!==key){
-      binding.current=key
-      const syncCached = readCachedTimelineSync(key, cursor.current.epoch+1)
-      const targetEpoch = cursor.current.epoch+1
-      publish(syncCached ?? emptyTimeline(targetEpoch))
-      setOlderError('')
-      if(!syncCached){
-        void readCachedTimelineAsync(key, targetEpoch).then(asyncCached => {
-          if(cancelled || !asyncCached || binding.current!==key)return
-          if(cursor.current.records.length===0 && !cursor.current.identity){
-            publish(asyncCached)
-          }
-        })
-      }
+    let cancelled=false
+    const epoch=cursor.current.epoch+1
+    binding.current=key
+    setOlderError('')
+    pendingUser.current=undefined
+    pendingCommands.current=[]
+    const mem=memoryCache.get(key)
+    if(mem){
+      publish({...mem,epoch,liveCount:0})
+      setRestoredKey(key)
+      return
     }
-    return ()=>{ cancelled = true }
+    const restore=(stored?:StoredTimeline)=>{
+      if(cancelled||binding.current!==key)return
+      cancelled=true
+      clearTimeout(timer)
+      const hit=newestCachedTimeline(key,readSmallTimeline(key),stored)
+      const next=hit?{...emptyTimeline(epoch),identity:hit.identity,offset:hit.offset,before:hit.before,
+        complete:hit.complete??true,records:hit.records}:emptyTimeline(epoch)
+      if(hit)rememberTimeline(key,next)
+      publish(next)
+      setRestoredKey(key)
+    }
+    const timer=setTimeout(restore,100)
+    void readStoredTimeline(key).then(restore)
+    return ()=>{cancelled=true;clearTimeout(timer)}
   },[key,publish])
 
   useEffect(()=>{
     setLoadingOlder(false)
     setActivity(undefined)
-    if(!active)return
+    if(!active||restoredKey!==key)return
     let firstRead=true
     const {pty:id}=source
     const poll=pollConversation(source,()=>{
@@ -334,7 +304,7 @@ export function useConversationHistory(source:ConversationBinding, key:string, c
     const current:Scope={id,refresh:poll.refresh,loading:false}
     scope.current=current
     return ()=>{poll.stop();if(scope.current===current)scope.current=undefined}
-  },[source,key,active,publish,runningAgents])
+  },[source,key,active,publish,runningAgents,restoredKey])
 
   const earlier=useCallback(async (beforeCommit?:()=>void)=>{
     const context=scope.current, initial=cursor.current

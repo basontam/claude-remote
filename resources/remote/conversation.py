@@ -757,14 +757,15 @@ def recent_start(stream, end, sid, turn_limit, window_bytes=128 * 1024):
 
 
 def find_turn_start(stream, end, sid, turn_limit, max_scan_bytes, deadline):
-    """快速按 4MB 块向前回溯，定位第 turn_limit 条真实人类提问的字节起点（跳过工具与大体积噪声行）。"""
+    """从尾部小块开始，逐步扩大到 4MB 向前回溯，定位第 turn_limit 条真实人类提问的字节起点（跳过工具与大体积噪声行）。"""
     pos = end
     turns = 0
     last_turn_pos = None
     scanned = 0
-    chunk_bytes = 4 * 1024 * 1024
+    chunk_bytes = 256 * 1024
     while pos > 0 and scanned < max_scan_bytes and time.monotonic() < deadline:
-        floor = max(0, pos - chunk_bytes)
+        floor = max(0, pos - min(chunk_bytes, max_scan_bytes - scanned))
+        chunk_bytes = min(chunk_bytes * 4, 4 * 1024 * 1024)
         stream.seek(max(0, floor - 1))
         if floor and stream.read(1) != b"\n":
             stream.readline(pos - floor)
@@ -773,6 +774,12 @@ def find_turn_start(stream, end, sid, turn_limit, max_scan_bytes, deadline):
             chunk_start = complete_boundary(stream, pos - 1)
             if chunk_start >= pos:
                 break
+            # 与 read_slice 的单行上限一致。超大行留给它分块跳过并发出提示。
+            if pos - chunk_start > 16 * 1024 * 1024:
+                scanned += pos - chunk_start
+                pos = chunk_start
+                continue
+            stream.seek(chunk_start)
         data = stream.read(pos - chunk_start)
         lines = data.split(b"\n")
         cur = pos
@@ -825,7 +832,7 @@ def slim_history_events(evts):
     return evts
 
 
-def page(req, watch=None):
+def page(req, watch=None, defer_sample=None):
     sid = req["sid"]
     if not re.fullmatch(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", sid):
         raise ValueError("无效会话 ID")
@@ -1088,11 +1095,27 @@ def page(req, watch=None):
             stamp = datetime.fromisoformat(last["time"].replace("Z", "+00:00"))
             if not stamp.tzinfo or not 0 <= time.time() - stamp.timestamp() < 30:
                 return page_data
-            sample = project_manifest(root, int(stamp.timestamp() * 1_000_000_000))
-            if signature(info) == signature(os.stat(found[0], follow_symlinks=False)):
-                row_id = last["id"].split(":")[0]
-                event = next(e["id"] for e in tail if e["id"].split(":")[0] == row_id) if begin else last["id"]
-                page_data["sample"] = dict(sample, edge="start" if begin else "end", root=root, event=event)
+            row_id = last["id"].split(":")[0]
+            event = next(e["id"] for e in tail if e["id"].split(":")[0] == row_id) if begin else last["id"]
+            edge = "start" if begin else "end"
+            path, boundary = found[0], int(stamp.timestamp() * 1_000_000_000)
+
+            def collect():
+                try:
+                    sample = project_manifest(root, boundary)
+                    if signature(info) == signature(os.stat(path, follow_symlinks=False)):
+                        return dict(sample, edge=edge, root=root, event=event)
+                except (OSError, ValueError, RecursionError):
+                    pass
+                return None
+
+            if defer_sample is not None:
+                defer_sample(collect)
+                page_data["sampling"] = edge
+            else:
+                sample = collect()
+                if sample:
+                    page_data["sample"] = sample
         except (OSError, ValueError, RecursionError):
             pass
         return page_data
@@ -1118,7 +1141,20 @@ def watch_transcript(stream):
 
 
 def serve():
-    """每次读取至多通知一次，客户端仍以自己的游标增量取数。"""
+    """正文先返回。文件核对完成后唤醒同一游标，不能跨日志或项目复用。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Lock
+    executor = ThreadPoolExecutor(max_workers=1)
+    output_lock = Lock()
+    pending = None
+
+    def emit(line):
+        with output_lock:
+            print(line, flush=True)
+
+    def changed(_=None):
+        emit('{"transcriptChanged":true}')
+
     for line in sys.stdin.buffer:
         fd = None
 
@@ -1129,17 +1165,42 @@ def serve():
         try:
             try:
                 req = json.loads(line)
-                reply = page(req, arm if req.get("watch") else None)
+                jobs = []
+                scope = (req["sid"], req["config"], req.get("root"))
+                defer = jobs.append if req.get("asyncSamples") and req.get("watch") else None
+                reply = page(req, arm if req.get("watch") else None, defer)
+                if pending is not None:
+                    owner, future = pending
+                    if reply["reset"] or owner != (scope, reply["identity"], req.get("offset")):
+                        future.cancel()
+                        pending = None
+                    elif future.done():
+                        sample = future.result()
+                        if sample:
+                            reply["sample"] = sample
+                        pending = None
+                    elif reply["offset"] == req.get("offset") and not jobs:
+                        reply["sampling"] = "waiting"
+                    else:
+                        future.cancel()
+                        pending = None
+                if jobs:
+                    if pending is not None:
+                        pending[1].cancel()
+                    future = executor.submit(jobs[0])
+                    pending = ((scope, reply["identity"], reply["offset"]), future)
+                    future.add_done_callback(changed)
             except (OSError, ValueError) as exc:
                 reply = {"error": str(exc)}
-            print(json.dumps(reply, ensure_ascii=False), flush=True)
+            emit(json.dumps(reply, ensure_ascii=False, separators=(",", ":")))
             if fd is not None and not reply.get("error") and not reply.get("more"):
                 ready, _, _ = select.select([sys.stdin.buffer, fd], [], [])
                 if fd in ready and sys.stdin.buffer not in ready:
-                    print('{"transcriptChanged":true}', flush=True)
+                    changed()
         finally:
             if fd is not None:
                 os.close(fd)
+    executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

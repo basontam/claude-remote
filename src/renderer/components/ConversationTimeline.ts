@@ -129,7 +129,7 @@ const LOCAL_ONLY_SLASH_CMD = /^\/(?:clear|compact|model|effort|status|exit|quit|
  * 避免「Claude 动作比用户文字先出现」。
  */
 export function terminalOptimisticPrompt(
-  preview: { prompt?: string; fromComposer?: boolean; active?: boolean; status?: string; thinking?: string; parts?: readonly unknown[] } | undefined,
+  preview: { prompt?: string; fromComposer?: boolean; fromTerminalInput?: boolean; active?: boolean; status?: string; thinking?: string; parts?: readonly unknown[] } | undefined,
   records: readonly ConversationEvent[],
   after: ConversationEvent | undefined,
   optimisticMessages: readonly OutgoingMessage[],
@@ -141,30 +141,15 @@ export function terminalOptimisticPrompt(
   if (!active) return undefined
   if (optimisticMessages.some(item=>matchesPrompt(raw,item.text))) return undefined
   const anchorIdx = after ? records.findIndex(r => r.id === after.id) : -1
-  if (anchorIdx >= 0) {
-    for (let i = anchorIdx + 1; i < records.length; i++) {
-      const ev = records[i]
-      if (ev.kind === 'user' && matchesPrompt(raw,ev.historyText ?? ev.text)) {
-        return undefined
-      }
-    }
-    // 正式记录可能早于终端重绘。只回看到本轮边界，不能吞掉下一轮同文消息。
-    for (let i=anchorIdx;i>=0;i--) {
-      const ev=records[i]
-      if(ev.kind==='end')break
-      if(ev.kind==='user'){
-        if(matchesPrompt(raw,ev.historyText??ev.text))return undefined
-        break
-      }
-    }
-    return raw
-  }
-  for (let i = records.length - 1; i >= Math.max(0, records.length - 20); i--) {
-    const ev = records[i]
-    if (ev.kind === 'user') {
-      if (matchesPrompt(raw,ev.historyText ?? ev.text)) return undefined
-      break
-    }
+  // 本机回车以提交时的锚点区分两次同文输入，只用其后的正式消息接替气泡。
+  // 终端重绘则回看到上一条用户输入。子任务的中间 end、压缩摘要和缓存长度都不是新输入。
+  for (let i=records.length-1;i>=0;i--) {
+    const beforeAnchor=anchorIdx<0||i<=anchorIdx
+    if (beforeAnchor&&anchorIdx>=0&&preview?.fromTerminalInput) break
+    const ev=records[i]
+    if (ev.kind!=='user'||ev.compactSummary) continue
+    if (matchesPrompt(raw,ev.historyText??ev.text)) return undefined
+    if (beforeAnchor) break
   }
   return raw
 }

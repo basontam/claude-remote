@@ -480,6 +480,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         if(!value)return previous?.tracker===tracker?undefined:previous
         const old=previous?.tracker===tracker?previous.value:undefined
         if(old?.round===value.round&&old.active===value.active&&old.prompt===value.prompt&&old.status===value.status&&
+          old.fromTerminalInput===value.fromTerminalInput&&old.fromComposer===value.fromComposer&&
           old.thinking===value.thinking&&old.summary===value.summary&&old.stream===value.stream&&JSON.stringify(old.parts)===JSON.stringify(value.parts))return previous
         return {tracker,value}
       })
@@ -493,7 +494,7 @@ export default function TerminalPane({ sessionHeading,active=true,visible=true,p
         if(previewSource.current.tracker!==tracker||previewDirty!==tracker){samplePreview();return}
         previewDirty=undefined
         publishPreview(tracker,tracker.draw(readTerminalPreviewScreen(term)))
-      },50)
+      },16)
     }
     const renderPreview=term.onRender(samplePreview)
     const invalidatePreview=()=>{

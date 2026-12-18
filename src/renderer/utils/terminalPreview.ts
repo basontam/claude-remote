@@ -7,6 +7,7 @@ export interface TerminalPreview {
   round:symbol
   prompt?:string
   fromComposer?:boolean
+  fromTerminalInput?:boolean
   parts:PreviewPart[]
   stream?:{id:number;text:string}
   summary?:string
@@ -265,7 +266,10 @@ export class TerminalPreviewTracker {
     if(active)this.stopped=false
     if(!this.current||!this.current.active){
       this.anchor=this.previous
-      this.current={round:Symbol(),prompt:text?.slice(0,8000),fromComposer,active,parts:[]}
+      // 只有实际终端提交才允许同文再次预显。重绘、后台唤醒和会话框回显都不算提交。
+      const fromTerminalInput=!active&&!fromComposer&&!!text
+      if(text)this.stopped=false
+      this.current={round:Symbol(),prompt:text?.slice(0,8000),fromComposer,fromTerminalInput,active,parts:[]}
     }else if(active){
       this.current={...this.current,active}
     }
@@ -275,7 +279,7 @@ export class TerminalPreviewTracker {
   stop(){
     this.stopped=true
     this.candidate=undefined
-    if(this.current)this.current={...this.current,active:false,status:undefined,stream:undefined,summary:undefined}
+    if(this.current)this.current={...this.current,fromTerminalInput:false,active:false,status:undefined,stream:undefined,summary:undefined}
     return this.current
   }
 
@@ -325,7 +329,8 @@ export class TerminalPreviewTracker {
       const text=promptText(newPrompt.text)
       const pending=this.current&&!this.current.parts.length&&(!this.current.prompt||!!text&&
         (matchesPrompt(text,this.current.prompt)||this.current.fromComposer&&isPastePlaceholder(text)))?this.current:undefined
-      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,active:true,parts:[]}
+      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,
+        fromTerminalInput:pending?.fromTerminalInput,active:true,parts:[]}
       this.anchor={...screen,status:undefined,rows:screen.rows.slice(0,screen.rows.indexOf(newPrompt))}
       this.stopped=false
     }else if(screen.busy&&!this.current?.active&&(!previous.busy||resumedAfterStop)){
@@ -340,7 +345,8 @@ export class TerminalPreviewTracker {
         this.anchor=screen
       }
       const pending=!this.current?.active&&!this.current?.parts.length&&!this.stopped?this.current:undefined
-      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,active:true,parts:[]}
+      this.current={round:pending?.round??Symbol(),prompt:pending?.prompt,fromComposer:pending?.fromComposer,
+        fromTerminalInput:pending?.fromTerminalInput,active:true,parts:[]}
       this.stopped=false
     }
     if(!this.current)return
@@ -393,6 +399,7 @@ export class TerminalPreviewTracker {
     }
     return this.current={...this.current,prompt:submitted??this.current.prompt,...extracted,stream,
       fromComposer:!!this.current.fromComposer&&(!submitted||submitted===this.current.prompt),
+      fromTerminalInput:!!this.current.fromTerminalInput&&(!submitted||submitted===this.current.prompt),
       status:!this.stopped&&(screen.status!==this.anchor?.status||screen.status===this.current.status)?screen.status:undefined,
       active}
   }

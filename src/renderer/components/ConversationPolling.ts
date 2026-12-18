@@ -86,7 +86,7 @@ export function pollConversation(binding:ConversationBinding,read:()=>Promise<Tr
   const removeChange=runningAgents && window.ttmux.remote?.onTranscriptChanged?.((id,token)=>{
     if(id!==binding.pty||!token||token!==binding.connection||closed||paused())return
     if(reading){requested=immediate=true;return}
-    schedule(40)
+    schedule(0)
   })
 
   // 只让当前 PTY 的可见输出催促读取，忽略纯光标/状态控制帧。

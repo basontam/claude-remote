@@ -1,7 +1,7 @@
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {afterEach,expect,it,vi} from 'vitest'
-import {readLivePage,onTranscriptChanged} from '../src/main/transcriptReader'
+import {closeTranscriptReaders,readHistoryPage,readLivePage,onTranscriptChanged,warmLiveReader} from '../src/main/transcriptReader'
 import type {RemoteAttach} from '../src/main/remoteAttach'
 
 const launch=vi.hoisted(()=>vi.fn())
@@ -71,4 +71,29 @@ it('追加通知独立于读取响应，旧连接关闭后不再通知', async()
   await vi.advanceTimersByTimeAsync(60000)
   f.reply({transcriptChanged:true})
   expect(changed).toHaveBeenCalledTimes(1)
+})
+
+it('预热不发送会话数据，前台监听跨越空闲期，断开时释放所有读取器',async()=>{
+  vi.useFakeTimers()
+  const status={phase:'connecting',clientToken:'token'}
+  const client={lifetime:new AbortController(),status,preferred:true,target:{host:'fixture',claudeSessionId:'session'}} as RemoteAttach
+  const main=processFixture(),child=processFixture()
+  warmLiveReader(client)
+  expect(main.requests).toHaveLength(1)
+  status.phase='connected'
+  const page=readLivePage(client,'fixture','key',{offset:0})
+  main.reply({offset:1})
+  await page
+  await vi.advanceTimersByTimeAsync(125000)
+  expect(main.child.kill).not.toHaveBeenCalled()
+  for(const offset of [0,1]){
+    const next=readHistoryPage(client,'fixture','key:child',{childId:'child',offset})
+    child.reply({offset:offset+1})
+    await next
+  }
+  expect(launch).toHaveBeenCalledTimes(2)
+  expect(child.requests).toHaveLength(3)
+  closeTranscriptReaders(client)
+  expect(main.child.kill).toHaveBeenCalledOnce()
+  expect(child.child.kill).toHaveBeenCalledOnce()
 })

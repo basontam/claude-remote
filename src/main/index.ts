@@ -40,7 +40,7 @@ import { updateMacDockProgress } from './macDockProgress'
 import { applyBallSettingsFromConfig, createFloatingBall, destroyFloatingBall, getFloatingBallWindow } from './floatingBall'
 import { setupQuakeHotkey, teardownQuakeHotkey } from './hotkey'
 import { mlog, logRendererFailure } from './log'
-import { onTranscriptChanged } from './transcriptReader'
+import { closeTranscriptReaders, onTranscriptChanged, warmLiveReader } from './transcriptReader'
 import { buildInstallCommand } from './usageRelay'
 import relaySource from '../../resources/remote/ttmux-relay.py?raw'
 import { type ProcessRecord, isProcessRecordMatch, isAgentProcessRecord, isAgentPgrepLine, isRemoteLauncherRecord, isRemoteLauncherPgrepLine } from './agentProcess'
@@ -543,7 +543,11 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
     }
     const hostConfigDir = loadConfig().claudeConfigDirs?.[target.host]
     const client: RemoteAttach = new RemoteAttach(target, {
-      spawn: (args,cols,rows) => pty.spawn(sshExecutable,args,{ cols,rows,name:'xterm-256color',env:{...process.env,TERM:'xterm-256color'} }),
+      spawn: (args,cols,rows) => {
+        const terminal=pty.spawn(sshExecutable,args,{ cols,rows,name:'xterm-256color',env:{...process.env,TERM:'xterm-256color'} })
+        warmLiveReader(client)
+        return terminal
+      },
       probe,
       protocol: 'v1',
       hostVersion: signal => probeHostVersion(target.host, hostConfigDir, signal),
@@ -554,7 +558,7 @@ ipcMain.handle('pty:create', async (event, options: { cols: number; rows: number
       if (status.phase === 'connected') {
         remember()
         if (!client.peersDetachedOnConfirm) void forceDetachPeers(client)
-      } else { forgetDirectory(id); resetReporter(); closeControlWorker(client); clearRemoteApprovalsForPty(id) }
+      } else { forgetDirectory(id); resetReporter(); closeTranscriptReaders(client); closeControlWorker(client); clearRemoteApprovalsForPty(id) }
       send('remote:status',status)
       if(id===activeQuotaPty)getFloatingBallWindow()?.webContents.send('ball:quotaTarget',id)
     }, options.cols,options.rows,options.ticket,options.ensureDirectory,options.freshLaunch)
